@@ -582,10 +582,9 @@ func checkStructs(tt *testing.T, t reflect.Type, structsChecked map[string]struc
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 
-		// Check that the yaml tag does not contain an _.
-		yamlTag := sf.Tag.Get("yaml")
-		if strings.Contains(yamlTag, "_") {
-			tt.Fatalf("yaml field name includes _ character: %s", yamlTag)
+		name, _, _ := strings.Cut(sf.Tag.Get("yaml"), ",")
+		if name != "-" && strings.ContainsAny(name, "_-") {
+			tt.Fatalf("yaml field name contains an underscore or hyphen: %s", name)
 		}
 		upper := strings.ToUpper(sf.Name)
 		if _, present := byUpperCase[upper]; present {
@@ -689,6 +688,32 @@ func TestParseNegativeDrainTimeout(t *testing.T) {
 	t.Setenv("REGISTRY_HTTP_DRAINTIMEOUT", "0s")
 	if _, err := Parse(strings.NewReader(config)); err != nil {
 		t.Fatalf("zero draintimeout should be accepted: %v", err)
+	}
+}
+
+func TestParseProxyTLS(t *testing.T) {
+	const config = `version: 0.1
+storage: {inmemory: {}}
+proxy:
+  remoteurl: https://registry.example
+  tls:
+    rootcas: [ca.pem]
+    insecureskipverify: true
+`
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Proxy.TLS.InsecureSkipVerify || !reflect.DeepEqual(cfg.Proxy.TLS.RootCAs, []string{"ca.pem"}) {
+		t.Fatalf("unexpected proxy TLS settings: %+v", cfg.Proxy.TLS)
+	}
+	t.Setenv("REGISTRY_PROXY_TLS_INSECURESKIPVERIFY", "false")
+	cfg, err = Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.TLS.InsecureSkipVerify {
+		t.Fatal("environment override did not disable insecureskipverify")
 	}
 }
 

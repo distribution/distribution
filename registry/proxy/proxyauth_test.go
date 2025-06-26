@@ -3,12 +3,16 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +27,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigureAuthStoresOnlyTrustedRealmCredentials(t *testing.T) {
@@ -250,6 +255,27 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func proxyTestTLS(t *testing.T, upstream *httptest.Server, clientCert bool) configuration.ProxyTLS {
+	t.Helper()
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	block := &pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw}
+	require.NoError(t, os.WriteFile(ca, pem.EncodeToMemory(block), 0o600))
+	cfg := configuration.ProxyTLS{RootCAs: []string{ca}}
+	if !clientCert {
+		return cfg
+	}
+
+	// Reuse the httptest key pair as the client identity.
+	key, err := x509.MarshalPKCS8PrivateKey(upstream.TLS.Certificates[0].PrivateKey)
+	require.NoError(t, err)
+	cfg.Certificate = ca
+	cfg.Key = filepath.Join(dir, "client.key")
+	block = &pem.Block{Type: "PRIVATE KEY", Bytes: key}
+	require.NoError(t, os.WriteFile(cfg.Key, pem.EncodeToMemory(block), 0o600))
+	return cfg
+}
+
 func TestProxyTrustedRealmPull(t *testing.T) {
 	const manifest = `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}`
 	dgst := digest.FromString(manifest)
@@ -262,16 +288,25 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 		listed      bool
 		credentials userpass
 		helper      string
+		sameOrigin  bool
+		clientCert  bool
+		skipVerify  bool
 	}{
 		{name: "default", credentials: userpass{"user", "pass"}},
 		{name: "configured", listed: true, credentials: userpass{"user", "pass"}},
 		{name: "anonymous", listed: true},
 		{name: "credential helper", listed: true, helper: testBinary},
+		{name: "registry issues token over mTLS", sameOrigin: true, clientCert: true},
+		{name: "separate token issuer", listed: true, clientCert: true},
+		{name: "skip verification", sameOrigin: true, skipVerify: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var tokenRequests atomic.Int32
-			issuer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			issueToken := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				tokenRequests.Add(1)
+				if !tc.sameOrigin && len(r.TLS.PeerCertificates) != 0 {
+					t.Error("unexpected registry client certificate at token issuer")
+				}
 				if r.URL.Path != "/token" || r.URL.Query().Get("service") != "registry" || r.URL.Query().Get("scope") != "repository:team/image:pull" {
 					t.Error("incorrect token endpoint or scope")
 				}
@@ -284,13 +319,22 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 					t.Error("incorrect issuer credentials")
 				}
 				fmt.Fprint(w, `{"token":"pull-token"}`)
-			}))
+			})
+			issuer := httptest.NewUnstartedServer(issueToken)
+			issuer.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+			issuer.StartTLS()
 			t.Cleanup(issuer.Close)
-			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/v2/":
-					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry"`, issuer.URL))
+					realm := issuer.URL
+					if tc.sameOrigin {
+						realm = "https://" + r.Host
+					}
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="registry"`, realm))
 					w.WriteHeader(http.StatusUnauthorized)
+				case "/token":
+					issueToken.ServeHTTP(w, r)
 				case "/v2/team/image/manifests/" + dgst.String():
 					if r.Header.Get("Authorization") != "Bearer pull-token" {
 						w.WriteHeader(http.StatusUnauthorized)
@@ -302,6 +346,10 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 					http.NotFound(w, r)
 				}
 			}))
+			if tc.clientCert {
+				upstream.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+			}
+			upstream.StartTLS()
 			t.Cleanup(upstream.Close)
 
 			cfg := configuration.Proxy{
@@ -309,6 +357,11 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 				Username:  tc.credentials.username,
 				Password:  tc.credentials.password,
 				TTL:       new(time.Duration),
+			}
+			if tc.skipVerify {
+				cfg.TLS.InsecureSkipVerify = true
+			} else {
+				cfg.TLS = proxyTestTLS(t, upstream, tc.clientCert)
 			}
 			if tc.listed {
 				cfg.TrustedRealms = []string{issuer.URL}
@@ -322,10 +375,13 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cache, err := newRegistryPullThroughCache(ctx, local, driver, cfg, upstream.Client().Transport)
+			cache, err := NewRegistryPullThroughCache(ctx, local, driver, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { require.NoError(t, cache.(Closer).Close()) })
+			// Trust the test issuer independently of the registry's TLS settings.
+			cache.(*proxyingRegistry).upstream.base = issuer.Client().Transport
 			name, err := reference.WithName("team/image")
 			if err != nil {
 				t.Fatal(err)
@@ -339,7 +395,7 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := manifests.Get(ctx, dgst)
-			if !tc.listed {
+			if !tc.listed && !tc.sameOrigin {
 				if err == nil || tokenRequests.Load() != 0 {
 					t.Fatalf("unlisted issuer: pull error %v, token requests %d", err, tokenRequests.Load())
 				}
@@ -362,7 +418,7 @@ func TestRejectInvalidRealmBeforeProxyStartup(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	cfg := configuration.Proxy{RemoteURL: upstream.URL, TrustedRealms: []string{"https://issuer.example", "https://other.example/token"}}
-	_, err := newRegistryPullThroughCache(t.Context(), nil, nil, cfg, upstream.Client().Transport)
+	_, err := NewRegistryPullThroughCache(t.Context(), nil, nil, cfg)
 	if err == nil || !strings.Contains(err.Error(), "proxy.trustedrealms[1]") {
 		t.Fatalf("expected realm configuration error, got %v", err)
 	}
