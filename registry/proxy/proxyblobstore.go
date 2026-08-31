@@ -15,6 +15,7 @@ import (
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
+	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
 )
 
@@ -187,7 +188,9 @@ func (pbs *proxyBlobStore) cacheBlob(ctx context.Context, ref reference.Canonica
 	}
 	defer remote.Close()
 
-	bw, err := pbs.localStore.Create(ctx)
+	// Declare the algorithm up front so the upload stream-hashes with it
+	// instead of re-reading the blob at commit.
+	bw, err := pbs.localStore.Create(ctx, storage.WithDigestAlgorithm(dgst.Algorithm()))
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
@@ -258,7 +261,7 @@ func (pbs *proxyBlobStore) Get(ctx context.Context, dgst digest.Digest) ([]byte,
 		return []byte{}, err
 	}
 
-	_, err = pbs.localStore.Put(ctx, "", blob)
+	_, err = pbs.localStore.Put(storage.WithPutDigestAlgorithm(ctx, dgst.Algorithm()), "", blob)
 	if err != nil {
 		return []byte{}, err
 	}

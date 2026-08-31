@@ -954,3 +954,55 @@ func TestManifestStorageCache(t *testing.T) {
 		t.Errorf("Unexpected error getting cached manifest: %v", err)
 	}
 }
+
+func TestManifestPutWithDigestAlgorithm(t *testing.T) {
+	ctx := context.Background()
+	name, err := reference.WithName("foo/bar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := newManifestStoreTestEnv(t, name, "thetag")
+	ms, err := env.repository.Manifests(ctx, SkipLayerVerification())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sm, err := schema2.FromStruct(schema2.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: schema2.MediaTypeManifest,
+		Config: v1.Descriptor{
+			MediaType: schema2.MediaTypeImageConfig,
+			Digest:    digest.FromBytes([]byte("{}")),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := sm.Payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty algorithm defaults to canonical (sha256) without panicking.
+	dgst, err := ms.Put(ctx, sm, distribution.WithManifestDigestAlgorithm(""))
+	if err != nil {
+		t.Fatalf("unexpected error putting manifest with empty algorithm: %v", err)
+	}
+	if want := digest.SHA256.FromBytes(payload); dgst != want {
+		t.Fatalf("got digest %q, want %q", dgst, want)
+	}
+
+	// SHA-512 stores under sha512.
+	dgst, err = ms.Put(ctx, sm, distribution.WithManifestDigestAlgorithm(digest.SHA512))
+	if err != nil {
+		t.Fatalf("unexpected error putting manifest with sha512: %v", err)
+	}
+	if want := digest.SHA512.FromBytes(payload); dgst != want {
+		t.Fatalf("got digest %q, want %q", dgst, want)
+	}
+
+	// Unsupported algorithm returns ErrDigestUnsupported instead of silently falling back.
+	if _, err := ms.Put(ctx, sm, distribution.WithManifestDigestAlgorithm("sha257")); !errors.Is(err, digest.ErrDigestUnsupported) {
+		t.Fatalf("expected ErrDigestUnsupported, got %v", err)
+	}
+}

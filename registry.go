@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/distribution/reference"
+	"github.com/opencontainers/go-digest"
 )
 
 // Scope defines the set of items that match a namespace.
@@ -74,6 +75,23 @@ type WithTagOption struct{ Tag string }
 
 // Apply conforms to the ManifestServiceOption interface
 func (o WithTagOption) Apply(m ManifestService) error {
+	// no implementation
+	return nil
+}
+
+// WithManifestDigestAlgorithm allows the digest algorithm a manifest should be
+// addressed by (e.g. in a PUT by digest) to be passed into Put, so the storage
+// layer can store the content using that algorithm instead of always defaulting
+// to canonical (sha256).
+func WithManifestDigestAlgorithm(alg digest.Algorithm) ManifestServiceOption {
+	return WithManifestDigestAlgorithmOption{Algorithm: alg}
+}
+
+// WithManifestDigestAlgorithmOption holds a digest algorithm.
+type WithManifestDigestAlgorithmOption struct{ Algorithm digest.Algorithm }
+
+// Apply conforms to the ManifestServiceOption interface.
+func (o WithManifestDigestAlgorithmOption) Apply(m ManifestService) error {
 	// no implementation
 	return nil
 }
