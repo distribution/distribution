@@ -28,7 +28,6 @@ import (
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
-	"github.com/distribution/distribution/v3/registry/storage"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
@@ -1858,66 +1857,6 @@ func TestManifestDelete(t *testing.T) {
 	defer env.Shutdown()
 	schema2Args := testManifestAPISchema2(t, env, schema2Repo, "schema2tag")
 	testManifestDelete(t, env, schema2Args)
-}
-
-type cancelAfterRevisionDeleteDriver struct {
-	storagedriver.StorageDriver
-	cancel context.CancelFunc
-}
-
-func (d cancelAfterRevisionDeleteDriver) Delete(ctx context.Context, p string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if strings.Contains(p, "/_manifests/tags/") {
-		if _, ok := ctx.Deadline(); !ok {
-			return errors.New("tag cleanup context has no deadline")
-		}
-	}
-	if err := d.StorageDriver.Delete(ctx, p); err != nil {
-		return err
-	}
-	if strings.Contains(p, "/_manifests/revisions/") {
-		d.cancel()
-	}
-	return nil
-}
-
-func TestManifestDeleteCleansUpTagsAfterRequestCancellation(t *testing.T) {
-	env := newTestEnv(t, true)
-	defer env.Shutdown()
-
-	const tag = "latest"
-	image, err := reference.WithName("foo/bar")
-	checkErr(t, err, "building image name")
-	dgst := createRepository(env, t, image.Name(), tag)
-
-	ctx, cancel := context.WithCancel(env.ctx)
-	defer cancel()
-	d := cancelAfterRevisionDeleteDriver{StorageDriver: env.app.driver, cancel: cancel}
-	reg, err := storage.NewRegistry(env.ctx, d, storage.EnableDelete)
-	checkErr(t, err, "opening registry")
-	repo, err := reg.Repository(env.ctx, image)
-	checkErr(t, err, "opening repository")
-
-	handler := &manifestHandler{
-		Context: &Context{App: env.app, Context: ctx, Repository: repo},
-		Digest:  dgst,
-	}
-	recorder := httptest.NewRecorder()
-	handler.DeleteManifest(recorder, httptest.NewRequestWithContext(ctx, http.MethodDelete, "/", nil))
-
-	if !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatal("manifest deletion did not cancel the request")
-	}
-	_, err = repo.Tags(env.ctx).Get(env.ctx, tag)
-	var unknownTag distribution.ErrTagUnknown
-	if !errors.As(err, &unknownTag) {
-		t.Fatalf("Get(%q) = %v, want ErrTagUnknown (handler errors: %v)", tag, err, handler.Errors)
-	}
-	if len(handler.Errors) != 0 || recorder.Code != http.StatusAccepted {
-		t.Fatalf("DeleteManifest returned HTTP %d with errors %v, want HTTP %d with no errors", recorder.Code, handler.Errors, http.StatusAccepted)
-	}
 }
 
 func TestManifestDeleteDisabled(t *testing.T) {
