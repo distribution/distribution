@@ -7,6 +7,7 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -140,13 +141,16 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	purgeConfig := uploadPurgeDefaultConfig()
 	if mc, ok := config.Storage["maintenance"]; ok {
 		if v, ok := mc["uploadpurging"]; ok {
-			purgeConfig, ok = v.(map[any]any)
+			uploadPurging, ok := maintenanceConfig(v)
 			if !ok {
 				panic("uploadpurging config key must contain additional keys")
 			}
+			// Keys that are not set, for example when only some of them
+			// are set through environment variables, keep their defaults.
+			maps.Copy(purgeConfig, uploadPurging)
 		}
 		if v, ok := mc["readonly"]; ok {
-			readOnly, ok := v.(map[any]any)
+			readOnly, ok := maintenanceConfig(v)
 			if !ok {
 				panic("readonly config key must contain additional keys")
 			}
@@ -997,9 +1001,28 @@ func applyStorageMiddleware(ctx context.Context, driver storagedriver.StorageDri
 	return driver, nil
 }
 
+// maintenanceConfig returns the keys of a storage maintenance section such as
+// uploadpurging or readonly. Sections decoded from the configuration file are
+// map[any]any, while sections created by environment variables are
+// map[string]any, so both are accepted.
+func maintenanceConfig(v any) (map[any]any, bool) {
+	switch config := v.(type) {
+	case map[any]any:
+		return config, true
+	case map[string]any:
+		converted := make(map[any]any, len(config))
+		for k, val := range config {
+			converted[k] = val
+		}
+		return converted, true
+	default:
+		return nil, false
+	}
+}
+
 // uploadPurgeDefaultConfig provides a default configuration for upload
-// purging to be used in the absence of configuration in the
-// configuration file
+// purging to be used for any keys that are not set in the
+// configuration
 func uploadPurgeDefaultConfig() map[any]any {
 	config := map[any]any{}
 	config["enabled"] = true
