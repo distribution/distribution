@@ -40,6 +40,8 @@ type blobWriter struct {
 
 	resumableDigestEnabled bool
 	closed                 bool
+	fileWriterClosed       bool
+	closeErr               error
 	committed              bool
 	cancelled              bool
 }
@@ -165,22 +167,46 @@ func (bw *blobWriter) Close() error {
 		return nil
 	}
 
+	// Drivers mark the writer closed before the final flush, so a failed
+	// close cannot be retried, and gcs reports a second close as success.
+	// Keep the first error instead of asking the driver again.
+	if bw.closeErr != nil {
+		return bw.closeErr
+	}
+
 	if !bw.resumableDigestEnabled {
-		return bw.fileWriter.Close()
+		bw.closeErr = bw.fileWriter.Close()
+		return bw.closeErr
 	}
 
 	// Do not checkpoint the same writer again after a successful close.
-	if !bw.closed {
-		if err := bw.storeHashState(bw.blobStore.ctx); err != nil && err != errResumableDigestNotAvailable {
-			return err
-		}
+	if bw.closed {
+		return bw.fileWriter.Close()
 	}
 
-	err := bw.fileWriter.Close()
-	if err == nil {
-		bw.closed = true
+	var hashErr error
+	if err := bw.storeHashState(bw.blobStore.ctx); err != nil && err != errResumableDigestNotAvailable {
+		hashErr = err
 	}
-	return err
+
+	// Close the driver's writer even if the checkpoint failed, so that it
+	// releases what it holds for the upload. A retry then only repeats the
+	// checkpoint.
+	if !bw.fileWriterClosed {
+		bw.fileWriterClosed = true
+		if err := bw.fileWriter.Close(); err != nil {
+			bw.closeErr = err
+			if hashErr != nil {
+				bw.closeErr = errors.Join(hashErr, err)
+			}
+			return bw.closeErr
+		}
+	}
+	if hashErr != nil {
+		return hashErr
+	}
+	bw.closed = true
+	return nil
 }
 
 // validateBlob checks the data against the digest, returning an error if it
