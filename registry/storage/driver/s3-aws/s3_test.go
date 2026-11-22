@@ -1448,3 +1448,59 @@ func compareWalked(t *testing.T, expected, walked []string) {
 		}
 	}
 }
+
+func TestWalkSkipPages(t *testing.T) {
+	for _, root := range []string{"", "prefix"} {
+		t.Run(root, func(t *testing.T) {
+			keys := []string{"tree/_uploads/", "tree/skip/a", "tree/skip/b", "tree/skip0", "tree/skip1/file"}
+			for i := range keys {
+				keys[i] = strings.TrimLeft(root+"/"+keys[i], "/")
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				after := q.Get("start-after")
+				if token := q.Get("continuation-token"); token != "" {
+					after = strings.TrimPrefix(token, "token:")
+				}
+				var page []string
+				for _, key := range keys {
+					if strings.HasPrefix(key, q.Get("prefix")) && key > after {
+						page = append(page, key)
+					}
+				}
+				more := len(page) > 1
+				if more {
+					page = page[:1]
+				}
+				fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated>", more)
+				for _, key := range page {
+					if strings.HasSuffix(key, "/tree/skip/b") || key == "tree/skip/b" {
+						t.Error("fetched a continuation object in the skipped directory")
+					}
+					fmt.Fprintf(w, "<Contents><Key>%s</Key><Size>1</Size><LastModified>1970-01-01T00:00:00Z</LastModified></Contents>", key)
+				}
+				if more {
+					fmt.Fprintf(w, "<NextContinuationToken>token:%s</NextContinuationToken>", page[len(page)-1])
+				}
+				fmt.Fprint(w, "</ListBucketResult>")
+			}))
+			defer server.Close()
+			sess := session.Must(session.NewSession(&aws.Config{
+				Credentials: credentials.NewStaticCredentials("local", "local", ""), Region: aws.String("us-east-1"), Endpoint: aws.String(server.URL), S3ForcePathStyle: aws.Bool(true), MaxRetries: aws.Int(0),
+			}))
+			d := &driver{S3: s3.New(sess), Bucket: "bucket", RootDirectory: root}
+			var got []string
+			err := d.Walk(context.Background(), "/tree", func(info storagedriver.FileInfo) error {
+				got = append(got, info.Path())
+				if info.Path() == "/tree/skip" {
+					return storagedriver.ErrSkipDir
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareWalked(t, []string{"/tree/_uploads", "/tree/skip", "/tree/skip0", "/tree/skip1", "/tree/skip1/file"}, got)
+		})
+	}
+}

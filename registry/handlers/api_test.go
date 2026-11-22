@@ -81,6 +81,35 @@ func TestCheckAPI(t *testing.T) {
 	}
 }
 
+func TestCatalogParentCursor(t *testing.T) {
+	env := newTestEnv(t, false)
+	defer env.Shutdown()
+	for _, name := range []string{"0", "0/0"} {
+		createRepository(env, t, name, "latest")
+	}
+
+	catalogURL, err := env.builder.BuildCatalogURL(url.Values{
+		"n": {"2"}, "last": {"0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(catalogURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	checkResponse(t, "listing after parent repository", resp, http.StatusOK)
+
+	var catalog catalogAPIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&catalog); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(catalog.Repositories, []string{"0/0"}) {
+		t.Fatalf("catalog page after parent = %v, want [0/0]", catalog.Repositories)
+	}
+}
+
 // TestCatalogAPI tests the /v2/_catalog endpoint
 func TestCatalogAPI(t *testing.T) {
 	env := newTestEnv(t, false)
