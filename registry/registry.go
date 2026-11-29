@@ -152,7 +152,7 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	handler = health.Handler(handler)
 	handler = panicHandler(handler)
 	if !config.Log.AccessLog.Disabled {
-		handler = accessLogHandler(os.Stdout, handler)
+		handler = accessLogHandler(os.Stdout, handler, config.Log.AccessLog.ProxyHeaders)
 	}
 
 	for _, applyHandlerMiddleware := range handlerMiddlewares {
