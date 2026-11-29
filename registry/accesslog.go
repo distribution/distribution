@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/distribution/distribution/v3/internal/requestutil"
 	"github.com/felixge/httpsnoop"
 )
 
@@ -17,9 +18,14 @@ import (
 // in Write and logs zero bytes for responses copied through io.ReaderFrom,
 // which net/http uses for sendfile. httpsnoop.Wrap preserves ReadFrom while
 // the hooks count bytes and track the first committed response status.
-func accessLogHandler(out io.Writer, h http.Handler) http.Handler {
+// With proxyHeaders set, the logged client address comes from the
+// X-Forwarded-For or X-Real-Ip header. The request itself is left as is.
+func accessLogHandler(out io.Writer, h http.Handler, proxyHeaders bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ts, u := time.Now(), *r.URL
+		ts, u, addr := time.Now(), *r.URL, r.RemoteAddr
+		if proxyHeaders {
+			addr = requestutil.RemoteAddr(r)
+		}
 		status, written := http.StatusOK, int64(0)
 		var wroteHeader bool
 		w = httpsnoop.Wrap(w, httpsnoop.Hooks{
@@ -75,7 +81,7 @@ func accessLogHandler(out io.Writer, h http.Handler) http.Handler {
 			// Gorilla skips the log entry if cleanup fails.
 			return
 		}
-		_, _ = io.WriteString(out, combinedLogLine(r, u, ts, status, written))
+		_, _ = io.WriteString(out, combinedLogLine(r, addr, u, ts, status, written))
 	})
 }
 
@@ -85,16 +91,16 @@ func accessLogHandler(out io.Writer, h http.Handler) http.Handler {
 // Copyright (c) 2023 The Gorilla Authors. All rights reserved.
 // The license conditions and the disclaimer are in
 // vendor/github.com/gorilla/handlers/LICENSE.
-func combinedLogLine(req *http.Request, u url.URL, ts time.Time, status int, size int64) string {
+func combinedLogLine(req *http.Request, remoteAddr string, u url.URL, ts time.Time, status int, size int64) string {
 	username := "-"
 	if u.User != nil {
 		if name := u.User.Username(); name != "" {
 			username = name
 		}
 	}
-	host, _, err := net.SplitHostPort(req.RemoteAddr)
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
-		host = req.RemoteAddr
+		host = remoteAddr
 	}
 	uri := req.RequestURI
 	// CONNECT over HTTP/2 identifies the target with the authority field.

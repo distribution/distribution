@@ -50,7 +50,9 @@ func TestAccessLogMatchesGorilla(t *testing.T) {
 				// The handlers take their own timestamps.
 				return logTimestamp.ReplaceAllString(out.String(), "[ts]")
 			}
-			got, want := logLine(accessLogHandler), logLine(gorhandlers.CombinedLoggingHandler)
+			got, want := logLine(func(out io.Writer, h http.Handler) http.Handler {
+				return accessLogHandler(out, h, false)
+			}), logLine(gorhandlers.CombinedLoggingHandler)
 			if want == "" || got != want {
 				t.Errorf("log line mismatch\n got: %q\nwant: %q", got, want)
 			}
@@ -72,7 +74,7 @@ func TestAccessLogRemovesMultipartFiles(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = r.MultipartForm.RemoveAll() })
 	})
-	accessLogHandler(io.Discard, h).ServeHTTP(httptest.NewRecorder(), copied)
+	accessLogHandler(io.Discard, h, false).ServeHTTP(httptest.NewRecorder(), copied)
 	f, _, err := copied.FormFile("file")
 	if err == nil {
 		f.Close()
@@ -129,7 +131,7 @@ func TestAccessLogCountsReadFrom(t *testing.T) {
 			})
 			var out bytes.Buffer
 			rec := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
-			accessLogHandler(&out, h).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
+			accessLogHandler(&out, h, false).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/", nil))
 
 			if rec.readFromCalls != 1 {
 				t.Errorf("ReadFrom calls = %d, want 1", rec.readFromCalls)
@@ -169,7 +171,7 @@ func TestAccessLogStatusMatchesClient(t *testing.T) {
 		}
 		status, _ := strconv.Atoi(r.URL.Path[1:])
 		w.WriteHeader(status)
-	})))
+	}), false))
 	defer srv.Close()
 
 	logs := bufio.NewReader(logReader)
