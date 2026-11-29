@@ -808,12 +808,6 @@ func (d *driver) RedirectURL(r *http.Request, path string) (string, error) {
 	return d.bucket.SignedURL(d.pathToKey(path), opts)
 }
 
-// Walk traverses a filesystem defined within driver, starting
-// from the given path, calling f on each file
-func (d *driver) Walk(ctx context.Context, path string, f storagedriver.WalkFn, options ...func(*storagedriver.WalkOptions)) error {
-	return storagedriver.WalkFallback(ctx, d, path, f, options...)
-}
-
 func (w *writer) newSession() (uri string, err error) {
 	u := &url.URL{
 		Scheme:   "https",

@@ -92,11 +92,8 @@ func doWalkFallback(ctx context.Context, driver StorageDriver, from string, star
 			continue
 		}
 
-		// TODO(stevvooe): Calling driver.Stat for every entry is quite
-		// expensive when running against backends with a slow Stat
-		// implementation, such as GCS. This is very likely a serious
-		// performance bottleneck.
-		// Those backends should have custom walk functions. See S3.
+		// Remote drivers such as GCS and S3 use listing metadata in their own
+		// Walk implementations to avoid a separate Stat for every child.
 		fileInfo, err := driver.Stat(ctx, child)
 		if err != nil {
 			switch err.(type) {
