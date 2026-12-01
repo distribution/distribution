@@ -48,19 +48,17 @@ func (mail *mailer) sendMail(subject, message string) error {
 	}
 	host := addr[0]
 	msg := mail.message(subject, message)
-	var auth smtp.Auth
+	auth := smtp.PlainAuth(
+		"",
+		mail.Username,
+		mail.Password,
+		host,
+	)
 	if mail.Insecure {
 		auth = &insecurePlainAuth{
 			username: mail.Username,
 			password: mail.Password,
 		}
-	} else {
-		auth = smtp.PlainAuth(
-			"",
-			mail.Username,
-			mail.Password,
-			host,
-		)
 	}
 	err := smtp.SendMail(
 		mail.Addr,
