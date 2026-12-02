@@ -2,11 +2,15 @@ package storage
 
 import (
 	"context"
+	"errors"
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/manifest/schema2"
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
@@ -180,6 +184,178 @@ func TestTagStoreAll(t *testing.T) {
 		if tag == removed {
 			t.Errorf("unexpected tag in enumerate %s", removed)
 		}
+	}
+}
+
+// statCountingDriver walks through Stat the way the filesystem driver does.
+type statCountingDriver struct {
+	storagedriver.StorageDriver
+	stats     int
+	walkHints []string
+}
+
+func (d *statCountingDriver) Stat(ctx context.Context, path string) (storagedriver.FileInfo, error) {
+	d.stats++
+	return d.StorageDriver.Stat(ctx, path)
+}
+
+func (d *statCountingDriver) Walk(ctx context.Context, path string, f storagedriver.WalkFn, options ...func(*storagedriver.WalkOptions)) error {
+	var opts storagedriver.WalkOptions
+	for _, o := range options {
+		o(&opts)
+	}
+	d.walkHints = append(d.walkHints, opts.StartAfterHint)
+	return storagedriver.WalkFallback(ctx, d, path, f, options...)
+}
+
+// emptyWalkDriver walks a missing path as empty, the way the S3 driver does.
+type emptyWalkDriver struct {
+	storagedriver.StorageDriver
+}
+
+func (d *emptyWalkDriver) Walk(ctx context.Context, path string, f storagedriver.WalkFn, options ...func(*storagedriver.WalkOptions)) error {
+	err := d.StorageDriver.Walk(ctx, path, f, options...)
+	if errors.As(err, new(storagedriver.PathNotFoundError)) {
+		return nil
+	}
+	return err
+}
+
+// folderMarkerDriver lists the directory itself among its children, the way
+// S3 (with a trailing slash) and GCS (without one) list a folder marker object.
+type folderMarkerDriver struct {
+	storagedriver.StorageDriver
+	suffix string
+}
+
+func (d *folderMarkerDriver) List(ctx context.Context, path string) ([]string, error) {
+	entries, err := d.StorageDriver.List(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return append(entries, path+d.suffix), nil
+}
+
+func TestTagStoreAllSkipsFolderMarker(t *testing.T) {
+	ctx := context.Background()
+	for _, suffix := range []string{"/", ""} {
+		t.Run("suffix "+suffix, func(t *testing.T) {
+			reg, err := NewRegistry(ctx, &folderMarkerDriver{StorageDriver: inmemory.New(), suffix: suffix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			repoRef, _ := reference.WithName("a/b")
+			repo, err := reg.Repository(ctx, repoRef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tagStore := repo.Tags(ctx)
+
+			desc := v1.Descriptor{Digest: "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+			for _, tag := range []string{"stable", "tags"} {
+				if err := tagStore.Tag(ctx, tag, desc); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			want := []string{"stable", "tags"}
+			tags, err := tagStore.All(ctx)
+			if err != nil || !reflect.DeepEqual(tags, want) {
+				t.Fatalf("All() = %v, %v, want %v", tags, err, want)
+			}
+			tags, err = tagStore.List(ctx, -1, "")
+			if err != io.EOF || !reflect.DeepEqual(tags, want) {
+				t.Fatalf("List(-1, \"\") = %v, %v, want %v and io.EOF", tags, err, want)
+			}
+		})
+	}
+}
+
+func TestTagStoreListRepositoryWithoutTags(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		driver  storagedriver.StorageDriver
+		wantErr error
+	}{
+		{"walk fails on a missing path", inmemory.New(), distribution.ErrRepositoryUnknown{Name: "a/b"}},
+		{"walk lists a missing path as empty", &emptyWalkDriver{StorageDriver: inmemory.New()}, io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg, err := NewRegistry(ctx, tc.driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repoRef, _ := reference.WithName("a/b")
+			repo, err := reg.Repository(ctx, repoRef)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, limit := range []int{-1, 1} {
+				tags, err := repo.Tags(ctx).List(ctx, limit, "")
+				if err != tc.wantErr || len(tags) != 0 {
+					t.Fatalf("List(%d, \"\") = %v, %v, want no tags and %v", limit, tags, err, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
+func TestTagStoreListUnpaginatedDoesNotStatTags(t *testing.T) {
+	ctx := context.Background()
+	d := &statCountingDriver{StorageDriver: inmemory.New()}
+	reg, err := NewRegistry(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRef, _ := reference.WithName("a/b")
+	repo, err := reg.Repository(ctx, repoRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tagStore := repo.Tags(ctx)
+
+	desc := v1.Descriptor{Digest: "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+	for _, tag := range []string{"c", "a", "d", "b"} {
+		if err := tagStore.Tag(ctx, tag, desc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d.stats = 0
+	tags, err := tagStore.List(ctx, -1, "")
+	if err != io.EOF {
+		t.Fatalf("List(-1, \"\") error = %v, want io.EOF", err)
+	}
+	if want := []string{"a", "b", "c", "d"}; !reflect.DeepEqual(tags, want) {
+		t.Fatalf("List(-1, \"\") = %v, want %v", tags, want)
+	}
+	if d.stats != 0 || len(d.walkHints) != 0 {
+		t.Fatalf("List(-1, \"\") called Stat %d times and Walk %d times, want 0 and 0", d.stats, len(d.walkHints))
+	}
+
+	tags, err = tagStore.List(ctx, -1, "b")
+	if err != io.EOF {
+		t.Fatalf("List(-1, \"b\") error = %v, want io.EOF", err)
+	}
+	if want := []string{"c", "d"}; !reflect.DeepEqual(tags, want) {
+		t.Fatalf("List(-1, \"b\") = %v, want %v", tags, want)
+	}
+	if len(d.walkHints) != 1 || !strings.HasSuffix(d.walkHints[0], "/_manifests/tags/b") {
+		t.Fatalf("List(-1, \"b\") walk hints = %q, want one ending in /_manifests/tags/b", d.walkHints)
+	}
+
+	tags, err = tagStore.List(ctx, -1, "d")
+	if err != io.EOF || len(tags) != 0 {
+		t.Fatalf("List(-1, \"d\") = %v, %v, want no tags and io.EOF", tags, err)
+	}
+
+	tags, err = tagStore.List(ctx, 2, "")
+	if err != nil {
+		t.Fatalf("List(2, \"\") error = %v, want nil", err)
+	}
+	if want := []string{"a", "b"}; !reflect.DeepEqual(tags, want) {
+		t.Fatalf("List(2, \"\") = %v, want %v", tags, want)
 	}
 }
 
