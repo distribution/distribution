@@ -219,6 +219,14 @@ func (lbs *linkedBlobStore) Delete(ctx context.Context, dgst digest.Digest) erro
 		return distribution.ErrUnsupported
 	}
 
+	return lbs.delete(ctx, dgst)
+}
+
+// delete removes the repository link to dgst and clears the cached
+// descriptor, without consulting the user-facing delete toggle. It is used
+// for internal cache eviction where deletion is not a client-initiated
+// operation.
+func (lbs *linkedBlobStore) delete(ctx context.Context, dgst digest.Digest) error {
 	// Ensure the blob is available for deletion
 	_, err := lbs.blobAccessController.Stat(ctx, dgst)
 	if err != nil {
