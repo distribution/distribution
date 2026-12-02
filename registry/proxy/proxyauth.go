@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -9,10 +8,7 @@ import (
 	"github.com/distribution/distribution/v3/internal/client/auth"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 	"github.com/distribution/distribution/v3/internal/dcontext"
-	"golang.org/x/net/publicsuffix"
 )
-
-const challengeHeader = "Docker-Distribution-Api-Version"
 
 type userpass struct {
 	username string
@@ -46,97 +42,41 @@ func (c credentials) SetRefreshToken(u *url.URL, service, token string) {
 }
 
 // configureAuth stores credentials for challenge responses
-func configureAuth(username, password, remoteURL string) (auth.CredentialStore, auth.CredentialStore, error) {
-	creds := map[string]userpass{}
-
-	authURLs, err := getAuthURLs(remoteURL)
+func configureAuth(transport http.RoundTripper, username, password string, remote *url.URL) (auth.CredentialStore, auth.CredentialStore, error) {
+	resp, err := auth.NewHTTPClient(transport).Get(remote.String() + "/v2/")
 	if err != nil {
 		return nil, nil, err
 	}
-
-	for _, url := range authURLs {
-		dcontext.GetLogger(dcontext.Background()).Infof("Discovered token authentication URL: %s", url)
-		creds[url] = userpass{
-			username: username,
-			password: password,
-		}
-	}
-
-	return credentials{creds: creds}, userpass{username: username, password: password}, nil
-}
-
-func getAuthURLs(remoteURL string) ([]string, error) {
-	authURLs := []string{}
-
-	remote, err := url.Parse(remoteURL)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := http.Get(remoteURL + "/v2/")
-	if err != nil {
-		return nil, err
-	}
 	defer resp.Body.Close()
 
+	upstreamCreds := userpass{username: username, password: password}
+	creds := map[string]userpass{}
 	for _, c := range challenge.ResponseChallenges(resp) {
-		if strings.EqualFold(c.Scheme, "bearer") && realmAllowed(remote, c.Parameters["realm"]) {
-			authURLs = append(authURLs, c.Parameters["realm"])
+		if !strings.EqualFold(c.Scheme, "bearer") {
+			continue
+		}
+		if realm := trustedRealm(remote, c.Parameters["realm"]); realm != nil {
+			key := realm.String()
+			dcontext.GetLogger(dcontext.Background()).Infof("Discovered token authentication URL: %s", key)
+			creds[key] = upstreamCreds
 		}
 	}
 
-	return authURLs, nil
+	return credentials{creds: creds}, upstreamCreds, nil
 }
 
-func realmAllowed(remote *url.URL, realm string) bool {
+func trustedRealm(remote *url.URL, realm string) *url.URL {
 	realmURL, err := url.Parse(realm)
-	if err != nil {
-		return false
+	if err != nil || realmURL.User != nil || realmURL.Scheme != "https" {
+		return nil
 	}
-	if realmURL.Host == "" || remote == nil || remote.Host == "" {
-		return false
+	upstream, target := auth.CanonicalOrigin(remote), auth.CanonicalOrigin(realmURL)
+	if target == "" {
+		return nil
 	}
-
-	if strings.EqualFold(remote.Host, realmURL.Host) {
-		return true
+	// Docker Hub serves its registry and token endpoint on separate hosts.
+	if upstream == target || (upstream == "https://registry-1.docker.io" && target == "https://auth.docker.io") {
+		return realmURL
 	}
-
-	remoteHost := strings.ToLower(remote.Hostname())
-	realmHost := strings.ToLower(realmURL.Hostname())
-	if remoteHost == "" || realmHost == "" {
-		return false
-	}
-
-	if isLiteralOrLocal(remoteHost) || isLiteralOrLocal(realmHost) {
-		return false
-	}
-
-	return strings.EqualFold(registrableDomain(remoteHost), registrableDomain(realmHost))
-}
-
-func isLiteralOrLocal(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-
-	return net.ParseIP(host) != nil
-}
-
-func registrableDomain(host string) string {
-	domain, err := publicsuffix.EffectiveTLDPlusOne(host)
-	if err != nil {
-		return ""
-	}
-
-	return domain
-}
-
-func ping(manager challenge.Manager, endpoint, versionHeader string) error {
-	resp, err := http.Get(endpoint)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	return manager.AddResponse(resp)
+	return nil
 }
