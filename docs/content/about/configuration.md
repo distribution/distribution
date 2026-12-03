@@ -1295,6 +1295,14 @@ to an upstream registry such as Docker Hub. See
 for more information. Pushing to a registry configured as a pull-through cache
 is unsupported.
 
+For upstreams that use Bearer authentication, configure an HTTPS `remoteurl`.
+The token service must use the same hostname and effective port as the upstream,
+including for anonymous pulls. Docker Hub's `registry-1.docker.io` uses
+`auth.docker.io` on HTTPS port 443 as an explicit exception. If your registry
+uses a separate token service, expose that service under the registry's HTTPS
+authority and update its Bearer challenge to advertise that URL. Token requests
+can follow redirects within the token service's HTTPS authority.
+
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `remoteurl`| yes     | The URL for the repository on Docker Hub.             |
