@@ -123,10 +123,6 @@ func (m *DeserializedManifest) UnmarshalJSON(b []byte) error {
 			v1.MediaTypeImageManifest, mfst.MediaType)
 	}
 
-	if mfst.Config.MediaType == v1.MediaTypeEmptyJSON && mfst.ArtifactType == "" {
-		return fmt.Errorf("if config.mediaType is '%s' then artifactType must be set", v1.MediaTypeEmptyJSON)
-	}
-
 	// The subject if specified must be a manifest. This is validated here
 	// rather than in the storage manifest Put handler because the subject does
 	// not have to exist, so there is nothing to validate in the manifest store.
