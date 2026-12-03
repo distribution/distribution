@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -402,5 +403,49 @@ func TestAppendAccessRecords(t *testing.T) {
 	expectedResult = []auth.Access{expectedDeleteRecord}
 	if ok := reflect.DeepEqual(result, expectedResult); !ok {
 		t.Fatal("Actual access record differs from expected")
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// TestAuthorizedDoesNotReadBody checks that an unauthenticated request is
+// rejected without the request body being read.
+func TestAuthorizedDoesNotReadBody(t *testing.T) {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": nil,
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+				"enabled": false,
+			}},
+		},
+		Auth: configuration.Auth{
+			"silly": {
+				"realm":   "realm-test",
+				"service": "service-test",
+			},
+		},
+	}
+	app := NewApp(dcontext.Background(), &config)
+
+	body := &countingReader{r: strings.NewReader("from=foo%2Fbar&mount=sha256%3Aabc")}
+	req := httptest.NewRequest(http.MethodPost, "/v2/foo/baz/blobs/uploads/?from=foo/bar", body)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unexpected status code: %d", rec.Code)
+	}
+	if body.n != 0 {
+		t.Fatalf("request body was read before authorization: %d bytes", body.n)
 	}
 }

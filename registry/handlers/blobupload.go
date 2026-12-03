@@ -67,8 +67,8 @@ type blobUploadHandler struct {
 func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Request) {
 	var options []distribution.BlobCreateOption
 
-	fromRepo := r.FormValue("from")
-	mountDigest := r.FormValue("mount")
+	fromRepo := r.URL.Query().Get("from")
+	mountDigest := r.URL.Query().Get("mount")
 
 	if mountDigest != "" && fromRepo != "" {
 		opt, err := buh.createBlobMountOption(fromRepo, mountDigest)
