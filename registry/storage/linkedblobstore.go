@@ -27,7 +27,7 @@ type linkPathFunc func(name string, dgst digest.Digest) (string, error)
 type linkedBlobStore struct {
 	*blobStore
 	registry               *registry
-	blobServer             distribution.BlobServer
+	blobServer             *blobServer
 	blobAccessController   distribution.BlobDescriptorService
 	repository             distribution.Repository
 	ctx                    context.Context // only to be used where context can't come through method args
@@ -79,7 +79,7 @@ func (lbs *linkedBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter
 		w.Header().Set("Content-Type", canonical.MediaType)
 	}
 
-	return lbs.blobServer.ServeBlob(ctx, w, r, canonical.Digest)
+	return lbs.blobServer.serveBlob(ctx, w, r, canonical)
 }
 
 func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {

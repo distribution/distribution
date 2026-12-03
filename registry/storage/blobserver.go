@@ -10,6 +10,7 @@ import (
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/opencontainers/go-digest"
+	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // TODO(stevvooe): This should configurable in the future.
@@ -36,6 +37,10 @@ func (bs *blobServer) ServeBlob(ctx context.Context, w http.ResponseWriter, r *h
 		return err
 	}
 
+	return bs.serveBlob(ctx, w, r, desc)
+}
+
+func (bs *blobServer) serveBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, desc v1.Descriptor) error {
 	path, err := bs.pathFn(desc.Digest)
 	if err != nil {
 		return err

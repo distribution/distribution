@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/opencontainers/go-digest"
@@ -89,5 +90,69 @@ func TestBlobServerDriverWithoutReadSeeker(t *testing.T) {
 	}
 	if len(recorder.offsets) != 1 || recorder.offsets[0] != 2 {
 		t.Errorf("Reader offsets = %v, want [2]", recorder.offsets)
+	}
+}
+
+type countingBlobDescriptorService struct {
+	desc  v1.Descriptor
+	calls int
+}
+
+func (c *countingBlobDescriptorService) Stat(context.Context, digest.Digest) (v1.Descriptor, error) {
+	c.calls++
+	return c.desc, nil
+}
+
+func (c *countingBlobDescriptorService) SetDescriptor(context.Context, digest.Digest, v1.Descriptor) error {
+	return nil
+}
+
+func (c *countingBlobDescriptorService) Clear(context.Context, digest.Digest) error {
+	return nil
+}
+
+var _ distribution.BlobDescriptorService = (*countingBlobDescriptorService)(nil)
+
+func TestLinkedBlobStoreAvoidsDuplicateStat(t *testing.T) {
+	const content = "hello blob world"
+	fs := filesystem.New(filesystem.DriverParameters{RootDirectory: t.TempDir(), MaxThreads: 25})
+	if err := fs.PutContent(context.Background(), "/blob", []byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	desc := v1.Descriptor{
+		Digest:    digest.FromString(content),
+		Size:      int64(len(content)),
+		MediaType: "application/octet-stream",
+	}
+
+	globalStatter := &countingBlobDescriptorService{desc: desc}
+	accessCtrl := &countingBlobDescriptorService{desc: desc}
+	bs := &blobStore{
+		driver:  fs,
+		statter: globalStatter,
+	}
+	srv := &blobServer{
+		driver:  fs,
+		statter: globalStatter,
+		pathFn:  func(digest.Digest) (string, error) { return "/blob", nil },
+	}
+	lbs := &linkedBlobStore{
+		blobStore:            bs,
+		blobServer:           srv,
+		blobAccessController: accessCtrl,
+	}
+
+	w := httptest.NewRecorder()
+	if err := lbs.ServeBlob(context.Background(), w, httptest.NewRequest(http.MethodGet, "/", nil), desc.Digest); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.Body.String(); got != content {
+		t.Fatalf("body = %q, want %q", got, content)
+	}
+	if accessCtrl.calls != 1 {
+		t.Errorf("accessController Stat calls = %d, want 1", accessCtrl.calls)
+	}
+	if globalStatter.calls != 0 {
+		t.Errorf("blobServer global statter Stat calls = %d, want 0 (duplicate Stat)", globalStatter.calls)
 	}
 }
