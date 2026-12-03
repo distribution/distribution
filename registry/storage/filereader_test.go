@@ -200,11 +200,13 @@ func TestFileReaderBufferSize(t *testing.T) {
 		size int
 		want int
 	}{
-		{0, 16}, // bufio's minimum buffer size
-		{1, 16},
-		{4096, 4096},
-		{fileReaderBufferSize, fileReaderBufferSize},
-		{fileReaderBufferSize + 1, fileReaderBufferSize},
+		{0, fileReaderSmallBufferSize},
+		{1, fileReaderSmallBufferSize},
+		{4096, fileReaderSmallBufferSize},
+		{fileReaderSmallBufferSize, fileReaderSmallBufferSize},
+		{fileReaderSmallBufferSize + 1, fileReaderLargeBufferSize},
+		{fileReaderLargeBufferSize, fileReaderLargeBufferSize},
+		{fileReaderLargeBufferSize + 1, fileReaderLargeBufferSize},
 	} {
 		t.Run(fmt.Sprint(tc.size), func(t *testing.T) {
 			ctx := dcontext.Background()
