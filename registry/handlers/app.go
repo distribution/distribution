@@ -519,6 +519,10 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 		sinks = append(sinks, endpoint)
 	}
 
+	if len(sinks) == 0 {
+		return
+	}
+
 	// NOTE(stevvooe): Moving to a new queuing implementation is as easy as
 	// replacing broadcaster with a rabbitmq implementation. It's recommended
 	// that the registry instances also act as the workers to keep deployment
@@ -781,11 +785,16 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 
-			// assign and decorate the authorized repository with an event bridge.
-			context.Repository, context.RepositoryRemover = notifications.Listen(
-				repository,
-				context.App.repoRemover,
-				app.eventBridge(context, r))
+			if app.events.sink != nil {
+				// assign and decorate the authorized repository with an event bridge.
+				context.Repository, context.RepositoryRemover = notifications.Listen(
+					repository,
+					context.App.repoRemover,
+					app.eventBridge(context, r))
+			} else {
+				context.Repository = repository
+				context.RepositoryRemover = context.App.repoRemover
+			}
 
 			context.Repository, err = applyRepoMiddleware(app, context.Repository, app.Config.Middleware["repository"])
 			if err != nil {
