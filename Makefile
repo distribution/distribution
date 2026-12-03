@@ -51,7 +51,7 @@ BINARIES=$(addprefix bin/,$(COMMANDS))
 TESTFLAGS ?= -v $(TESTFLAGS_RACE)
 TESTFLAGS_PARALLEL ?= 8
 
-.PHONY: all build binaries clean test test-race test-full integration test-coverage validate lint validate-git validate-vendor vendor mod-outdated image validate-authors authors
+.PHONY: all build binaries clean test test-race test-full integration conformance conformance-inmemory conformance-filesystem test-coverage validate lint validate-git validate-vendor vendor mod-outdated image validate-authors authors
 .DEFAULT: all
 
 .PHONY: FORCE
@@ -112,6 +112,18 @@ test-full: ## run tests, except integration tests
 integration: ## run integration tests
 	@echo "$(WHALE) $@"
 	@go test ${TESTFLAGS} -parallel ${TESTFLAGS_PARALLEL} ${INTEGRATION_PACKAGE}
+
+conformance: ## run OCI 1.1 distribution conformance tests locally (requires Docker)
+	@echo "$(WHALE) $@"
+	@OCI_CONFORMANCE_RESULTS="$(ROOTDIR)results" go test -tags conformance -count=1 -v ./tests/conformance -run TestOCIConformance
+
+conformance-inmemory: ## run OCI 1.1 distribution conformance tests against inmemory driver
+	@echo "$(WHALE) $@"
+	@OCI_CONFORMANCE_RESULTS="$(ROOTDIR)results" go test -tags conformance -count=1 -v ./tests/conformance -run TestOCIConformance/inmemory
+
+conformance-filesystem: ## run OCI 1.1 distribution conformance tests against filesystem driver
+	@echo "$(WHALE) $@"
+	@OCI_CONFORMANCE_RESULTS="$(ROOTDIR)results" go test -tags conformance -count=1 -v ./tests/conformance -run TestOCIConformance/filesystem
 
 test-coverage: ## run unit tests and generate test coverprofiles
 	@echo "$(WHALE) $@"
