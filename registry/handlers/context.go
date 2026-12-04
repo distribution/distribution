@@ -40,6 +40,21 @@ type Context struct {
 	// context.Context for injection of these resources.
 }
 
+func (ctx *Context) getURLBuilder(r *http.Request) *v2.URLBuilder {
+	if ctx.urlBuilder != nil {
+		return ctx.urlBuilder
+	}
+	if ctx.App.httpHost.Scheme != "" && ctx.App.httpHost.Host != "" {
+		// A "host" item in the configuration takes precedence over
+		// X-Forwarded-Proto and X-Forwarded-Host headers, and the
+		// hostname in the request.
+		ctx.urlBuilder = v2.NewURLBuilder(&ctx.App.httpHost, false)
+	} else {
+		ctx.urlBuilder = v2.NewURLBuilderFromRequest(r, ctx.App.Config.HTTP.RelativeURLs)
+	}
+	return ctx.urlBuilder
+}
+
 // Value overrides context.Context.Value to ensure that calls are routed to
 // correct context.
 func (ctx *Context) Value(key any) any {

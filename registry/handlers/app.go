@@ -857,21 +857,10 @@ func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 		"vars.digest",
 		"vars.uuid"))
 
-	context := &Context{
+	return &Context{
 		App:     app,
 		Context: ctx,
 	}
-
-	if app.httpHost.Scheme != "" && app.httpHost.Host != "" {
-		// A "host" item in the configuration takes precedence over
-		// X-Forwarded-Proto and X-Forwarded-Host headers, and the
-		// hostname in the request.
-		context.urlBuilder = v2.NewURLBuilder(&app.httpHost, false)
-	} else {
-		context.urlBuilder = v2.NewURLBuilderFromRequest(r, app.Config.HTTP.RelativeURLs)
-	}
-
-	return context
 }
 
 // authorized checks if the request can proceed with access to the requested
@@ -955,7 +944,7 @@ func (app *App) eventBridge(ctx *Context, r *http.Request) notifications.Listene
 	}
 	request := notifications.NewRequestRecord(dcontext.GetRequestID(ctx), r)
 
-	return notifications.NewBridge(ctx.urlBuilder, app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
+	return notifications.NewBridge(ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
 }
 
 // nameRequired returns true if the route requires a name.
