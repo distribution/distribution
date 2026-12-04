@@ -6,7 +6,6 @@ import (
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/gorilla/handlers"
 	"github.com/opencontainers/go-digest"
 )
 
@@ -31,16 +30,19 @@ func blobDispatcher(ctx *Context, r *http.Request) http.Handler {
 		Digest:  dgst,
 	}
 
-	mhandler := handlers.MethodHandler{
-		http.MethodGet:  http.HandlerFunc(blobHandler.GetBlob),
-		http.MethodHead: http.HandlerFunc(blobHandler.GetBlob),
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		return http.HandlerFunc(blobHandler.GetBlob)
+	case http.MethodDelete:
+		if !ctx.readOnly {
+			return http.HandlerFunc(blobHandler.DeleteBlob)
+		}
 	}
 
-	if !ctx.readOnly {
-		mhandler[http.MethodDelete] = http.HandlerFunc(blobHandler.DeleteBlob)
+	if ctx.readOnly {
+		return methodNotAllowedHandler("GET, HEAD")
 	}
-
-	return mhandler
+	return methodNotAllowedHandler("DELETE, GET, HEAD")
 }
 
 // blobHandler serves http blob requests.

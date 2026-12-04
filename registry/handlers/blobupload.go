@@ -11,7 +11,6 @@ import (
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
-	"github.com/gorilla/handlers"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -24,16 +23,32 @@ func blobUploadDispatcher(ctx *Context, r *http.Request) http.Handler {
 		UUID:    getUploadUUID(ctx),
 	}
 
-	handler := handlers.MethodHandler{
-		http.MethodGet:  http.HandlerFunc(buh.GetUploadStatus),
-		http.MethodHead: http.HandlerFunc(buh.GetUploadStatus),
+	var handler http.Handler
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		handler = http.HandlerFunc(buh.GetUploadStatus)
+	case http.MethodPost:
+		if !ctx.readOnly {
+			handler = http.HandlerFunc(buh.StartBlobUpload)
+		}
+	case http.MethodPatch:
+		if !ctx.readOnly {
+			handler = http.HandlerFunc(buh.PatchBlobData)
+		}
+	case http.MethodPut:
+		if !ctx.readOnly {
+			handler = http.HandlerFunc(buh.PutBlobUploadComplete)
+		}
+	case http.MethodDelete:
+		if !ctx.readOnly {
+			handler = http.HandlerFunc(buh.CancelBlobUpload)
+		}
 	}
-
-	if !ctx.readOnly {
-		handler[http.MethodPost] = http.HandlerFunc(buh.StartBlobUpload)
-		handler[http.MethodPatch] = http.HandlerFunc(buh.PatchBlobData)
-		handler[http.MethodPut] = http.HandlerFunc(buh.PutBlobUploadComplete)
-		handler[http.MethodDelete] = http.HandlerFunc(buh.CancelBlobUpload)
+	if handler == nil {
+		if ctx.readOnly {
+			return methodNotAllowedHandler("GET, HEAD")
+		}
+		return methodNotAllowedHandler("DELETE, GET, HEAD, PATCH, POST, PUT")
 	}
 
 	if buh.UUID != "" {

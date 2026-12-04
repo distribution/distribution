@@ -100,3 +100,16 @@ func toErrcodeErrors(err error) errcode.Errors {
 		return errcode.Errors{errcode.ErrorCodeUnknown.WithDetail(err)}
 	}
 }
+
+// methodNotAllowedHandler responds to OPTIONS with 200 OK and all other
+// disallowed methods with 405 Method Not Allowed, setting the Allow header.
+func methodNotAllowedHandler(allow string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", allow)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	})
+}

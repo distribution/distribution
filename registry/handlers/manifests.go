@@ -19,7 +19,6 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
-	"github.com/gorilla/handlers"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
@@ -62,17 +61,23 @@ func manifestDispatcher(ctx *Context, r *http.Request) http.Handler {
 		manifestHandler.Digest = dgst
 	}
 
-	mhandler := handlers.MethodHandler{
-		http.MethodGet:  http.HandlerFunc(manifestHandler.GetManifest),
-		http.MethodHead: http.HandlerFunc(manifestHandler.GetManifest),
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		return http.HandlerFunc(manifestHandler.GetManifest)
+	case http.MethodPut:
+		if !ctx.readOnly {
+			return http.HandlerFunc(manifestHandler.PutManifest)
+		}
+	case http.MethodDelete:
+		if !ctx.readOnly {
+			return http.HandlerFunc(manifestHandler.DeleteManifest)
+		}
 	}
 
-	if !ctx.readOnly {
-		mhandler[http.MethodPut] = http.HandlerFunc(manifestHandler.PutManifest)
-		mhandler[http.MethodDelete] = http.HandlerFunc(manifestHandler.DeleteManifest)
+	if ctx.readOnly {
+		return methodNotAllowedHandler("GET, HEAD")
 	}
-
-	return mhandler
+	return methodNotAllowedHandler("DELETE, GET, HEAD, PUT")
 }
 
 // manifestHandler handles http operations on image manifests.
