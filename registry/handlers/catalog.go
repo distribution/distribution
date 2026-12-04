@@ -10,19 +10,20 @@ import (
 
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
-	"github.com/gorilla/handlers"
 )
 
 const defaultReturnedEntries = 100
 
 func catalogDispatcher(ctx *Context, r *http.Request) http.Handler {
+	if r.Method != http.MethodGet {
+		return methodNotAllowedHandler("GET")
+	}
+
 	catalogHandler := &catalogHandler{
 		Context: ctx,
 	}
 
-	return handlers.MethodHandler{
-		http.MethodGet: http.HandlerFunc(catalogHandler.GetCatalog),
-	}
+	return http.HandlerFunc(catalogHandler.GetCatalog)
 }
 
 type catalogHandler struct {
