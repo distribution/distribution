@@ -10,6 +10,7 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
+	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
@@ -187,6 +188,82 @@ func TestReferrersLegacyTagUpgrade(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReferrersInvalidDigest(t *testing.T) {
+	env := newTestEnv(t, true)
+	defer env.Shutdown()
+	for _, invalid := range []string{"bogus", "sha256:abcd"} {
+		t.Run(invalid, func(t *testing.T) {
+			resp, err := http.Get(env.server.URL + "/v2/test/referrers/referrers/" + invalid)
+			checkErr(t, err, "requesting referrers for invalid digest")
+			defer resp.Body.Close()
+			checkResponse(t, "requesting referrers for invalid digest", resp, http.StatusBadRequest)
+			checkBodyHasErrorCodes(t, "requesting referrers for invalid digest", resp, errcode.ErrorCodeDigestInvalid)
+		})
+	}
+}
+
+func TestReferrersPullThroughCacheFallback(t *testing.T) {
+	upstream := newTestEnv(t, true)
+	defer upstream.Shutdown()
+	repo, err := reference.WithName("test/referrers-cache")
+	checkErr(t, err, "creating repository name")
+	pushScratch(t, upstream, repo)
+	prefix := upstream.server.URL + "/v2/" + repo.Name()
+	subject := digest.FromString("subject")
+	artifact, mediaType, payload := referrerArtifactPayload(t, subject, "application/vnd.example.cache", "upstream")
+	putReferrersTestManifest(t, prefix, artifact.String(), mediaType, json.RawMessage(payload))
+	tag := "sha256-" + subject.Encoded()
+	index := ocischema.ImageIndex{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: v1.MediaTypeImageIndex,
+		Manifests: []v1.Descriptor{{Digest: artifact, MediaType: mediaType, Size: int64(len(payload))}},
+	}
+	putReferrersTestManifest(t, prefix, tag, v1.MediaTypeImageIndex, index)
+	if got := getReferrersTestIndex(t, prefix+"/referrers/"+subject.String()).Manifests; len(got) != 1 || got[0].Digest != artifact {
+		t.Fatalf("upstream referrers = %+v, want %s", got, artifact)
+	}
+
+	config := upstream.config
+	config.Proxy.RemoteURL = upstream.server.URL
+	cache := newTestEnvWithConfig(t, &config)
+	defer cache.Shutdown()
+	t.Cleanup(func() { checkErr(t, cache.app.Shutdown(), "shutting down cache registry") })
+	prefix = cache.server.URL + "/v2/" + repo.Name()
+
+	assertUnavailable := func() {
+		t.Helper()
+		resp, err := http.Get(prefix + "/referrers/" + subject.String())
+		checkErr(t, err, "requesting referrers through the cache")
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("cache referrers returned %d, want %d to trigger fallback", resp.StatusCode, http.StatusNotFound)
+		}
+	}
+	assertUnavailable()
+
+	req, err := http.NewRequest(http.MethodGet, prefix+"/manifests/"+tag, nil)
+	checkErr(t, err, "building fallback tag request")
+	req.Header.Set("Accept", v1.MediaTypeImageIndex)
+	resp, err := http.DefaultClient.Do(req)
+	checkErr(t, err, "fetching fallback tag through the cache")
+	defer resp.Body.Close()
+	checkResponse(t, "fetching fallback tag through the cache", resp, http.StatusOK)
+	var fallback v1.Index
+	checkErr(t, json.NewDecoder(resp.Body).Decode(&fallback), "decoding fallback index")
+	if len(fallback.Manifests) != 1 || fallback.Manifests[0].Digest != artifact {
+		t.Fatalf("cache fallback index = %+v, want %s", fallback.Manifests, artifact)
+	}
+
+	req, err = http.NewRequest(http.MethodGet, prefix+"/manifests/"+artifact.String(), nil)
+	checkErr(t, err, "building referrer request")
+	req.Header.Set("Accept", mediaType)
+	resp, err = http.DefaultClient.Do(req)
+	checkErr(t, err, "fetching referrer through the cache")
+	defer resp.Body.Close()
+	checkResponse(t, "fetching referrer through the cache", resp, http.StatusOK)
+	assertUnavailable()
 }
 
 func getReferrersTestIndex(t *testing.T, endpoint string) v1.Index {

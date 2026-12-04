@@ -1538,7 +1538,7 @@ var routeDescriptors = []RouteDescriptor{
 	},
 	{
 		Name:        RouteNameReferrers,
-		Path:        "/v2/{name:" + reference.NameRegexp.String() + "}/referrers/{digest:" + digest.DigestRegexp.String() + "}",
+		Path:        "/v2/{name:" + reference.NameRegexp.String() + "}/referrers/{digest}",
 		Entity:      "Referrers",
 		Description: "List referrers for a given manifest digest, per OCI Distribution Spec v1.1.",
 		Methods: []MethodDescriptor{
