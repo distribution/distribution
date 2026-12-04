@@ -1309,14 +1309,17 @@ can follow redirects within the token service's HTTPS authority.
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
 
-The cache TTL counts from the most recent access: every successful cache hit
-refreshes the timer, so frequently-pulled blobs do not expire while traffic
-continues. When a TTL elapses the per-repository cache entry is dropped, but
-the underlying blob file is only vacuumed once no other repository (in the
-scheduler state or in the on-disk link tree) still references the digest.
-Orphan link files discovered on the storage tree at startup — for example
-state inherited from an older binary or an unclean shutdown — are picked up
-and rescheduled with the configured TTL.
+The TTL of a cached blob starts again each time the cache sends the blob to a
+client. A blob that clients pull frequently does not expire. The TTL of a
+cached manifest starts when the cache stores the manifest.
+
+More than one repository can use the same blob data. When the TTL of a blob
+expires in a repository, the cache removes the blob from that repository
+only. The cache removes the blob data when no repository uses the blob.
+
+At startup, the cache examines the storage. It gives the TTL from the
+configuration to each blob that has no expiry time. Expiry starts only after
+this step.
 
 Set `proxy.rangepassthrough: true` or
 `REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
