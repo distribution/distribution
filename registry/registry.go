@@ -171,8 +171,9 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	handler = otelHandler(handler)
 
 	server := &http.Server{
-		Handler:   handler,
-		Protocols: serverProtocols(config),
+		Handler:           handler,
+		Protocols:         serverProtocols(config),
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	return &Registry{
