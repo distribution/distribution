@@ -13,15 +13,23 @@ import (
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 )
 
-// closeResources closes all the provided resources after running the target
-// handler.
-func closeResources(handler http.Handler, closers ...io.Closer) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, closer := range closers {
-			defer closer.Close()
-		}
-		handler.ServeHTTP(w, r)
-	})
+const (
+	allowGet        = http.MethodGet
+	allowGetHead    = http.MethodGet + ", " + http.MethodHead
+	allowBlob       = http.MethodDelete + ", " + http.MethodGet + ", " + http.MethodHead
+	allowManifest   = http.MethodDelete + ", " + http.MethodGet + ", " + http.MethodHead + ", " + http.MethodPut
+	allowBlobUpload = http.MethodDelete + ", " + http.MethodGet + ", " + http.MethodHead + ", " + http.MethodPatch + ", " + http.MethodPost + ", " + http.MethodPut
+)
+
+// writeMethodNotAllowed responds to OPTIONS with 200 OK and all other
+// disallowed methods with 405 Method Not Allowed, setting the Allow header.
+func writeMethodNotAllowed(w http.ResponseWriter, r *http.Request, allow string) {
+	w.Header().Set("Allow", allow)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
 // copyFullPayload copies the payload of an HTTP request to destWriter. If it
@@ -99,17 +107,4 @@ func toErrcodeErrors(err error) errcode.Errors {
 	default:
 		return errcode.Errors{errcode.ErrorCodeUnknown.WithDetail(err)}
 	}
-}
-
-// methodNotAllowedHandler responds to OPTIONS with 200 OK and all other
-// disallowed methods with 405 Method Not Allowed, setting the Allow header.
-func methodNotAllowedHandler(allow string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Allow", allow)
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	})
 }

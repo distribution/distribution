@@ -9,40 +9,35 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-// blobDispatcher uses the request context to build a blobHandler.
-func blobDispatcher(ctx *Context, r *http.Request) http.Handler {
+// blobDispatcher handles http blob requests.
+func blobDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
 	dgst, err := getDigest(ctx)
 	if err != nil {
-
-		if err == errDigestNotAvailable {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				ctx.Errors = append(ctx.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(err))
-			})
-		}
-
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ctx.Errors = append(ctx.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(err))
-		})
+		ctx.Errors = append(ctx.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(err))
+		return
 	}
 
-	blobHandler := &blobHandler{
+	bh := blobHandler{
 		Context: ctx,
 		Digest:  dgst,
 	}
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		return http.HandlerFunc(blobHandler.GetBlob)
+		bh.GetBlob(w, r)
 	case http.MethodDelete:
-		if !ctx.readOnly {
-			return http.HandlerFunc(blobHandler.DeleteBlob)
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
 		}
+		bh.DeleteBlob(w, r)
+	default:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		writeMethodNotAllowed(w, r, allowBlob)
 	}
-
-	if ctx.readOnly {
-		return methodNotAllowedHandler("GET, HEAD")
-	}
-	return methodNotAllowedHandler("DELETE, GET, HEAD")
 }
 
 // blobHandler serves http blob requests.

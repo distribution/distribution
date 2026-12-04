@@ -41,10 +41,9 @@ const (
 	numStorageTypes                        // 4
 )
 
-// manifestDispatcher takes the request context and builds the
-// appropriate handler for handling manifest requests.
-func manifestDispatcher(ctx *Context, r *http.Request) http.Handler {
-	manifestHandler := &manifestHandler{
+// manifestDispatcher handles http operations on image manifests.
+func manifestDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	imh := manifestHandler{
 		Context: ctx,
 	}
 	ref := getReference(ctx)
@@ -53,31 +52,36 @@ func manifestDispatcher(ctx *Context, r *http.Request) http.Handler {
 		if strings.ContainsRune(ref, ':') {
 			// Looks like a digest but failed to parse; reject rather than treating the malformed digest as a tag name.
 			ctx.Errors = append(ctx.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(err))
-			return http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+			return
 		}
 		// We just have a tag
-		manifestHandler.Tag = ref
+		imh.Tag = ref
 	} else {
-		manifestHandler.Digest = dgst
+		imh.Digest = dgst
 	}
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		return http.HandlerFunc(manifestHandler.GetManifest)
+		imh.GetManifest(w, r)
 	case http.MethodPut:
-		if !ctx.readOnly {
-			return http.HandlerFunc(manifestHandler.PutManifest)
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
 		}
+		imh.PutManifest(w, r)
 	case http.MethodDelete:
-		if !ctx.readOnly {
-			return http.HandlerFunc(manifestHandler.DeleteManifest)
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
 		}
+		imh.DeleteManifest(w, r)
+	default:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		writeMethodNotAllowed(w, r, allowManifest)
 	}
-
-	if ctx.readOnly {
-		return methodNotAllowedHandler("GET, HEAD")
-	}
-	return methodNotAllowedHandler("DELETE, GET, HEAD, PUT")
 }
 
 // manifestHandler handles http operations on image manifests.

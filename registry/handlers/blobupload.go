@@ -15,53 +15,48 @@ import (
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// blobUploadDispatcher constructs and returns the blob upload handler for the
-// given request context.
-func blobUploadDispatcher(ctx *Context, r *http.Request) http.Handler {
-	buh := &blobUploadHandler{
+// blobUploadDispatcher handles the http blob upload process.
+func blobUploadDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	buh := blobUploadHandler{
 		Context: ctx,
 		UUID:    getUploadUUID(ctx),
 	}
 
-	var handler http.Handler
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		handler = http.HandlerFunc(buh.GetUploadStatus)
-	case http.MethodPost:
-		if !ctx.readOnly {
-			handler = http.HandlerFunc(buh.StartBlobUpload)
-		}
-	case http.MethodPatch:
-		if !ctx.readOnly {
-			handler = http.HandlerFunc(buh.PatchBlobData)
-		}
-	case http.MethodPut:
-		if !ctx.readOnly {
-			handler = http.HandlerFunc(buh.PutBlobUploadComplete)
-		}
-	case http.MethodDelete:
-		if !ctx.readOnly {
-			handler = http.HandlerFunc(buh.CancelBlobUpload)
-		}
-	}
-	if handler == nil {
+		buh.GetUploadStatus(w, r)
+		return
+	case http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete:
 		if ctx.readOnly {
-			return methodNotAllowedHandler("GET, HEAD")
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
 		}
-		return methodNotAllowedHandler("DELETE, GET, HEAD, PATCH, POST, PUT")
+	default:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		writeMethodNotAllowed(w, r, allowBlobUpload)
+		return
 	}
 
 	if buh.UUID != "" {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			return handler
+		if !buh.resumeBlobUpload(ctx, r) {
+			return
 		}
-		if h := buh.ResumeBlobUpload(ctx, r); h != nil {
-			return h
-		}
-		return closeResources(handler, buh.Upload)
+		defer buh.Upload.Close()
 	}
 
-	return handler
+	switch r.Method {
+	case http.MethodPost:
+		buh.StartBlobUpload(w, r)
+	case http.MethodPatch:
+		buh.PatchBlobData(w, r)
+	case http.MethodPut:
+		buh.PutBlobUploadComplete(w, r)
+	case http.MethodDelete:
+		buh.CancelBlobUpload(w, r)
+	}
 }
 
 // blobUploadHandler handles the http blob upload process.
@@ -309,28 +304,25 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (buh *blobUploadHandler) ResumeBlobUpload(ctx *Context, r *http.Request) http.Handler {
+func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bool {
 	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.FormValue("_state"))
 	if err != nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
-		})
+		dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
+		return false
 	}
 	buh.State = state
 
 	if state.Name != ctx.Repository.Named().Name() {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dcontext.GetLogger(ctx).Infof("mismatched repository name in upload state: %q != %q", state.Name, buh.Repository.Named().Name())
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
-		})
+		dcontext.GetLogger(ctx).Infof("mismatched repository name in upload state: %q != %q", state.Name, buh.Repository.Named().Name())
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
+		return false
 	}
 
 	if state.UUID != buh.UUID {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, buh.UUID)
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
-		})
+		dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, buh.UUID)
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
+		return false
 	}
 
 	blobs := ctx.Repository.Blobs(buh)
@@ -338,24 +330,22 @@ func (buh *blobUploadHandler) ResumeBlobUpload(ctx *Context, r *http.Request) ht
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error resolving upload: %v", err)
 		if err == distribution.ErrBlobUploadUnknown {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
-			})
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
+			return false
 		}
 
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-		})
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+		return false
 	}
 	buh.Upload = upload
 
 	if size := upload.Size(); size != buh.State.Offset {
 		dcontext.GetLogger(ctx).Errorf("upload resumed at wrong offset: %d != %d", size, buh.State.Offset)
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeRangeInvalid.WithDetail(err))
-		})
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeRangeInvalid.WithDetail(err))
+		_ = upload.Close()
+		return false
 	}
-	return nil
+	return true
 }
 
 // blobUploadResponse provides a standard request for uploading blobs and
