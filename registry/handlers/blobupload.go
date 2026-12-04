@@ -96,7 +96,7 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 	upload, err := blobs.Create(buh, options...)
 	if err != nil {
 		if ebm, ok := err.(distribution.ErrBlobMounted); ok {
-			if err := buh.writeBlobCreatedHeaders(w, ebm.Descriptor); err != nil {
+			if err := buh.writeBlobCreatedHeaders(w, r, ebm.Descriptor); err != nil {
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 			}
 		} else if err == distribution.ErrUnsupported {
@@ -286,7 +286,7 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 
 		return
 	}
-	if err := buh.writeBlobCreatedHeaders(w, desc); err != nil {
+	if err := buh.writeBlobCreatedHeaders(w, r, desc); err != nil {
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 		return
 	}
@@ -377,7 +377,7 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 		return err
 	}
 
-	uploadURL, err := buh.urlBuilder.BuildBlobUploadChunkURL(
+	uploadURL, err := buh.getURLBuilder(r).BuildBlobUploadChunkURL(
 		buh.Repository.Named(), buh.Upload.ID(),
 		url.Values{
 			"_state": []string{token},
@@ -426,12 +426,12 @@ func (buh *blobUploadHandler) createBlobMountOption(fromRepo, mountDigest string
 // writeBlobCreatedHeaders writes the standard headers describing a newly
 // created blob. A 201 Created is written as well as the canonical URL and
 // blob digest.
-func (buh *blobUploadHandler) writeBlobCreatedHeaders(w http.ResponseWriter, desc v1.Descriptor) error {
+func (buh *blobUploadHandler) writeBlobCreatedHeaders(w http.ResponseWriter, r *http.Request, desc v1.Descriptor) error {
 	ref, err := reference.WithDigest(buh.Repository.Named(), desc.Digest)
 	if err != nil {
 		return err
 	}
-	blobURL, err := buh.urlBuilder.BuildBlobURL(ref)
+	blobURL, err := buh.getURLBuilder(r).BuildBlobURL(ref)
 	if err != nil {
 		return err
 	}
