@@ -3719,20 +3719,19 @@ func TestManifestPutOCISubjectHeader(t *testing.T) {
 				t.Fatalf("getting manifest payload: %v", err)
 			}
 
-			var manifestURL string
+			var ref reference.Named
 			if test.byDigest {
-				ref, err := reference.WithDigest(repo, digest.FromBytes(payload))
-				if err == nil {
-					manifestURL, err = env.builder.BuildManifestURL(ref)
-				}
+				ref, err = reference.WithDigest(repo, digest.FromBytes(payload))
 			} else {
-				ref, err := reference.WithTag(repo, "latest")
-				if err == nil {
-					manifestURL, err = env.builder.BuildManifestURL(ref)
-				}
+				ref, err = reference.WithTag(repo, "latest")
 			}
 			if err != nil {
 				t.Fatalf("creating manifest reference: %v", err)
+			}
+
+			manifestURL, err := env.builder.BuildManifestURL(ref)
+			if err != nil {
+				t.Fatalf("building manifest URL: %v", err)
 			}
 
 			req, err := http.NewRequest(http.MethodPut, manifestURL, bytes.NewReader(payload))
