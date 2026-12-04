@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"reflect"
 	"strings"
@@ -38,18 +37,12 @@ func TestAppDispatcher(t *testing.T) {
 	app := &App{
 		Config:   &configuration.Configuration{},
 		Context:  ctx,
-		router:   v2.Router(),
+		router:   newV2Router(""),
 		driver:   driver,
 		registry: registry,
 	}
 	server := httptest.NewServer(app)
 	defer server.Close()
-	router := v2.Router()
-
-	serverURL, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatalf("error parsing server url: %v", err)
-	}
 
 	varCheckingDispatcher := func(expectedVars map[string]string) dispatchFunc {
 		return func(ctx *Context, r *http.Request) http.Handler {
@@ -81,55 +74,45 @@ func TestAppDispatcher(t *testing.T) {
 		}
 	}
 
-	// unflatten a list of variables, suitable for gorilla/mux, to a map[string]string
-	unflatten := func(vars []string) map[string]string {
-		m := make(map[string]string)
-		for i := 0; i < len(vars)-1; i = i + 2 {
-			m[vars[i]] = vars[i+1]
-		}
-
-		return m
-	}
-
 	for _, testcase := range []struct {
 		endpoint string
-		vars     []string
+		path     string
+		vars     map[string]string
 	}{
 		{
 			endpoint: v2.RouteNameManifest,
-			vars: []string{
-				"name", "foo/bar",
-				"reference", "sometag",
+			path:     "/v2/foo/bar/manifests/sometag",
+			vars: map[string]string{
+				"name":      "foo/bar",
+				"reference": "sometag",
 			},
 		},
 		{
 			endpoint: v2.RouteNameTags,
-			vars: []string{
-				"name", "foo/bar",
+			path:     "/v2/foo/bar/tags/list",
+			vars: map[string]string{
+				"name": "foo/bar",
 			},
 		},
 		{
 			endpoint: v2.RouteNameBlobUpload,
-			vars: []string{
-				"name", "foo/bar",
+			path:     "/v2/foo/bar/blobs/uploads/",
+			vars: map[string]string{
+				"name": "foo/bar",
 			},
 		},
 		{
 			endpoint: v2.RouteNameBlobUploadChunk,
-			vars: []string{
-				"name", "foo/bar",
-				"uuid", "theuuid",
+			path:     "/v2/foo/bar/blobs/uploads/theuuid",
+			vars: map[string]string{
+				"name": "foo/bar",
+				"uuid": "theuuid",
 			},
 		},
 	} {
-		app.register(testcase.endpoint, varCheckingDispatcher(unflatten(testcase.vars)))
-		route := router.GetRoute(testcase.endpoint).Host(serverURL.Host)
-		u, err := route.URL(testcase.vars...)
-		if err != nil {
-			t.Fatal(err)
-		}
+		app.register(testcase.endpoint, varCheckingDispatcher(testcase.vars))
 
-		resp, err := http.Get(u.String())
+		resp, err := http.Get(server.URL + testcase.path)
 		if err != nil {
 			t.Fatal(err)
 		}
