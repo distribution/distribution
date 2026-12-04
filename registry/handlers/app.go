@@ -514,6 +514,7 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 			Headers:           endpoint.Headers,
 			IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
 			Ignore:            endpoint.Ignore,
+			PropagateBaggage:  endpoint.PropagateBaggage,
 		})
 
 		sinks = append(sinks, endpoint)
