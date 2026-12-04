@@ -1315,6 +1315,12 @@ paths, queries, and fragments are invalid. To replace the entire list from the
 environment, set `REGISTRY_PROXY_TRUSTEDREALMS='["https://auth.example.com"]'`.
 Token requests may follow redirects only within the initial token service's origin.
 
+The registry at `remoteurl` may use a private address. When it redirects a pull
+to a different scheme, hostname, or port, the cache resolves the destination
+locally and connects only to public IP addresses. This also applies with a
+forward proxy, including `socks5h`. HTTP and HTTPS proxies must allow `CONNECT`
+to the numeric destination IP and port, including port 80 for plain HTTP.
+
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `remoteurl`| yes     | The URL of the upstream registry.                     |
