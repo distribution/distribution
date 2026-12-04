@@ -96,8 +96,28 @@ func (pbs *proxyBlobStore) serveLocal(ctx context.Context, w http.ResponseWriter
 		return false, nil
 	}
 
+	// Start the TTL again before the response, so that the blob does not
+	// expire while a client downloads it.
+	pbs.schedule(ctx, dgst)
+
 	proxyMetrics.BlobPush(uint64(localDesc.Size), true)
 	return true, pbs.localStore.ServeBlob(ctx, w, r, dgst)
+}
+
+// schedule starts the TTL of dgst in this repository again. It only logs a
+// failure, because a missed refresh must not fail the pull.
+func (pbs *proxyBlobStore) schedule(ctx context.Context, dgst digest.Digest) {
+	if pbs.scheduler == nil || pbs.ttl == nil {
+		return
+	}
+	blobRef, err := reference.WithDigest(pbs.repositoryName, dgst)
+	if err != nil {
+		dcontext.GetLogger(ctx).Errorf("Error creating reference: %s", err)
+		return
+	}
+	if err := pbs.scheduler.AddBlob(blobRef, *pbs.ttl); err != nil {
+		dcontext.GetLogger(ctx).Errorf("Error adding blob: %s", err)
+	}
 }
 
 func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) (bool, error) {
@@ -189,6 +209,12 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 		return err
 	}
 
+	// Block the expiry of the digest until the new link has a scheduler
+	// entry. Otherwise the expiry can remove the blob data of this link.
+	if pbs.scheduler != nil {
+		defer pbs.scheduler.LockDigest(dgst)()
+	}
+
 	_, err = bw.Commit(writerCtx, desc)
 	if err != nil {
 		return err
@@ -249,10 +275,16 @@ func (pbs *proxyBlobStore) Get(ctx context.Context, dgst digest.Digest) ([]byte,
 		return []byte{}, err
 	}
 
+	// Block the expiry of the digest until the new link has a scheduler entry.
+	if pbs.scheduler != nil {
+		defer pbs.scheduler.LockDigest(dgst)()
+	}
+
 	_, err = pbs.localStore.Put(ctx, "", blob)
 	if err != nil {
 		return []byte{}, err
 	}
+	pbs.schedule(ctx, dgst)
 	return blob, nil
 }
 

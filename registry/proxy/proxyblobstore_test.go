@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -704,5 +705,95 @@ func TestProxyStoreServeInflightUsesWrite(t *testing.T) {
 	}
 	if w.Body.Len() != 10 {
 		t.Errorf("body length = %d, want 10", w.Body.Len())
+	}
+}
+
+// startScheduler starts the scheduler of te with ttl. It returns the number
+// of blobs that expired.
+func startScheduler(t *testing.T, te *testEnv, ttl time.Duration) *atomic.Int32 {
+	t.Helper()
+	expired := new(atomic.Int32)
+	te.store.ttl = &ttl
+	te.store.scheduler.OnBlobExpire(func(reference.Reference) error {
+		expired.Add(1)
+		return nil
+	})
+	if err := te.store.scheduler.Start(); err != nil {
+		t.Fatalf("unable to start scheduler: %v", err)
+	}
+	t.Cleanup(func() { _ = te.store.scheduler.Stop() })
+	return expired
+}
+
+func serveBlob(te *testEnv, dgst digest.Digest) error {
+	r, err := http.NewRequest(http.MethodGet, "", nil)
+	if err != nil {
+		return err
+	}
+	return te.store.ServeBlob(te.ctx, httptest.NewRecorder(), r, dgst)
+}
+
+// Each pull must start the TTL of the blob again.
+func TestProxyStoreServeRefreshesTTL(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 10, 1)
+	ttl := 400 * time.Millisecond
+	expired := startScheduler(t, te, ttl)
+
+	// The pulls continue for longer than the TTL of the first pull.
+	for range 6 {
+		if err := serveBlob(te, te.inRemote[0].Digest); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(ttl / 4)
+	}
+	if expired.Load() != 0 {
+		t.Fatal("the blob expired although each pull must start its TTL again")
+	}
+}
+
+// Get must schedule the expiry of the blob that it stores.
+func TestProxyStoreGetSchedulesBlob(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 10, 1)
+	startScheduler(t, te, time.Hour)
+	dgst := te.inRemote[0].Digest
+
+	if _, err := te.store.Get(te.ctx, dgst); err != nil {
+		t.Fatal(err)
+	}
+
+	other, _ := reference.WithName("foo/other")
+	ref, _ := reference.WithDigest(other, dgst)
+	if !te.store.scheduler.Shared(ref) {
+		t.Fatal("Get stored the blob but did not schedule its expiry")
+	}
+}
+
+// A pull must hold the digest lock while it links and schedules the blob.
+func TestProxyStoreServeWaitsForDigestLock(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 10, 1)
+	dgst := te.inRemote[0].Digest
+
+	unlock := te.store.scheduler.LockDigest(dgst)
+	done := make(chan error, 1)
+	go func() { done <- serveBlob(te, dgst) }()
+
+	select {
+	case <-done:
+		t.Fatal("ServeBlob stored the blob without the digest lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := te.store.localStore.Stat(te.ctx, dgst); err == nil {
+		t.Fatal("the blob has a link before ServeBlob got the digest lock")
+	}
+
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.store.localStore.Stat(te.ctx, dgst); err != nil {
+		t.Fatalf("ServeBlob did not store the blob: %v", err)
 	}
 }
