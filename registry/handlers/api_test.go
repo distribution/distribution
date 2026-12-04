@@ -3372,6 +3372,96 @@ func TestProxyManifestGetByTag(t *testing.T) {
 	})
 }
 
+func TestLegacyOCIManifestWithoutArtifactType(t *testing.T) {
+	env := newTestEnv(t, false)
+	t.Cleanup(env.Shutdown)
+
+	name, err := reference.WithName("test/legacy-artifact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushScratch(t, env, name)
+	manifest, err := ocischema.FromStruct(ocischema.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: v1.MediaTypeImageManifest,
+		Config:    emptyJSONDescriptor,
+		Layers:    []distribution.Descriptor{emptyJSONDescriptor},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contentType, payload, err := manifest.Payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ref, err := reference.WithDigest(name, digest.FromBytes(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestURL, err := env.builder.BuildManifestURL(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("reject new upload", func(t *testing.T) {
+		req, err := http.NewRequestWithContext(env.ctx, http.MethodPut, manifestURL, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		resp, err := env.server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			maybeDumpResponse(t, resp)
+			t.Fatalf("PUT status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+		}
+		checkBodyHasErrorCodes(t, "uploading a manifest without an artifact type", resp, errcode.ErrorCodeManifestInvalid)
+	})
+
+	// Seed storage as if the manifest was uploaded before artifact type validation.
+	repo, err := env.app.registry.Repository(env.ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifests, err := repo.Manifests(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifests.Put(env.ctx, manifest); err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := http.NewRequestWithContext(env.ctx, http.MethodGet, manifestURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept", contentType)
+	resp, err := env.server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		maybeDumpResponse(t, resp)
+		t.Fatalf("GET status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	checkHeaders(t, resp, http.Header{
+		"Content-Type":          {contentType},
+		"Docker-Content-Digest": {ref.Digest().String()},
+	})
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(body, payload) {
+		t.Errorf("GET body = %q, want stored manifest %q", body, payload)
+	}
+}
+
 func TestArtifactManifest(t *testing.T) {
 	for name, test := range map[string]struct {
 		manifest      func(*testing.T, *testEnv, reference.Named) distribution.Manifest

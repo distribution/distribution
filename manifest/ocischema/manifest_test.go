@@ -343,12 +343,12 @@ func TestArtifactManifest(t *testing.T) {
 			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.catgif",
 		},
-		"invalid_artifact": {
+		"legacy_artifact_without_type": {
 			manifest: Manifest{
 				Versioned: specs.Versioned{
 					SchemaVersion: 2,
 				},
-				Config: emptyJSONDescriptor, // This MUST have an artifactType
+				Config: emptyJSONDescriptor,
 				Layers: []distribution.Descriptor{
 					{
 						MediaType: "image/gif",
@@ -357,7 +357,8 @@ func TestArtifactManifest(t *testing.T) {
 					},
 				},
 			},
-			expectValid: false,
+			expectValid:          true,
+			expectedArtifactType: v1.MediaTypeEmptyJSON,
 		},
 		"annotation_artifact": {
 			manifest: Manifest{

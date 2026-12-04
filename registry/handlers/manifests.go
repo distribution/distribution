@@ -274,6 +274,11 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(err))
 		return
 	}
+	if image, ok := manifest.(*ocischema.DeserializedManifest); ok && image.Config.MediaType == v1.MediaTypeEmptyJSON && image.ArtifactType == "" {
+		detail := fmt.Sprintf("if config.mediaType is '%s' then artifactType must be set", v1.MediaTypeEmptyJSON)
+		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
+		return
+	}
 
 	if imh.Digest != "" {
 		if desc.Digest != imh.Digest {
