@@ -83,19 +83,24 @@ func (lbs *linkedBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter
 }
 
 func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
+	desc, err := lbs.put(ctx, mediaType, p)
+	if err != nil {
+		return v1.Descriptor{}, err
+	}
+
+	if err := lbs.publish(ctx, desc); err != nil {
+		return v1.Descriptor{}, err
+	}
+
+	return desc, nil
+}
+
+// put stores content globally without making it available from this repository.
+func (lbs *linkedBlobStore) put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
 	// Place the data in the blob store first.
 	desc, err := lbs.blobStore.Put(ctx, mediaType, p)
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error putting into main store: %v", err)
-		return v1.Descriptor{}, err
-	}
-
-	// Publish the descriptor only after the repository link is written.
-	if err := lbs.linkBlob(ctx, desc); err != nil {
-		return v1.Descriptor{}, err
-	}
-
-	if err := lbs.blobAccessController.SetDescriptor(ctx, desc.Digest, desc); err != nil {
 		return v1.Descriptor{}, err
 	}
 
@@ -104,6 +109,15 @@ func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte)
 	// repository.
 
 	return desc, nil
+}
+
+// publish makes globally stored content available from this repository.
+func (lbs *linkedBlobStore) publish(ctx context.Context, desc v1.Descriptor) error {
+	if err := lbs.linkBlob(ctx, desc); err != nil {
+		return err
+	}
+
+	return lbs.blobAccessController.SetDescriptor(ctx, desc.Digest, desc)
 }
 
 type optionFunc func(any) error
@@ -238,11 +252,14 @@ func (lbs *linkedBlobStore) Enumerate(ctx context.Context, ingestor func(digest.
 		return err
 	}
 	return lbs.driver.Walk(ctx, rootPath, func(fileInfo driver.FileInfo) error {
-		// exit early if directory...
+		filePath := fileInfo.Path()
 		if fileInfo.IsDir() {
+			// Reverse links are not manifest revisions.
+			if path.Base(filePath) == referrersDirectory {
+				return driver.ErrSkipDir
+			}
 			return nil
 		}
-		filePath := fileInfo.Path()
 
 		// check if it's a link
 		_, fileName := path.Split(filePath)

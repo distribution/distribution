@@ -115,6 +115,10 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	app.register(v2.RouteNameManifest, manifestDispatcher)
 	app.register(v2.RouteNameCatalog, catalogDispatcher)
 	app.register(v2.RouteNameTags, tagsDispatcher)
+	if !app.isCache {
+		// Clients can still use the upstream fallback tag through a cache.
+		app.register(v2.RouteNameReferrers, referrersDispatcher)
+	}
 	app.register(v2.RouteNameBlob, blobDispatcher)
 	app.register(v2.RouteNameBlobUpload, blobUploadDispatcher)
 	app.register(v2.RouteNameBlobUploadChunk, blobUploadDispatcher)
@@ -782,6 +786,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 
+			context.repository = repository
 			if app.events.sink != nil {
 				// assign and decorate the authorized repository with an event bridge.
 				context.Repository, context.RepositoryRemover = notifications.Listen(

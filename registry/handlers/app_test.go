@@ -35,16 +35,16 @@ func TestAppDispatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error creating registry: %v", err)
 	}
+	router := v2.RouterWithPrefix("")
 	app := &App{
 		Config:   &configuration.Configuration{},
 		Context:  ctx,
-		router:   v2.Router(),
+		router:   router,
 		driver:   driver,
 		registry: registry,
 	}
 	server := httptest.NewServer(app)
 	defer server.Close()
-	router := v2.Router()
 
 	serverURL, err := url.Parse(server.URL)
 	if err != nil {
