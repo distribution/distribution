@@ -10,17 +10,15 @@ import (
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 )
 
-// tagsDispatcher constructs the tags handler api endpoint.
-func tagsDispatcher(ctx *Context, r *http.Request) http.Handler {
+// tagsDispatcher handles requests for lists of tags under a repository name.
+func tagsDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
 	if r.Method != http.MethodGet {
-		return methodNotAllowedHandler("GET")
+		writeMethodNotAllowed(w, r, allowGet)
+		return
 	}
 
-	tagsHandler := &tagsHandler{
-		Context: ctx,
-	}
-
-	return http.HandlerFunc(tagsHandler.GetTags)
+	th := tagsHandler{Context: ctx}
+	th.GetTags(w, r)
 }
 
 // tagsHandler handles requests for lists of tags under a repository name.

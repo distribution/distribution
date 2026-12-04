@@ -14,16 +14,14 @@ import (
 
 const defaultReturnedEntries = 100
 
-func catalogDispatcher(ctx *Context, r *http.Request) http.Handler {
+func catalogDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
 	if r.Method != http.MethodGet {
-		return methodNotAllowedHandler("GET")
+		writeMethodNotAllowed(w, r, allowGet)
+		return
 	}
 
-	catalogHandler := &catalogHandler{
-		Context: ctx,
-	}
-
-	return http.HandlerFunc(catalogHandler.GetCatalog)
+	ch := catalogHandler{Context: ctx}
+	ch.GetCatalog(w, r)
 }
 
 type catalogHandler struct {

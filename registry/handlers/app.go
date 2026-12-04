@@ -109,8 +109,8 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	}
 
 	// Register the handler dispatchers.
-	app.register(v2.RouteNameBase, func(ctx *Context, r *http.Request) http.Handler {
-		return http.HandlerFunc(apiBase)
+	app.register(v2.RouteNameBase, func(_ *Context, r *http.Request, w http.ResponseWriter) {
+		apiBase(w, r)
 	})
 	app.register(v2.RouteNameManifest, manifestDispatcher)
 	app.register(v2.RouteNameCatalog, catalogDispatcher)
@@ -708,11 +708,8 @@ func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	app.router.ServeHTTP(w, r)
 }
 
-// dispatchFunc takes a context and request and returns a constructed handler
-// for the route. The dispatcher will use this to dynamically create request
-// specific handlers for each endpoint without creating a new router for each
-// request.
-type dispatchFunc func(ctx *Context, r *http.Request) http.Handler
+// dispatchFunc handles a routed request using the prepared request context.
+type dispatchFunc func(ctx *Context, r *http.Request, w http.ResponseWriter)
 
 // TODO(stevvooe): dispatchers should probably have some validation error
 // chain with proper error reporting.
@@ -804,7 +801,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			}
 		}
 
-		dispatch(context, r).ServeHTTP(w, r)
+		dispatch(context, r, w)
 	})
 }
 

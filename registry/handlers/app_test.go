@@ -52,7 +52,7 @@ func TestAppDispatcher(t *testing.T) {
 	}
 
 	varCheckingDispatcher := func(expectedVars map[string]string) dispatchFunc {
-		return func(ctx *Context, r *http.Request) http.Handler {
+		return func(ctx *Context, r *http.Request, w http.ResponseWriter) {
 			// Always checks the same name context
 			if ctx.Repository.Named().Name() != getName(ctx) {
 				t.Fatalf("unexpected name: %q != %q", ctx.Repository.Named().Name(), "foo/bar")
@@ -75,9 +75,7 @@ func TestAppDispatcher(t *testing.T) {
 				}
 			}
 
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			})
+			w.WriteHeader(http.StatusOK)
 		}
 	}
 
