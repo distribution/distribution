@@ -111,7 +111,7 @@ func (r *referenceHandler) linkedReferrers(ctx context.Context, subject digest.D
 	if err != nil {
 		return nil, err
 	}
-	referrersRoot := path.Join(manifestPath, "_referrers")
+	referrersRoot := path.Join(manifestPath, referrersDirectory)
 
 	// List artifact type directories under _referrers/
 	typeDirs, err := r.blobStore.driver.List(ctx, referrersRoot)

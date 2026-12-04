@@ -252,11 +252,14 @@ func (lbs *linkedBlobStore) Enumerate(ctx context.Context, ingestor func(digest.
 		return err
 	}
 	return lbs.driver.Walk(ctx, rootPath, func(fileInfo driver.FileInfo) error {
-		// exit early if directory...
+		filePath := fileInfo.Path()
 		if fileInfo.IsDir() {
+			// Reverse links are not manifest revisions.
+			if path.Base(filePath) == referrersDirectory {
+				return driver.ErrSkipDir
+			}
 			return nil
 		}
-		filePath := fileInfo.Path()
 
 		// check if it's a link
 		_, fileName := path.Split(filePath)

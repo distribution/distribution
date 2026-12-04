@@ -12,6 +12,7 @@ import (
 const (
 	storagePathVersion = "v2"                // fixed storage layout version
 	storagePathRoot    = "/docker/registry/" // all driver paths have a prefix
+	referrersDirectory = "_referrers"
 
 	// TODO(stevvooe): Get rid of the "storagePathRoot". Initially, we though
 	// storage path root would configurable for all drivers through this
@@ -267,7 +268,7 @@ func pathFor(spec pathSpec) (string, error) {
 			return "", err
 		}
 
-		return path.Join(manifestPath, "_referrers", artifactType, path.Join(components...), "link"), nil
+		return path.Join(manifestPath, referrersDirectory, artifactType, path.Join(components...), "link"), nil
 	default:
 		// TODO(sday): This is an internal error. Ensure it doesn't escape (panic?).
 		return "", fmt.Errorf("unknown path spec: %#v", v)

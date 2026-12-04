@@ -6,7 +6,9 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
+	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
@@ -63,6 +65,63 @@ func TestReferrersDescriptorMediaTypes(t *testing.T) {
 	if len(filtered) != 0 {
 		t.Errorf("image index media type matched artifact type filter: %+v", filtered)
 	}
+}
+
+func TestReferrersSurviveSubjectGC(t *testing.T) {
+	env := newFilesystemTestEnv(t, true)
+	defer env.Shutdown()
+	repo, err := reference.WithName("test/referrers-gc")
+	checkErr(t, err, "creating repository name")
+	prefix := env.server.URL + "/v2/" + repo.Name()
+
+	index := ocischema.ImageIndex{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: v1.MediaTypeImageIndex,
+		Manifests: []v1.Descriptor{},
+	}
+	subject := putReferrersTestManifest(t, prefix, "subject", v1.MediaTypeImageIndex, index)
+	pushScratch(t, env, repo)
+	referrer, mediaType, payload := referrerArtifactPayload(t, subject, "application/vnd.example.gc", "kept")
+	putReferrersTestManifest(t, prefix, "keep", mediaType, json.RawMessage(payload))
+
+	repository, err := env.app.registry.Repository(t.Context(), repo)
+	checkErr(t, err, "getting repository")
+	manifests, err := repository.Manifests(t.Context())
+	checkErr(t, err, "getting manifest service")
+	counts := make(map[digest.Digest]int)
+	err = manifests.(distribution.ManifestEnumerator).Enumerate(t.Context(), func(dgst digest.Digest) error {
+		counts[dgst]++
+		return nil
+	})
+	checkErr(t, err, "enumerating manifest revisions")
+	if len(counts) != 2 || counts[subject] != 1 || counts[referrer] != 1 {
+		t.Fatalf("enumerated revisions = %v, want subject and referrer once each", counts)
+	}
+
+	removed, err := httpDelete(prefix + "/manifests/subject")
+	checkErr(t, err, "untagging subject")
+	defer removed.Body.Close()
+	checkResponse(t, "untagging subject", removed, http.StatusAccepted)
+	checkErr(t, storage.MarkAndSweep(t.Context(), env.app.driver, env.app.registry, storage.GCOpts{
+		RemoveUntagged: true,
+		Quiet:          true,
+	}), "garbage collecting untagged manifests")
+
+	exists, err := manifests.Exists(t.Context(), subject)
+	checkErr(t, err, "checking collected subject")
+	if exists {
+		t.Fatal("untagged subject survived garbage collection")
+	}
+	assertReferrer := func() {
+		t.Helper()
+		listed := getReferrersTestIndex(t, prefix+"/referrers/"+subject.String()).Manifests
+		if len(listed) != 1 || listed[0].Digest != referrer {
+			t.Fatalf("referrers = %+v, want tagged referrer %s", listed, referrer)
+		}
+	}
+	assertReferrer()
+	putReferrersTestManifest(t, prefix, "subject", v1.MediaTypeImageIndex, index)
+	assertReferrer()
 }
 
 func getReferrersTestIndex(t *testing.T, endpoint string) v1.Index {
