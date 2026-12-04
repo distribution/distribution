@@ -675,6 +675,7 @@ type Endpoint struct {
 	Backoff           time.Duration `yaml:"backoff"`           // backoff duration
 	IgnoredMediaTypes []string      `yaml:"ignoredmediatypes"` // target media types to ignore
 	Ignore            Ignore        `yaml:"ignore"`            // ignore event types
+	PropagateBaggage  bool          `yaml:"propagatebaggage"`  // send the baggage of the request that generated an event
 }
 
 // Events configures notification events.

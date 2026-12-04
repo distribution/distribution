@@ -275,6 +275,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: false
 redis:
   tls:
     certificate: /path/to/cert.crt
@@ -1077,6 +1078,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: false
 ```
 
 The notifications option is **optional** and currently may contain a single
@@ -1098,6 +1100,7 @@ accept event notifications.
 | `backoff` | yes      | How long the system backs off before retrying after a failure. A positive integer and an optional suffix indicating the unit of time, which may be `ns`, `us`, `ms`, `s`, `m`, or `h`. If you omit the unit of time, `ns` is used. |
 | `ignoredmediatypes`|no| A list of target media types to ignore. Events with these target media types are not published to the endpoint. |
 | `ignore`  |no| Events with these mediatypes or actions are not published to the endpoint. |
+| `propagatebaggage` |no| If `true`, the `baggage` header of the request that generated an event is sent to the endpoint along with its trace context. See [Trace context](notifications.md#trace-context). |
 
 #### `ignore`
 
