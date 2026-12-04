@@ -783,6 +783,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 
+			context.repository = repository
 			if app.events.sink != nil {
 				// assign and decorate the authorized repository with an event bridge.
 				context.Repository, context.RepositoryRemover = notifications.Listen(

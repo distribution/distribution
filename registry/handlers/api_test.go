@@ -2734,6 +2734,8 @@ func putManifest(t *testing.T, msg, url, contentType string, v any) *http.Respon
 	var body []byte
 
 	switch m := v.(type) {
+	case json.RawMessage:
+		body = m
 	case *manifestlist.DeserializedManifestList:
 		_, pl, err := m.Payload()
 		if err != nil {
@@ -4162,6 +4164,14 @@ func TestReferrersAPI(t *testing.T) {
 	}
 	if len(noRefIndex.Manifests) != 0 {
 		t.Errorf("expected 0 referrers, got %d", len(noRefIndex.Manifests))
+	}
+
+	deleted, err := httpDelete(manifestURL)
+	checkErr(t, err, "deleting referrer manifest")
+	defer deleted.Body.Close()
+	checkResponse(t, "deleting referrer manifest", deleted, http.StatusAccepted)
+	if got := getReferrersTestIndex(t, referrersURL); len(got.Manifests) != 0 {
+		t.Errorf("deleted referrer still listed: %+v", got.Manifests)
 	}
 }
 

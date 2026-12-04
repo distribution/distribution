@@ -2,13 +2,14 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
 	"strings"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/distribution/distribution/v3/manifest/ocischema"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -24,7 +25,7 @@ type ReferrerResult struct {
 // their referrers.
 type ReferenceService interface {
 	// Link creates a link from a subject back to a referrer
-	Link(ctx context.Context, mediaType string, referrer, subject digest.Digest) error
+	Link(ctx context.Context, artifactType string, referrer, subject digest.Digest) error
 
 	// Referrers returns the descriptors of all manifests that reference the
 	// given subject digest. If artifactType is non-empty, results are filtered
@@ -35,7 +36,7 @@ type ReferenceService interface {
 type referenceHandler struct {
 	*blobStore
 	repository distribution.Repository
-	pathFn     func(name, mediaType string, reference, artifact_subject_must_be_manifest digest.Digest) (string, error)
+	pathFn     func(name, artifactType string, referrer, subject digest.Digest) (string, error)
 }
 
 func (r *referenceHandler) Link(ctx context.Context, artifactType string, referrer, subject digest.Digest) error {
@@ -47,11 +48,62 @@ func (r *referenceHandler) Link(ctx context.Context, artifactType string, referr
 	return r.blobStore.link(ctx, path, referrer)
 }
 
-// Referrers enumerates the _referrers directory for the given subject and
-// returns a descriptor for each linked manifest. The storage layout is:
+// Referrers returns descriptors for linked manifests available in this repository.
+func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest, artifactType string) ([]v1.Descriptor, error) {
+	digests, err := r.linkedReferrers(ctx, subject, artifactType)
+	if err != nil || len(digests) == 0 {
+		return nil, err
+	}
+
+	manifests, err := r.repository.Manifests(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var descriptors []v1.Descriptor
+	for _, dgst := range digests {
+		manifest, err := manifests.Get(ctx, dgst)
+		if err != nil {
+			if _, missing := errors.AsType[distribution.ErrManifestUnknownRevision](err); missing {
+				continue
+			}
+			return nil, fmt.Errorf("reading referrer %s: %w", dgst, err)
+		}
+
+		referrer, ok := manifest.(distribution.Referrer)
+		if !ok || referrer.Subject() == nil || referrer.Subject().Digest != subject {
+			continue
+		}
+		referrerType := referrer.Type()
+		if artifactType != "" && referrerType != artifactType {
+			continue
+		}
+
+		mediaType, payload, err := manifest.Payload()
+		if err != nil {
+			return nil, fmt.Errorf("reading referrer payload %s: %w", dgst, err)
+		}
+		descriptor := v1.Descriptor{
+			Digest:       dgst,
+			Size:         int64(len(payload)),
+			MediaType:    mediaType,
+			ArtifactType: referrerType,
+		}
+		switch m := manifest.(type) {
+		case *ocischema.DeserializedManifest:
+			descriptor.Annotations = m.Annotations
+		case *ocischema.DeserializedImageIndex:
+			descriptor.Annotations = m.Annotations
+		}
+		descriptors = append(descriptors, descriptor)
+	}
+	return descriptors, nil
+}
+
+// linkedReferrers enumerates reverse links for the subject in storage.
 //
 //	<repo>/_manifests/revisions/<subject-alg>/<subject-hex>/_referrers/_<artifactType>/<ref-alg>/<ref-hex>/link
-func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest, artifactType string) ([]v1.Descriptor, error) {
+func (r *referenceHandler) linkedReferrers(ctx context.Context, subject digest.Digest, artifactType string) ([]digest.Digest, error) {
 	name := r.repository.Named().Name()
 
 	// Build the base path: <repo>/_manifests/revisions/<subject>/_referrers/
@@ -71,7 +123,7 @@ func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest,
 		return nil, fmt.Errorf("listing referrers: %w", err)
 	}
 
-	var descriptors []v1.Descriptor
+	var digests []digest.Digest
 
 	for _, typeDir := range typeDirs {
 		dirName := path.Base(typeDir)
@@ -91,20 +143,19 @@ func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest,
 		}
 
 		// Walk the algorithm directories under this type dir to find link files.
-		err = enumerateReferrerLinks(ctx, r.blobStore, typeDir, decodedType, &descriptors)
+		err = r.enumerateReferrerLinks(ctx, typeDir, &digests)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	return descriptors, nil
+	return digests, nil
 }
 
-// enumerateReferrerLinks walks <typeDir>/<algorithm>/<hex>/link entries and
-// builds descriptors for each referrer found.
-func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifactType string, descriptors *[]v1.Descriptor) error {
+// enumerateReferrerLinks reads <typeDir>/<algorithm>/<hex>/link entries.
+func (r *referenceHandler) enumerateReferrerLinks(ctx context.Context, typeDir string, digests *[]digest.Digest) error {
 	// List algorithm directories (e.g., "sha256")
-	algDirs, err := bs.driver.List(ctx, typeDir)
+	algDirs, err := r.blobStore.driver.List(ctx, typeDir)
 	if err != nil {
 		if isMissingPath(err) {
 			return nil
@@ -116,7 +167,7 @@ func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifac
 		alg := path.Base(algDir)
 
 		// List hex digest directories
-		hexDirs, err := bs.driver.List(ctx, algDir)
+		hexDirs, err := r.blobStore.driver.List(ctx, algDir)
 		if err != nil {
 			if isMissingPath(err) {
 				continue
@@ -128,7 +179,7 @@ func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifac
 			hex := path.Base(hexDir)
 			linkPath := path.Join(hexDir, "link")
 
-			referrerDigest, err := bs.readlink(ctx, linkPath)
+			referrerDigest, err := r.blobStore.readlink(ctx, linkPath)
 			if err != nil {
 				if isMissingPath(err) {
 					continue
@@ -142,89 +193,23 @@ func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifac
 				continue
 			}
 
-			// Stat the blob to get size
-			desc, err := bs.statter.Stat(ctx, referrerDigest)
-			if err != nil {
-				// Referrer blob may have been deleted; skip it
-				continue
-			}
-
-			// Read the manifest to extract mediaType and annotations
-			// per the OCI Distribution Spec referrers response requirements.
-			enrichDescriptorFromManifest(ctx, bs, referrerDigest, &desc, artifactType)
-
-			*descriptors = append(*descriptors, desc)
+			*digests = append(*digests, referrerDigest)
 		}
 	}
 
 	return nil
 }
 
-// manifestEnvelope is a minimal struct for extracting mediaType, artifactType,
-// annotations, and config.mediaType from a stored manifest without fully
-// deserializing it.
-type manifestEnvelope struct {
-	MediaType    string            `json:"mediaType,omitempty"`
-	ArtifactType string            `json:"artifactType,omitempty"`
-	Annotations  map[string]string `json:"annotations,omitempty"`
-	Config       *v1.Descriptor    `json:"config,omitempty"`
-}
-
-// enrichDescriptorFromManifest reads the raw manifest blob and populates the
-// descriptor's MediaType, ArtifactType, and Annotations per the OCI
-// Distribution Spec referrers response requirements.
-func enrichDescriptorFromManifest(ctx context.Context, bs *blobStore, dgst digest.Digest, desc *v1.Descriptor, storedArtifactType string) {
-	blobPath, err := pathFor(blobDataPathSpec{digest: dgst})
-	if err != nil {
-		desc.ArtifactType = storedArtifactType
-		return
-	}
-
-	content, err := bs.driver.GetContent(ctx, blobPath)
-	if err != nil {
-		desc.ArtifactType = storedArtifactType
-		return
-	}
-
-	var env manifestEnvelope
-	if err := json.Unmarshal(content, &env); err != nil {
-		desc.ArtifactType = storedArtifactType
-		return
-	}
-
-	if env.MediaType != "" {
-		desc.MediaType = env.MediaType
-	}
-	if env.Annotations != nil {
-		desc.Annotations = env.Annotations
-	}
-
-	// ArtifactType: use manifest's artifactType, fall back to config.mediaType,
-	// then fall back to the stored directory name.
-	switch {
-	case env.ArtifactType != "":
-		desc.ArtifactType = env.ArtifactType
-	case env.Config != nil && env.Config.MediaType != "" && env.Config.MediaType != v1.MediaTypeEmptyJSON:
-		desc.ArtifactType = env.Config.MediaType
-	default:
-		desc.ArtifactType = storedArtifactType
-	}
-}
-
 func isMissingPath(err error) bool {
-	_, ok := err.(driver.PathNotFoundError)
+	_, ok := errors.AsType[driver.PathNotFoundError](err)
 	return ok
 }
 
 // NewReferenceEnumerator creates a ReferenceService that can enumerate
 // referrers for a given repository using the storage driver directly.
 func NewReferenceEnumerator(d driver.StorageDriver, repo distribution.Repository) ReferenceService {
-	bs := &blobStore{
-		driver:  d,
-		statter: &blobStatter{driver: d},
-	}
 	return &referenceHandler{
-		blobStore:  bs,
+		blobStore:  &blobStore{driver: d},
 		repository: repo,
 		pathFn:     subjectReferrerLinkPath,
 	}

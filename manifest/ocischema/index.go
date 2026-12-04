@@ -181,10 +181,7 @@ func (m *DeserializedImageIndex) Subject() *distribution.Descriptor {
 	return m.ImageIndex.Subject
 }
 
-// Type returns the artifactType of the manifest
+// Type returns the artifactType of the index.
 func (m *DeserializedImageIndex) Type() string {
-	if m.ArtifactType == "" {
-		return m.ImageIndex.MediaType
-	}
 	return m.ArtifactType
 }

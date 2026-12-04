@@ -40,8 +40,8 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 	// Get the artifact type filter if provided.
 	artifactType := r.URL.Query().Get("artifactType")
 
-	// Build a ReferenceService from the storage driver.
-	refService := storage.NewReferenceEnumerator(rh.App.driver, rh.Repository)
+	// Reading descriptor metadata should not emit manifest pull notifications.
+	refService := storage.NewReferenceEnumerator(rh.App.driver, rh.repository)
 
 	descriptors, err := refService.Referrers(rh, dgst, artifactType)
 	if err != nil {
