@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/distribution/distribution/v3"
@@ -48,10 +49,10 @@ func (r *referenceHandler) Link(ctx context.Context, artifactType string, referr
 	return r.blobStore.link(ctx, path, referrer)
 }
 
-// Referrers returns descriptors for linked manifests available in this repository.
+// Referrers returns descriptors for manifests available in this repository.
 func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest, artifactType string) ([]v1.Descriptor, error) {
 	digests, err := r.linkedReferrers(ctx, subject, artifactType)
-	if err != nil || len(digests) == 0 {
+	if err != nil {
 		return nil, err
 	}
 
@@ -60,8 +61,19 @@ func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest,
 		return nil, err
 	}
 
+	legacy, err := r.legacyReferrers(ctx, manifests, subject)
+	if err != nil {
+		return nil, err
+	}
+	for _, descriptor := range legacy {
+		if descriptor.Digest.Validate() == nil {
+			digests = append(digests, descriptor.Digest)
+		}
+	}
+	slices.Sort(digests)
+
 	var descriptors []v1.Descriptor
-	for _, dgst := range digests {
+	for _, dgst := range slices.Compact(digests) {
 		manifest, err := manifests.Get(ctx, dgst)
 		if err != nil {
 			if _, missing := errors.AsType[distribution.ErrManifestUnknownRevision](err); missing {
@@ -98,6 +110,32 @@ func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest,
 		descriptors = append(descriptors, descriptor)
 	}
 	return descriptors, nil
+}
+
+// legacyReferrers reads the fallback tag clients maintained before the API was available.
+func (r *referenceHandler) legacyReferrers(ctx context.Context, manifests distribution.ManifestService, subject digest.Digest) ([]v1.Descriptor, error) {
+	encoded := subject.Encoded()
+	tag := subject.Algorithm().String() + "-" + encoded[:min(len(encoded), 64)]
+	descriptor, err := r.repository.Tags(ctx).Get(ctx, tag)
+	if err != nil {
+		if _, missing := errors.AsType[distribution.ErrTagUnknown](err); missing {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("looking up fallback referrers tag %s: %w", tag, err)
+	}
+
+	manifest, err := manifests.Get(ctx, descriptor.Digest)
+	if err != nil {
+		if _, missing := errors.AsType[distribution.ErrManifestUnknownRevision](err); missing {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading fallback referrers index %s: %w", tag, err)
+	}
+	index, ok := manifest.(*ocischema.DeserializedImageIndex)
+	if !ok {
+		return nil, nil
+	}
+	return index.Manifests, nil
 }
 
 // linkedReferrers enumerates reverse links for the subject in storage.
