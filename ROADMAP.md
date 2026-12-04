@@ -7,7 +7,7 @@ that can be customised for different backends and use cases. This is used by man
 of the largest registry operators, including Docker Hub, GitHub, GitLab, Harbor
 and Digital Ocean.
 2. A reference implementation of the OCI registry standards, and an easy way to
-experiment with new propsals in the registry space as these standards change.
+experiment with new proposals in the registry space as these standards change.
 3. Distributed registry tools, such as caching registries and local registries
 that can be used within clusters for performance and locality use cases.
 
