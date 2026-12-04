@@ -5,6 +5,7 @@ import (
 	"context"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -13,7 +14,12 @@ import (
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/testsuites"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 func newDriverConstructor(tb testing.TB) testsuites.DriverConstructor {
@@ -140,6 +146,115 @@ func TestWriterBufferSize(t *testing.T) {
 
 func BenchmarkFilesystemDriverSuite(b *testing.B) {
 	testsuites.BenchDriver(b, newDriverConstructor(b))
+}
+
+func TestListNames(t *testing.T) {
+	// Isolate the global tracer provider, including across repeated test runs.
+	if os.Getenv("GO_TEST_LIST_NAMES") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestListNames$", "-test.v")
+		cmd.Env = append(os.Environ(), "GO_TEST_LIST_NAMES=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	ctx, parent := provider.Tracer("test").Start(context.Background(), "listing")
+	defer parent.End()
+	d, err := FromParameters(map[string]any{"rootdirectory": t.TempDir()})
+	require.NoError(t, err)
+	require.NoError(t, d.PutContent(ctx, "/tags/z", nil))
+	require.NoError(t, d.PutContent(ctx, "/tags/a/link", nil))
+
+	listCount := func(t *testing.T) uint64 {
+		t.Helper()
+		families, err := prometheus.DefaultGatherer.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != "registry_storage_action_seconds" {
+				continue
+			}
+			for _, metric := range family.Metric {
+				var driver, action string
+				for _, label := range metric.Label {
+					switch label.GetName() {
+					case "driver":
+						driver = label.GetValue()
+					case "action":
+						action = label.GetValue()
+					}
+				}
+				if driver == "filesystem" && action == "List" {
+					return metric.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+		return 0
+	}
+	listNames := func(t *testing.T, path string, observations uint64) ([]string, error) {
+		t.Helper()
+		recorder.Reset()
+		before := listCount(t)
+		names, err := storagedriver.ListNames(ctx, d, path)
+		spans := recorder.Ended()
+		require.Len(t, spans, 1)
+		require.Equal(t, "List", spans[0].Name())
+		require.Equal(t, parent.SpanContext(), spans[0].Parent())
+		require.Contains(t, spans[0].Attributes(), attribute.String("io.cncf.distribution.storage.driver.name", "filesystem"))
+		require.Contains(t, spans[0].Attributes(), attribute.String("io.cncf.distribution.storage.path", path))
+		require.Equal(t, before+observations, listCount(t))
+		return names, err
+	}
+
+	names, err := listNames(t, "/tags", 1)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"z", "a"}, names)
+	original := slices.Clone(names)
+	next, err := listNames(t, "/tags", 1)
+	require.NoError(t, err)
+	next[0] = "changed"
+	require.Equal(t, original, names, "results must not share their slice")
+	keys, err := d.List(ctx, "/tags")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"/tags/z", "/tags/a"}, keys)
+
+	names, err = listNames(t, "/", 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tags"}, names)
+	keys, err = d.List(ctx, "/")
+	require.NoError(t, err)
+	require.Equal(t, []string{"/tags"}, keys)
+
+	for _, tc := range []struct {
+		path         string
+		observations uint64
+	}{
+		{"/missing", 1},
+		{"/tags/z", 1},
+		{"relative", 0},
+		{"/tags/", 0},
+		{"/tags/invalid!", 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			_, wantErr := d.List(ctx, tc.path)
+			require.Error(t, wantErr)
+			got, err := listNames(t, tc.path, tc.observations)
+			require.Nil(t, got)
+			require.Equal(t, wantErr, err)
+		})
+	}
+
+	require.NoError(t, d.Delete(ctx, "/tags/a"))
+	names, err = listNames(t, "/tags", 1)
+	require.NoError(t, err)
+	require.Equal(t, []string{"z"}, names)
+	require.NoError(t, d.Delete(ctx, "/tags/z"))
+	names, err = listNames(t, "/tags", 1)
+	require.NoError(t, err)
+	require.Empty(t, names)
 }
 
 func TestFromParametersImpl(t *testing.T) {
@@ -270,4 +385,24 @@ func TestFromParametersImpl(t *testing.T) {
 			t.Fatalf("unexpected params from filesystem driver. expected %+v, got %+v", item.expected, params)
 		}
 	}
+}
+
+type filteredListDriver struct {
+	*Driver
+}
+
+func (d *filteredListDriver) List(context.Context, string) ([]string, error) {
+	return []string{"/tags/a"}, nil
+}
+
+func TestListNamesEmbeddedDriver(t *testing.T) {
+	ctx := context.Background()
+	d, err := FromParameters(map[string]any{"rootdirectory": t.TempDir()})
+	require.NoError(t, err)
+	require.NoError(t, d.PutContent(ctx, "/tags/a", nil))
+	require.NoError(t, d.PutContent(ctx, "/tags/z", nil))
+	wrapped := &filteredListDriver{Driver: d}
+	names, err := storagedriver.ListNames(ctx, wrapped, "/tags")
+	require.NoError(t, err)
+	require.Equal(t, []string{"a"}, names)
 }
