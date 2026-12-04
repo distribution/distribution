@@ -53,7 +53,7 @@ func WalkFallback(ctx context.Context, driver StorageDriver, from string, f Walk
 		// depth-first comparisons
 		base := startAfterHint
 		for strings.HasPrefix(base, from) {
-			_, err = doWalkFallback(ctx, driver, base, startAfterHint, f)
+			complete, err := doWalkFallback(ctx, driver, base, startAfterHint, f)
 			switch err.(type) {
 			case nil:
 				// No error
@@ -62,7 +62,7 @@ func WalkFallback(ctx context.Context, driver StorageDriver, from string, f Walk
 			default:
 				return err
 			}
-			if base == from {
+			if (!complete && err == nil) || base == from {
 				break
 			}
 			startAfterHint = base
