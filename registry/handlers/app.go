@@ -42,7 +42,6 @@ import (
 	"github.com/distribution/reference"
 	events "github.com/docker/go-events"
 	"github.com/docker/go-metrics"
-	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
@@ -63,7 +62,7 @@ type App struct {
 
 	Config *configuration.Configuration
 
-	router           *mux.Router                    // main application router, configured with dispatchers
+	router           *v2Router                      // main application router, configured with dispatchers
 	driver           storagedriver.StorageDriver    // driver maintains the app global storage driver instance.
 	registry         distribution.Namespace         // registry is the primary registry backend for the app instance.
 	repoRemover      distribution.RepositoryRemover // repoRemover provides ability to delete repos
@@ -104,7 +103,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		Config:  config,
 		Context: ctx,
 		cancel:  cancel,
-		router:  v2.RouterWithPrefix(config.HTTP.Prefix),
+		router:  newV2Router(config.HTTP.Prefix),
 		isCache: config.Proxy.RemoteURL != "",
 	}
 
@@ -472,7 +471,7 @@ func (app *App) Shutdown() error {
 // passed through the application filters and context will be constructed at
 // request time.
 func (app *App) register(routeName string, dispatch dispatchFunc) {
-	handler := app.dispatcher(dispatch)
+	handler := app.dispatcher(routeName, dispatch)
 
 	// Chain the handler with prometheus instrumented handler
 	if app.Config.HTTP.Debug.Prometheus.Enabled {
@@ -482,13 +481,7 @@ func (app *App) register(routeName string, dispatch dispatchFunc) {
 		handler = metrics.InstrumentHandler(httpMetrics, handler)
 	}
 
-	// TODO(stevvooe): This odd dispatcher/route registration is by-product of
-	// some limitations in the gorilla/mux router. We are using it to keep
-	// routing consistent between the client and server, but we may want to
-	// replace it with manual routing and structure-based dispatch for better
-	// control over the request execution.
-
-	app.router.GetRoute(routeName).Handler(handler)
+	app.router.register(routeName, handler)
 }
 
 // configureEvents prepares the event sink for action.
@@ -696,16 +689,37 @@ func (app *App) configureSecret(configuration *configuration.Configuration) {
 }
 
 func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Set a header with the Docker Distribution API Version for all responses.
+	w.Header().Add("Docker-Distribution-API-Version", "registry/2.0")
+
+	match, redirectPath, ok := app.router.match(r.URL.Path)
+	if redirectPath != "" {
+		if !isSafeRedirectPath(redirectPath) {
+			http.NotFound(w, r)
+			return
+		}
+		u := url.URL{
+			Path:     redirectPath,
+			RawQuery: r.URL.RawQuery,
+		}
+		w.Header().Set("Location", u.String())
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
 	// Prepare the context with our own little decorations.
 	ctx := r.Context()
 	ctx = dcontext.WithRequest(ctx, r)
 	ctx, w = dcontext.WithResponseWriter(ctx, w)
+	ctx = &routeVarsContext{Context: ctx, routeVars: match.vars}
 	ctx = dcontext.WithLogger(ctx, dcontext.GetRequestLogger(ctx))
 	r = r.WithContext(ctx)
 
-	// Set a header with the Docker Distribution API Version for all responses.
-	w.Header().Add("Docker-Distribution-API-Version", "registry/2.0")
-	app.router.ServeHTTP(w, r)
+	match.handler.ServeHTTP(w, r)
 }
 
 // dispatchFunc handles a routed request using the prepared request context.
@@ -716,7 +730,8 @@ type dispatchFunc func(ctx *Context, r *http.Request, w http.ResponseWriter)
 
 // dispatcher returns a handler that constructs a request specific context and
 // handler, using the dispatch factory function.
-func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
+func (app *App) dispatcher(routeName string, dispatch dispatchFunc) http.Handler {
+	requireName := nameRequired(routeName)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for headerName, headerValues := range app.Config.HTTP.Headers {
 			for _, value := range headerValues {
@@ -744,7 +759,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			}
 		}()
 
-		if err := app.authorized(w, r, context); err != nil {
+		if err := app.authorized(w, r, context, routeName); err != nil {
 			dcontext.GetLogger(context).Warnf("error authorizing context: %v", err)
 			return
 		}
@@ -755,7 +770,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 		// sync up context on the request.
 		r = r.WithContext(context)
 
-		if app.nameRequired(r) {
+		if requireName {
 			nameRef, err := reference.WithName(getName(context))
 			if err != nil {
 				dcontext.GetLogger(context).Errorf("error parsing reference from context: %v", err)
@@ -847,7 +862,6 @@ func (app *App) logError(ctx context.Context, errors errcode.Errors) {
 // called once per request.
 func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 	ctx := r.Context()
-	ctx = dcontext.WithVars(ctx, r)
 	ctx = dcontext.WithLogger(ctx, dcontext.GetLogger(ctx,
 		"vars.name",
 		"vars.reference",
@@ -863,7 +877,7 @@ func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 // authorized checks if the request can proceed with access to the requested
 // repository. If it succeeds, the context may access the requested
 // repository. An error will be returned if access is not available.
-func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Context) error {
+func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Context, routeName string) error {
 	dcontext.GetLogger(context).Debug("authorizing request")
 	repo := getName(context)
 
@@ -882,7 +896,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 		}
 	} else {
 		// Only allow the name not to be set on the base route.
-		if app.nameRequired(r) {
+		if nameRequired(routeName) {
 			// For this to be properly secured, repo must always be set for a
 			// resource that may make a modification. The only condition under
 			// which name is not set and we still allow access is when the
@@ -894,7 +908,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 			}
 			return fmt.Errorf("forbidden: no repository name")
 		}
-		accessRecords = appendCatalogAccessRecord(accessRecords, r)
+		accessRecords = appendCatalogAccessRecord(accessRecords, routeName)
 	}
 
 	grant, err := app.accessController.Authorized(r.WithContext(context.Context), accessRecords...)
@@ -945,12 +959,7 @@ func (app *App) eventBridge(ctx *Context, r *http.Request) notifications.Listene
 }
 
 // nameRequired returns true if the route requires a name.
-func (app *App) nameRequired(r *http.Request) bool {
-	route := mux.CurrentRoute(r)
-	if route == nil {
-		return true
-	}
-	routeName := route.GetName()
+func nameRequired(routeName string) bool {
 	return routeName != v2.RouteNameBase && routeName != v2.RouteNameCatalog
 }
 
@@ -1000,10 +1009,7 @@ func appendAccessRecords(records []auth.Access, method string, repo string) []au
 }
 
 // Add the access record for the catalog if it's our current route
-func appendCatalogAccessRecord(accessRecords []auth.Access, r *http.Request) []auth.Access {
-	route := mux.CurrentRoute(r)
-	routeName := route.GetName()
-
+func appendCatalogAccessRecord(accessRecords []auth.Access, routeName string) []auth.Access {
 	if routeName == v2.RouteNameCatalog {
 		resource := auth.Resource{
 			Type: "registry",
