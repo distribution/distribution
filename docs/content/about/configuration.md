@@ -723,9 +723,9 @@ Additional notes on `jwks` and `jwksrefreshinterval`:
 
 - `jwks` accepts either a local file path (e.g. `/etc/registry/jwks.json`) or a remote URL (e.g. `https://auth.example.com/.well-known/jwks.json`).
 - When `jwksrefreshinterval` is set (or defaulted to `1h`), a background goroutine periodically re-fetches the JWKS and replaces the trusted keys. Set `jwksrefreshinterval` to `0` to disable periodic refresh.
-- When a token arrives signed with an unknown key ID, the registry performs an immediate on-demand re-fetch of the JWKS before rejecting the request. This covers the window between a key rotation on the auth server and the next periodic refresh tick. On-demand refresh is active regardless of the `jwksrefreshinterval` value, as long as `jwks` is configured.
+- When a token arrives signed with an unknown key ID, the registry performs an on-demand re-fetch of the JWKS (a URL or a local file) before rejecting the request. This covers the window between a key rotation on the auth server and the next periodic refresh tick. On-demand refresh is active regardless of the `jwksrefreshinterval` value, as long as `jwks` is configured. To protect the JWKS source, on-demand refreshes are rate limited to one every 30 seconds and concurrent requests share a single fetch.
 - If any refresh attempt fails (network error, non-200 response, or invalid JSON), the previously loaded keys are kept and the error is logged. The registry continues to serve requests using the existing keys.
-- `rootcertbundle` and `jwks` can be used together; the registry will trust keys from both sources.
+- `rootcertbundle` and `jwks` can be used together; the registry will trust keys from both sources. Refreshing the JWKS replaces only the keys that came from `jwks` (so keys removed from the JWKS are no longer trusted); the keys derived from `rootcertbundle` are always kept.
 
 For more information about Token based authentication configuration, see the
 [specification](../spec/auth/token.md).

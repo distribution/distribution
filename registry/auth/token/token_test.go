@@ -821,6 +821,8 @@ func TestAuthorizedOnDemandJWKSRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ac.(*accessController).Close()
+	// The initial fetch just happened; allow an immediate on-demand refresh.
+	ac.(*accessController).minRefreshInterval = 0
 
 	testAccess := auth.Access{
 		Resource: auth.Resource{Type: "repository", Name: "foo/bar"},

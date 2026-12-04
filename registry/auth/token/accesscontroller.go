@@ -19,6 +19,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/auth"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/singleflight"
 )
 
 // init handles registering the token auth backend.
@@ -167,12 +168,27 @@ type accessController struct {
 	jwksSource          string
 	jwksRefreshInterval time.Duration
 	cancel              context.CancelFunc
+
+	// rootKeys holds the keys derived from rootcertbundle. They are never
+	// touched by a JWKS refresh and are merged into trustedKeys each time.
+	rootKeys map[string]crypto.PublicKey
+	// refreshGroup collapses concurrent on-demand refreshes into one fetch.
+	refreshGroup singleflight.Group
+	// lastRefresh is the time of the last JWKS fetch attempt (guarded by mu).
+	lastRefresh time.Time
+	// minRefreshInterval is the minimum time between two JWKS fetches
+	// triggered by unknown key IDs.
+	minRefreshInterval time.Duration
 }
 
 const (
 	defaultAutoRedirectPath    = "/auth/token"
 	defaultJWKSRefreshInterval = 1 * time.Hour
 	defaultJWKSRefreshTimeout  = 10 * time.Second
+	// defaultJWKSMinRefreshInterval bounds how often an unknown key ID can
+	// trigger a JWKS re-fetch, so clients cannot make the registry hammer
+	// the JWKS source.
+	defaultJWKSMinRefreshInterval = 30 * time.Second
 )
 
 // tokenAccessOptions is a convenience type for handling
@@ -248,10 +264,17 @@ func checkOptions(options map[string]any) (tokenAccessOptions, error) {
 		}
 	}
 
-	if intervalStr, ok := options["jwksrefreshinterval"]; ok {
-		interval, err := time.ParseDuration(intervalStr.(string))
+	if intervalVal, ok := options["jwksrefreshinterval"]; ok {
+		intervalStr, ok := intervalVal.(string)
+		if !ok {
+			return tokenAccessOptions{}, errors.New("token auth requires a valid option string: jwksrefreshinterval")
+		}
+		interval, err := time.ParseDuration(intervalStr)
 		if err != nil {
 			return tokenAccessOptions{}, fmt.Errorf("invalid jwksrefreshinterval: %v", err)
+		}
+		if interval < 0 {
+			return tokenAccessOptions{}, fmt.Errorf("invalid jwksrefreshinterval %q: must not be negative", intervalStr)
 		}
 		opts.jwksRefreshInterval = interval
 		opts.jwksRefreshIntervalSet = true
@@ -397,11 +420,13 @@ func newAccessController(options map[string]any) (auth.AccessController, error) 
 	}
 
 	trustedKeys := make(map[string]crypto.PublicKey)
+	rootKeys := make(map[string]crypto.PublicKey)
 	rootPool := x509.NewCertPool()
 	for _, rootCert := range rootCerts {
 		rootPool.AddCert(rootCert)
 		if key := GetJWKThumbprint(rootCert.PublicKey); key != "" {
 			trustedKeys[key] = rootCert.PublicKey
+			rootKeys[key] = rootCert.PublicKey
 		}
 	}
 
@@ -437,6 +462,9 @@ func newAccessController(options map[string]any) (auth.AccessController, error) 
 		signingAlgorithms:   signAlgos,
 		jwksSource:          config.jwks,
 		jwksRefreshInterval: refreshInterval,
+		rootKeys:            rootKeys,
+		minRefreshInterval:  defaultJWKSMinRefreshInterval,
+		lastRefresh:         time.Now(),
 	}
 
 	if ac.jwksSource != "" && ac.jwksRefreshInterval > 0 {
@@ -449,14 +477,24 @@ func newAccessController(options map[string]any) (auth.AccessController, error) 
 }
 
 // refreshKeys fetches the JWKS from jwksSource and atomically replaces the
-// trusted key set. On failure the existing keys are preserved.
+// trusted key set with the rootcertbundle keys plus the freshly fetched JWKS
+// keys. Keys removed from the JWKS are therefore revoked, while keys derived
+// from rootcertbundle are always kept. On failure the existing keys are
+// preserved.
 func (ac *accessController) refreshKeys() error {
+	ac.mu.Lock()
+	ac.lastRefresh = time.Now()
+	ac.mu.Unlock()
+
 	jwks, err := jwkFetcher(ac.jwksSource)
 	if err != nil {
 		return err
 	}
 
-	newKeys := make(map[string]crypto.PublicKey, len(jwks.Keys))
+	newKeys := make(map[string]crypto.PublicKey, len(ac.rootKeys)+len(jwks.Keys))
+	for id, key := range ac.rootKeys {
+		newKeys[id] = key
+	}
 	for _, key := range jwks.Keys {
 		newKeys[key.KeyID] = key.Public()
 	}
@@ -464,8 +502,38 @@ func (ac *accessController) refreshKeys() error {
 	ac.mu.Lock()
 	ac.trustedKeys = newKeys
 	ac.mu.Unlock()
-	logrus.Debugf("token auth: refreshed %d JWKS keys from %q", len(newKeys), ac.jwksSource)
+	logrus.Debugf("token auth: refreshed %d JWKS keys from %q", len(jwks.Keys), ac.jwksSource)
 	return nil
+}
+
+// refreshOnUnknownKey re-fetches the JWKS because a token was signed by an
+// unknown key ID. It works for any jwks source (URL or local file), so key
+// rotations are picked up without waiting for the periodic refresh. Fetches
+// are rate limited to one per minRefreshInterval and concurrent callers share
+// a single fetch. It returns true if the trusted keys were refreshed.
+func (ac *accessController) refreshOnUnknownKey() bool {
+	ac.mu.RLock()
+	tooSoon := time.Since(ac.lastRefresh) < ac.minRefreshInterval
+	ac.mu.RUnlock()
+	if tooSoon {
+		return false
+	}
+
+	_, err, _ := ac.refreshGroup.Do("jwks", func() (any, error) {
+		// Re-check inside the group: a fetch may have just completed.
+		ac.mu.RLock()
+		tooSoon := time.Since(ac.lastRefresh) < ac.minRefreshInterval
+		ac.mu.RUnlock()
+		if tooSoon {
+			return nil, nil
+		}
+		return nil, ac.refreshKeys()
+	})
+	if err != nil {
+		logrus.Errorf("token auth: on-demand JWKS refresh from %q failed: %v", ac.jwksSource, err)
+		return false
+	}
+	return true
 }
 
 // startRefresh spawns a goroutine that periodically calls refreshKeys.
@@ -531,19 +599,17 @@ func (ac *accessController) Authorized(req *http.Request, accessItems ...auth.Ac
 
 	claims, err := token.Verify(verifyOpts)
 	if err != nil {
-		// If the key ID is not in our current set and we have a remote source, re-fetch
-		if errors.Is(err, ErrUnknownKeyID) && ac.jwksSource != "" {
-			if refreshErr := ac.refreshKeys(); refreshErr != nil {
-				logrus.Errorf("token auth: on-demand JWKS refresh from %q failed: %v", ac.jwksSource, refreshErr)
-			} else {
-				ac.mu.RLock()
-				verifyOpts.TrustedKeys = ac.trustedKeys
-				ac.mu.RUnlock()
-				claims, err = token.Verify(verifyOpts)
-			}
+		// If the key ID is not in our current set and a jwks source (URL or
+		// file) is configured, re-fetch it once (rate limited) and retry.
+		if errors.Is(err, ErrUnknownKeyID) && ac.jwksSource != "" && ac.refreshOnUnknownKey() {
+			ac.mu.RLock()
+			verifyOpts.TrustedKeys = ac.trustedKeys
+			ac.mu.RUnlock()
+			claims, err = token.Verify(verifyOpts)
 		}
 		if err != nil {
-			// Normalize ErrUnknownKeyID so the WWW-Authenticate header
+			// Normalize ErrUnknownKeyID to ErrInvalidToken so the
+			// WWW-Authenticate header does not reveal which key IDs are known.
 			if errors.Is(err, ErrUnknownKeyID) {
 				err = ErrInvalidToken
 			}
