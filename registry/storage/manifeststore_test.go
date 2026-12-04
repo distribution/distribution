@@ -591,6 +591,53 @@ func TestIndexManifestStorageWithSelectivePlatforms(t *testing.T) {
 	}
 }
 
+func TestIndexManifestStorageWithSelectivePlatformsAndNoPlatform(t *testing.T) {
+	imageMediaType := v1.MediaTypeImageManifest
+	indexMediaType := v1.MediaTypeImageIndex
+
+	repoName, _ := reference.WithName("foo/bar")
+	env := newManifestStoreTestEnv(t, repoName, "thetag",
+		BlobDescriptorCacheProvider(memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize)),
+		EnableDelete, EnableRedirect, EnableValidateImageIndexImagesExist,
+		AddValidateImageIndexImagesExistPlatform("amd64", "linux"))
+
+	ctx := context.Background()
+	ms, err := env.repository.Manifests(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blobStore := env.repository.Blobs(ctx)
+	amdManifest, err := createRandomImage(t, t.Name(), imageMediaType, blobStore)
+	if err != nil {
+		t.Fatalf("%s: unexpected error generating random image: %v", t.Name(), err)
+	}
+	artifactManifest, err := createRandomImage(t, t.Name(), imageMediaType, blobStore)
+	if err != nil {
+		t.Fatalf("%s: unexpected error generating random image: %v", t.Name(), err)
+	}
+
+	// The platform field is optional in an OCI index, e.g. for attached artifacts.
+	manifestDescriptors := []v1.Descriptor{
+		createOciManifestDescriptor(t, t.Name(), amdManifest, &v1.Platform{Architecture: "amd64", OS: "linux"}),
+		createOciManifestDescriptor(t, t.Name(), artifactManifest, nil),
+	}
+
+	imageIndex, err := ociIndexFromDesriptorsWithMediaType(manifestDescriptors, indexMediaType)
+	if err != nil {
+		t.Fatalf("unexpected error creating image index: %v", err)
+	}
+
+	if _, err := ms.Put(ctx, amdManifest); err != nil {
+		t.Fatalf("unexpected error putting manifest: %v", err)
+	}
+
+	// The entry without a platform isn't in the platform list, so it isn't validated.
+	if _, err := ms.Put(ctx, imageIndex); err != nil {
+		t.Fatalf("unexpected error putting image index: %v", err)
+	}
+}
+
 // createRandomImage builds an image manifest and store it and its layers in the registry
 func createRandomImage(t *testing.T, testname string, imageMediaType string, blobStore distribution.BlobStore) (distribution.Manifest, error) {
 	builder := ocischema.NewManifestBuilder(blobStore, []byte{}, map[string]string{})
@@ -637,15 +684,20 @@ func createOciManifestDescriptor(t *testing.T, testname string, manifest distrib
 	}
 	manifestDigest := digest.FromBytes(manifestPayload)
 
-	return v1.Descriptor{
+	descriptor := v1.Descriptor{
 		Digest:    manifestDigest,
 		Size:      int64(len(manifestPayload)),
 		MediaType: manifestMediaType,
-		Platform: &v1.Platform{
+	}
+
+	if platformSpec != nil {
+		descriptor.Platform = &v1.Platform{
 			Architecture: platformSpec.Architecture,
 			OS:           platformSpec.OS,
-		},
+		}
 	}
+
+	return descriptor
 }
 
 // createManifestListDescriptor builds a manifest descriptor from a manifest and a platform descriptor
