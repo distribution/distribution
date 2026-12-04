@@ -2,12 +2,17 @@ package handlers
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
@@ -47,7 +52,7 @@ func TestAppDispatcher(t *testing.T) {
 	}
 
 	varCheckingDispatcher := func(expectedVars map[string]string) dispatchFunc {
-		return func(ctx *Context, r *http.Request) http.Handler {
+		return func(ctx *Context, r *http.Request, w http.ResponseWriter) {
 			// Always checks the same name context
 			if ctx.Repository.Named().Name() != getName(ctx) {
 				t.Fatalf("unexpected name: %q != %q", ctx.Repository.Named().Name(), "foo/bar")
@@ -70,9 +75,7 @@ func TestAppDispatcher(t *testing.T) {
 				}
 			}
 
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusOK)
-			})
+			w.WriteHeader(http.StatusOK)
 		}
 	}
 
@@ -133,6 +136,44 @@ func TestAppDispatcher(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("unexpected status code: %v != %v", resp.StatusCode, http.StatusOK)
 		}
+	}
+}
+
+func TestBlobUploadRemovesMultipartFiles(t *testing.T) {
+	// FormValue spills file parts larger than 32 MiB to disk.
+	body := "--test\r\n" + `Content-Disposition: form-data; name="file"; filename="blob"` +
+		"\r\n\r\n" + strings.Repeat("x", (32<<20)+1) + "\r\n--test--\r\n"
+	for _, tc := range []struct {
+		name   string
+		auth   configuration.Auth
+		status int
+	}{
+		{"rejected", configuration.Auth{"silly": {"realm": "test", "service": "test"}}, http.StatusUnauthorized},
+		{"accepted", nil, http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			t.Setenv("TMP", dir) // Windows
+			app := NewApp(t.Context(), &configuration.Configuration{
+				Storage: configuration.Storage{"inmemory": nil},
+				Auth:    tc.auth,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v2/probe/blobs/uploads/", strings.NewReader(body))
+			req.Header.Set("Content-Type", "multipart/form-data; boundary=test")
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.status)
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 0 {
+				t.Errorf("temporary files after request: %v", files)
+			}
+		})
 	}
 }
 
@@ -211,6 +252,93 @@ func TestNewApp(t *testing.T) {
 	}
 }
 
+type testProxyCloser struct {
+	distribution.Namespace
+	closeCalled         bool
+	ctxCancelledOnClose bool
+	app                 *App
+}
+
+func (m *testProxyCloser) Close() error {
+	m.closeCalled = true
+	select {
+	case <-m.app.Context.Done():
+		m.ctxCancelledOnClose = true
+	default:
+		m.ctxCancelledOnClose = false
+	}
+	return nil
+}
+
+func TestAppShutdownStopsUploadPurger(t *testing.T) {
+	ctx := dcontext.Background()
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": configuration.Parameters{},
+			"maintenance": configuration.Parameters{
+				"uploadpurging": map[any]any{
+					"enabled":  true,
+					"age":      "168h",
+					"interval": "24h",
+					"dryrun":   false,
+				},
+			},
+		},
+	}
+	app := NewApp(ctx, &config)
+	if app.purgerDone == nil {
+		t.Fatal("expected purgerDone channel to be initialized")
+	}
+
+	if err := app.Shutdown(); err != nil {
+		t.Fatalf("unexpected error on Shutdown: %v", err)
+	}
+
+	select {
+	case <-app.purgerDone:
+		// upload purger goroutine exited
+	case <-time.After(5 * time.Second):
+		t.Fatal("upload purger goroutine did not exit within timeout after Shutdown")
+	}
+
+	select {
+	case <-app.Context.Done():
+	default:
+		t.Fatal("expected app context to be cancelled after Shutdown")
+	}
+}
+
+func TestAppShutdownDefersCancelAfterRegistryClose(t *testing.T) {
+	ctx := dcontext.Background()
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": configuration.Parameters{},
+		},
+	}
+	app := NewApp(ctx, &config)
+	closer := &testProxyCloser{
+		Namespace: app.registry,
+		app:       app,
+	}
+	app.registry = closer
+
+	if err := app.Shutdown(); err != nil {
+		t.Fatalf("unexpected error on Shutdown: %v", err)
+	}
+
+	if !closer.closeCalled {
+		t.Fatal("expected registry Close to be called")
+	}
+	if closer.ctxCancelledOnClose {
+		t.Fatal("expected context NOT to be cancelled when registry Close is called")
+	}
+	select {
+	case <-app.Context.Done():
+	default:
+		t.Fatal("expected app context to be cancelled after Shutdown completes")
+	}
+}
+
 // Test the access record accumulator
 func TestAppendAccessRecords(t *testing.T) {
 	repo := "testRepo"
@@ -273,5 +401,49 @@ func TestAppendAccessRecords(t *testing.T) {
 	expectedResult = []auth.Access{expectedDeleteRecord}
 	if ok := reflect.DeepEqual(result, expectedResult); !ok {
 		t.Fatal("Actual access record differs from expected")
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// TestAuthorizedDoesNotReadBody checks that an unauthenticated request is
+// rejected without the request body being read.
+func TestAuthorizedDoesNotReadBody(t *testing.T) {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": nil,
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+				"enabled": false,
+			}},
+		},
+		Auth: configuration.Auth{
+			"silly": {
+				"realm":   "realm-test",
+				"service": "service-test",
+			},
+		},
+	}
+	app := NewApp(dcontext.Background(), &config)
+
+	body := &countingReader{r: strings.NewReader("from=foo%2Fbar&mount=sha256%3Aabc")}
+	req := httptest.NewRequest(http.MethodPost, "/v2/foo/baz/blobs/uploads/?from=foo/bar", body)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unexpected status code: %d", rec.Code)
+	}
+	if body.n != 0 {
+		t.Fatalf("request body was read before authorization: %d bytes", body.n)
 	}
 }

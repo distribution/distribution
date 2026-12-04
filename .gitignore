@@ -38,6 +38,7 @@ bin/*
 .idea/*
 
 tests/miniodata
+results/
 
 # Docs
 **/.hugo_build.lock

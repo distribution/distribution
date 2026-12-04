@@ -7,20 +7,19 @@ import (
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage"
-	"github.com/gorilla/handlers"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// referrersDispatcher constructs the referrers handler.
-func referrersDispatcher(ctx *Context, r *http.Request) http.Handler {
-	referrersHandler := &referrersHandler{
-		Context: ctx,
+// referrersDispatcher handles requests for the referrers of a manifest digest.
+func referrersDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, r, allowGet)
+		return
 	}
 
-	return handlers.MethodHandler{
-		http.MethodGet: http.HandlerFunc(referrersHandler.GetReferrers),
-	}
+	rh := referrersHandler{Context: ctx}
+	rh.GetReferrers(w, r)
 }
 
 // referrersHandler handles requests for the referrers of a manifest digest.

@@ -28,6 +28,7 @@ type tagStore struct {
 	repository       *repository
 	blobStore        *blobStore
 	concurrencyLimit int
+	deleteEnabled    bool
 }
 
 // All returns all tags
@@ -51,6 +52,10 @@ func (ts *tagStore) All(ctx context.Context) ([]string, error) {
 
 	tags := make([]string, 0, len(entries))
 	for _, entry := range entries {
+		// Some backends list a folder marker for the tags directory itself.
+		if strings.TrimSuffix(entry, "/") == pathSpec {
+			continue
+		}
 		_, filename := path.Split(entry)
 		tags = append(tags, filename)
 	}
@@ -109,6 +114,9 @@ func (ts *tagStore) Get(ctx context.Context, tag string) (v1.Descriptor, error) 
 
 // Untag removes the tag association
 func (ts *tagStore) Untag(ctx context.Context, tag string) error {
+	if !ts.deleteEnabled {
+		return distribution.ErrUnsupported
+	}
 	tagPath, err := pathFor(manifestTagPathSpec{
 		name: ts.repository.Named().Name(),
 		tag:  tag,
@@ -242,6 +250,20 @@ func (ts *tagStore) List(ctx context.Context, limit int, last string) ([]string,
 
 	if limit == 0 {
 		return tags, errors.New("attempted to list 0 tags")
+	}
+
+	// WalkFallback (filesystem) stats every tag; All lists the directory once.
+	// A last cursor stays on Walk, whose start-after hint skips the earlier tags on S3.
+	if limit < 0 && last == "" {
+		all, err := ts.All(ctx)
+		if err == nil {
+			return all, io.EOF
+		}
+		// On S3 a repository without tags fails List but walks empty, so let Walk decide.
+		var unknown distribution.ErrRepositoryUnknown
+		if !errors.As(err, &unknown) {
+			return tags, err
+		}
 	}
 
 	root, err := pathFor(manifestTagsPathSpec{

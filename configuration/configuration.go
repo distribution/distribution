@@ -10,6 +10,14 @@ import (
 	"time"
 )
 
+const (
+	// defaultMaxEntries is the default max number of entries returned by the catalog endpoint
+	defaultMaxEntries = 1000
+
+	// defaultMaxTags is the default max number of tags returned by the tags endpoint
+	defaultMaxTags = 1000
+)
+
 // Configuration is a versioned registry configuration, intended to be provided by a yaml file, and
 // optionally modified by environment variables.
 //
@@ -57,6 +65,10 @@ type Configuration struct {
 	// Catalog endpoint (/v2/_catalog) configuration, it provides the configuration
 	// options to control the maximum number of entries returned by the catalog endpoint.
 	Catalog Catalog `yaml:"catalog,omitempty"`
+
+	// Tags provides configuration for the tags list (/v2/<name>/tags/list) endpoint.
+	// It allows specifying the maximum number of tags returned by the endpoint.
+	Tags Tags `yaml:"tags,omitempty"`
 
 	// Proxy defines the configuration options for using the registry as a pull-through cache.
 	Proxy Proxy `yaml:"proxy,omitempty"`
@@ -119,6 +131,11 @@ type Log struct {
 type AccessLog struct {
 	// Disabled disables access logging.
 	Disabled bool `yaml:"disabled,omitempty"`
+
+	// ProxyHeaders logs the client address from the X-Forwarded-For or
+	// X-Real-Ip header instead of the address of the connection. Enable it
+	// only when the registry runs behind a proxy that sets these headers.
+	ProxyHeaders bool `yaml:"proxyheaders,omitempty"`
 }
 
 // HTTP defines configuration options for the HTTP interface of the registry.
@@ -261,6 +278,14 @@ type LetsEncrypt struct {
 	// DirectoryURL points to the CA directory endpoint.
 	// If empty, LetsEncrypt is used.
 	DirectoryURL string `yaml:"directoryurl,omitempty"`
+}
+
+// Tags provides configuration options for the "/v2/<name>/tags/list" endpoint.
+type Tags struct {
+	// MaxTags limits the maximum number of tags returned by the tags endpoint.
+	// Requesting n tags to the tags endpoint will return at most MaxTags tags.
+	// Default to 1000 tags if not set.
+	MaxTags int `yaml:"maxtags,omitempty"`
 }
 
 // LogHook is composed of hook Level and Type.
@@ -678,6 +703,10 @@ type Proxy struct {
 	// RemoteURL is the URL of the remote registry
 	RemoteURL string `yaml:"remoteurl"`
 
+	// RangePassthrough forwards GET Range requests to the remote registry on a
+	// cache miss without populating the blob cache. Defaults to false.
+	RangePassthrough bool `yaml:"rangepassthrough,omitempty"`
+
 	// Username of the hub user
 	Username string `yaml:"username"`
 
@@ -692,6 +721,12 @@ type Proxy struct {
 	// if not set, defaults to 7 * 24 hours
 	// If set to zero, will never expire cache
 	TTL *time.Duration `yaml:"ttl,omitempty"`
+
+	// CacheWriteTimeout is the maximum duration allowed for cache write operations
+	// to complete when pulling blobs from the remote registry. This timeout ensures
+	// that cache writes don't hang indefinitely if the storage backend is slow.
+	// If not set, defaults to 5 minutes.
+	CacheWriteTimeout *time.Duration `yaml:"cachewritetimeout,omitempty"`
 }
 
 // ExecConfig defines the configuration for executing a command as a credential helper.
@@ -809,7 +844,14 @@ func Parse(rd io.Reader) (*Configuration, error) {
 					}
 
 					if v0_1.Catalog.MaxEntries <= 0 {
-						v0_1.Catalog.MaxEntries = 1000
+						v0_1.Catalog.MaxEntries = defaultMaxEntries
+					}
+
+					if v0_1.Tags.MaxTags <= 0 {
+						if v0_1.Tags.MaxTags < 0 {
+							return nil, errors.New("maxtags limit must be a non-negative integer value")
+						}
+						v0_1.Tags.MaxTags = defaultMaxTags
 					}
 
 					if v0_1.Storage.Type() == "" {

@@ -27,7 +27,7 @@ type linkPathFunc func(name string, dgst digest.Digest) (string, error)
 type linkedBlobStore struct {
 	*blobStore
 	registry               *registry
-	blobServer             distribution.BlobServer
+	blobServer             *blobServer
 	blobAccessController   distribution.BlobDescriptorService
 	repository             distribution.Repository
 	ctx                    context.Context // only to be used where context can't come through method args
@@ -79,11 +79,10 @@ func (lbs *linkedBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter
 		w.Header().Set("Content-Type", canonical.MediaType)
 	}
 
-	return lbs.blobServer.ServeBlob(ctx, w, r, canonical.Digest)
+	return lbs.blobServer.serveBlob(ctx, w, r, canonical)
 }
 
 func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
-	dgst := digest.FromBytes(p)
 	// Place the data in the blob store first.
 	desc, err := lbs.blobStore.Put(ctx, mediaType, p)
 	if err != nil {
@@ -91,7 +90,12 @@ func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte)
 		return v1.Descriptor{}, err
 	}
 
-	if err := lbs.blobAccessController.SetDescriptor(ctx, dgst, desc); err != nil {
+	// Publish the descriptor only after the repository link is written.
+	if err := lbs.linkBlob(ctx, desc); err != nil {
+		return v1.Descriptor{}, err
+	}
+
+	if err := lbs.blobAccessController.SetDescriptor(ctx, desc.Digest, desc); err != nil {
 		return v1.Descriptor{}, err
 	}
 
@@ -99,7 +103,7 @@ func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte)
 	// returned by Put above. Note that we should allow updates for a given
 	// repository.
 
-	return desc, lbs.linkBlob(ctx, desc)
+	return desc, nil
 }
 
 type optionFunc func(any) error

@@ -1,6 +1,7 @@
 # This file lists all individuals having contributed content to the repository.
 # For how it is generated, see dockerfiles/authors.Dockerfile.
 
+1seal <security@1seal.org>
 a-palchikov <deemok@gmail.com>
 Aaron Lehmann <alehmann@netflix.com>
 Aaron Schlesinger <aschlesinger@deis.com>
@@ -11,6 +12,8 @@ Adam Enger <adamenger@gmail.com>
 Adam Kaplan <adam.kaplan@redhat.com>
 Adam Wolfe Gordon <awg@digitalocean.com>
 AdamKorcz <adam@adalogics.com>
+Adham Kiwan <adhamkiwan@outlook.com>
+Adrian Callejas <acallejaszu@gmail.com>
 Adrian Mouat <adrian.mouat@gmail.com>
 Adrian Plata <adrian.plata@docker.com>
 Adrien Duermael <adrien@duermael.com>
@@ -25,7 +28,9 @@ Alex Laties <agl@tumblr.com>
 Alexander Larsson <alexl@redhat.com>
 Alexander Morozov <lk4d4math@gmail.com>
 Alexey Gladkov <gladkov.alexey@gmail.com>
+Alexsandr <78373713+Alexsandr-Random@users.noreply.github.com>
 Alfonso Acosta <fons@syntacticsugar.consulting>
+alhudz <al.hudz.k@gmail.com>
 allencloud <allen.sun@daocloud.io>
 Alvin Feng <alvin4feng@yahoo.com>
 amitshukla <ashukla73@hotmail.com>
@@ -43,6 +48,7 @@ Andrews Medina <andrewsmedina@gmail.com>
 Andrey Kostov <kostov.andrey@gmail.com>
 Andrey Smirnov <andrey.smirnov@siderolabs.com>
 Andrii Soldatenko <andrii.soldatenko@gmail.com>
+Andy Castille <me@andycc.dev>
 Andy Goldstein <agoldste@redhat.com>
 andy-cooper <andrew.john.cooper@gmail.com>
 andyzhangx <xiazhang@microsoft.com>
@@ -58,18 +64,24 @@ Antonio Mercado <amercado@thinknode.com>
 Antonio Murdaca <antonio.murdaca@gmail.com>
 Antonio Ojea <antonio.ojea.garcia@gmail.com>
 Anusha Ragunathan <anusha@docker.com>
+Anže Luzar <aluzarwork@gmail.com>
 Arien Holthuizen <aholthuizen@schubergphilis.com>
 Arko Dasgupta <arkodg@users.noreply.github.com>
 Arnaud Porterie <arnaud.porterie@docker.com>
+Artem Khoroshev <horoshev.artem@yandex.ru>
+Artem Lytkin <iprintercanon@gmail.com>
+Artem Tkachuk <artemtkachuk@yahoo.com>
 Arthur Baars <arthur@semmle.com>
 Arthur Gautier <baloo@gandi.net>
 Asuka Suzuki <hello@tanksuzuki.com>
+Austin Drenski <austin@austindrenski.io>
 Austin Vazquez <macedonv@amazon.com>
 Avi Miller <avi.miller@oracle.com>
 Aviral Takkar <aviral26@users.noreply.github.com>
 Ayose Cazorla <ayosec@gmail.com>
 BadZen <dave.trombley@gmail.com>
 baojiangnan <baojiangnan@meituan.com>
+Baptiste Girard-Carrabin <baptiste.girardcarrabin@datadoghq.com>
 Ben Bodenmiller <bbodenmiller@hotmail.com>
 Ben De St Paer-Gotch <bende@outlook.com>
 Ben Emamian <ben@ictace.com>
@@ -92,8 +104,11 @@ Caleb Spare <cespare@gmail.com>
 Carson A <ca@carsonoid.net>
 Cezar Sa Espinola <cezarsa@gmail.com>
 Chad Faragher <wyckster@hotmail.com>
+ChandonPierre <cpierre@coreweave.com>
 Chaos John <chaosjohn.yjh@icloud.com>
+Chareonwit Kunna <21arenabreakout12@gmail.com>
 Charles Smith <charles.smith@docker.com>
+Chen Qi <Qi.Chen@windriver.com>
 Cheng Zheng <chengzheng.apply@gmail.com>
 chlins <chenyuzh@vmware.com>
 Chris Aniszczyk <caniszczyk@gmail.com>
@@ -102,9 +117,12 @@ Chris K. Wong <chriskw.xyz@gmail.com>
 Chris Patterson <chrispat@github.com>
 Christopher Yeleighton <ne01026@shark.2a.pl>
 Christy Perez <christy@linux.vnet.ibm.com>
+chuanshanjida <chuanshanjida@outlook.com>
 Chuanying Du <cydu@google.com>
 Chun-Hung Hsiao <chhsiao@google.com>
 Clayton Coleman <ccoleman@redhat.com>
+closeobserve <pingcap@yahoo.com>
+Cloudfleet Technology Team <187966520+cloudfleet-tech@users.noreply.github.com>
 Collin Shoop <cshoop@digitalocean.com>
 Corey Quon <corey.quon@gmail.com>
 Cory Snider <csnider@mirantis.com>
@@ -119,6 +137,7 @@ Daisuke Fujita <dtanshi45@gmail.com>
 Damien Mathieu <dmathieu@salesforce.com>
 Dan Fredell <furtchet@gmail.com>
 Dan Walsh <dwalsh@redhat.com>
+Dane Wagner <dane.wagner@gmail.com>
 Daniel Helfand <helfand.4@gmail.com>
 Daniel Huhn <daniel@danielhuhn.de>
 Daniel Menet <membership@sontags.ch>
@@ -127,7 +146,10 @@ Daniel Nephin <dnephin@gmail.com>
 Daniel, Dao Quang Minh <dqminh89@gmail.com>
 Danila Fominykh <dancheg97@fmnx.su>
 Darren Shepherd <darren@rancher.com>
+darsh <darshanravichandran07@gmail.com>
+darshanime <darshan@argonaut.dev>
 Dave <david.warshaw@gmail.com>
+Dave Pedu <dave@davepedu.com>
 Dave Trombley <dave.trombley@gmail.com>
 Dave Tucker <dt@docker.com>
 David Calavera <david.calavera@gmail.com>
@@ -136,12 +158,14 @@ David Karlsson <david.karlsson@docker.com>
 David Lawrence <david.lawrence@docker.com>
 David Luu <david@davidluu.info>
 David Mackey <tdmackey@booleanhaiku.com>
+David Marby <david@dmarby.se>
 David van der Spek <vanderspek.david@gmail.com>
 David Verhasselt <david@crowdway.com>
 David Wu <dwu7401@gmail.com>
 David Xia <dxia@spotify.com>
 Dawn W Docker <dawn.wood@users.noreply.github.com>
 ddelange <14880945+ddelange@users.noreply.github.com>
+Dean Chen <862469039@qq.com>
 Dejan Golja <dejan@golja.org>
 Denis Andrejew <da.colonel@gmail.com>
 dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>
@@ -157,11 +181,14 @@ Don Bowman <don@agilicus.com>
 Don Kjer <don.kjer@gmail.com>
 Donald Huang <don.hcd@gmail.com>
 Doug Davis <dug@us.ibm.com>
+Dr. Jan-Philip Gehrcke <jgehrcke@nvidia.com>
 drornir <drornir@users.noreply.github.com>
 duanhongyi <duanhongyi@doopai.com>
 ducksecops <daniel@ducksecops.uk>
+Dustin Kaiser <8209087+mrnicegyu11@users.noreply.github.com>
 E. M. Bray <erik.m.bray@gmail.com>
 Edgar Lee <edgar.lee@docker.com>
+efcking <efcking@outlook.com>
 Elliot Pahl <elliot.pahl@gmail.com>
 elsanli(李楠) <elsanli@tencent.com>
 Elton Stoneman <elton@sixeyed.com>
@@ -211,6 +238,7 @@ Grachev Mikhail <work@mgrachev.com>
 Grant Watters <grant.watters@docker.com>
 Greg Rebholz <gregrebholz@gmail.com>
 Guillaume J. Charmes <charmes.guillaume@gmail.com>
+Guillaume pelletier <guillaume.pelletier@genaiz.com>
 Guillaume Rose <guillaume.rose@docker.com>
 guoguangwu <guoguangwug@gmail.com>
 Gábor Lipták <gliptak@gmail.com>
@@ -219,6 +247,7 @@ hasheddan <georgedanielmangum@gmail.com>
 Hayley Swimelar <hswimelar@gmail.com>
 Helen-xie <xieyulin821@harmonycloud.cn>
 Henri Gomez <henri.gomez@gmail.com>
+HexMix <32300164+mnixry@users.noreply.github.com>
 Honglin Feng <tifayuki@gmail.com>
 Hu Keping <hukeping@huawei.com>
 Hua Wang <wanghua.humble@gmail.com>
@@ -252,6 +281,7 @@ Javier Palomo Almena <javier.palomo.almena@gmail.com>
 jdolitsky <393494+jdolitsky@users.noreply.github.com>
 Jeff Nickoloff <jeff@allingeek.com>
 Jeffrey van Gogh <jvg@google.com>
+jeongho-kim <jeongho.kim@toss.im>
 jerae-duffin <83294991+jerae-duffin@users.noreply.github.com>
 Jeremy THERIN <jtherin@scaleway.com>
 Jesse Brown <jabrown85@gmail.com>
@@ -264,6 +294,7 @@ Jim Galasyn <jim.galasyn@docker.com>
 Joao Fernandes <joaofnfernandes@gmail.com>
 Joffrey F <joffrey@docker.com>
 Johan Euphrosine <proppy@google.com>
+John de Graaff <john@de-graaff.net>
 John Howard <github@lowenna.com>
 John Mulhausen <john@docker.com>
 John Starks <jostarks@microsoft.com>
@@ -273,6 +304,8 @@ Jonas Hecht <jonas.hecht@codecentric.de>
 Jonathan Boulle <jonathanboulle@gmail.com>
 Jonathan Lee <jonjohn1232009@gmail.com>
 Jonathan Rudenberg <jonathan@titanous.com>
+Joonas Bergius <joonas@defenseunicorns.com>
+Joonas Bergius <joonas@users.noreply.github.com>
 Jordan Liggitt <jliggitt@redhat.com>
 Jose D. Gomez R <jose.gomez@suse.com>
 Josh Chorlton <josh.chorlton@docker.com>
@@ -298,7 +331,10 @@ Kevin Lin <kevin@kelda.io>
 Kevin Robatel <kevinrob2@gmail.com>
 Kira <me@imkira.com>
 Kirat Singh <kirat.singh@gmail.com>
+Kris Kennaway <kris.kennaway@datadoghq.com>
 krynju <krystian.gulinski@juliahub.com>
+kub3let <95883234+kub3let@users.noreply.github.com>
+Kulraj <59130414+Kulraj69@users.noreply.github.com>
 Kyle Squizzato <ksquizz@gmail.com>
 Kyle Squizzato <kyle@replicated.com>
 L-Hudson <44844738+L-Hudson@users.noreply.github.com>
@@ -324,9 +360,11 @@ lostsquirrel <lostsquirreli@hotmail.com>
 Louis Kottmann <louis.kottmann@gmail.com>
 Luca Bruno <lucab@debian.org>
 Lucas França de Oliveira <lucasfdo@palantir.com>
+Lucas Melchior <lucasmelchior@flywheel.io>
 Lucas Santos <lhs.santoss@gmail.com>
 Luis Lobo Borobia <luislobo@gmail.com>
 Luke Carpenter <x@rubynerd.net>
+luochenhui1 <luochenhui1@kingsoft.com>
 Ma Shimiao <mashimiao.fnst@cn.fujitsu.com>
 Mahmoud Kandil <47168819+MahmoudKKandil@users.noreply.github.com>
 Makoto Oda <truth_jp_4133@yahoo.co.jp>
@@ -374,6 +412,7 @@ Monika Katiyar <monika@jeavio.com>
 Morgan Bauer <mbauer@us.ibm.com>
 moxiegirl <mary@docker.com>
 mqliang <mqliang.zju@gmail.com>
+mrchatam <mrchatam@users.noreply.github.com>
 Muesli <solom.emmanuel@gmail.com>
 Nan Monnand Deng <monnand@gmail.com>
 Nat Zimmermann <ntzm@users.noreply.github.com>
@@ -385,11 +424,16 @@ Nghia Tran <tcnghia@gmail.com>
 Nicolas De Loof <nicolas.deloof@gmail.com>
 Nikita Tarasov <nikita@mygento.ru>
 ning xie <andy.xning@gmail.com>
+ningmingxiao <ning.mingxiao@zte.com.cn>
 Nishant Totla <nishanttotla@gmail.com>
+njucjc <njucjc@gmail.com>
+nkaaf <nkaaf@protonmail.com>
 Noah Treuhaft <noah.treuhaft@docker.com>
+NopeCharon <115794254+NopeCharon@users.noreply.github.com>
 Novak Ivanovski <novakivanovski@gmail.com>
 Nuutti Kotivuori <nuutti.kotivuori@poplatek.fi>
 Nycholas de Oliveira e Oliveira <nycholas@gmail.com>
+Oded Porat <onporat@gmail.com>
 Oilbeater <liumengxinfly@gmail.com>
 Oleg Bulatov <oleg@bulatov.me>
 Oleg Gnusarev <ognusarev@mts.ru>
@@ -399,12 +443,14 @@ Olivier <o+github@gambier.email>
 Olivier Gambier <olivier@docker.com>
 Olivier Jacques <olivier.jacques@hp.com>
 ollypom <oppomeroy@gmail.com>
+Omar Trigui <omar.trigui.tn@gmail.com>
 Omer Cohen <git@omer.io>
 Oscar Caballero <ocaballero@opensistemas.com>
 Owen W. Taylor <otaylor@fishsoup.net>
 paigehargrave <Paige.hargrave@docker.com>
 Parth Mehrotra <parth@mehrotra.me>
 Pascal Borreli <pascal@borreli.com>
+Pat Riehecky <riehecky@fnal.gov>
 Patrick Devine <patrick.devine@docker.com>
 Patrick Easters <peasters@redhat.com>
 Paul Cacheux <paul.cacheux@datadoghq.com>
@@ -412,6 +458,7 @@ Paul Meyer <49727155+katexochen@users.noreply.github.com>
 Pavel Antonov <ddc67cd@gmail.com>
 Paweł Gronowski <pawel.gronowski@docker.com>
 Per Lundberg <perlun@gmail.com>
+Perfloop Agent <agent@perfloop.ai>
 Peter Choi <reikani@Peters-MacBook-Pro.local>
 Peter Dave Hello <hsu@peterdavehello.org>
 Peter Kokot <peterkokot@gmail.com>
@@ -420,15 +467,19 @@ Philip Misiowiec <philip@atlashealth.com>
 Pierre-Yves Ritschard <pyr@spootnik.org>
 Pieter Scheffers <pieter.scheffers@gmail.com>
 Pratik <pratikgparikh@gmail.com>
+Pujitha Paladugu <10557236+pujitha24@users.noreply.github.com>
 Qiang Huang <h.huangqiang@huawei.com>
 Qiao Anran <qiaoanran@gmail.com>
 Radon Rosborough <radon.neon@gmail.com>
 Rafael Fonseca <r4f4rfs@gmail.com>
+Raghav Mahajan <rmahajan@palantir.com>
+Raj Siva-Rajah <raj@zapzap.cloud>
 Randy Barlow <randy@electronsweatshop.com>
 Raphaël Enrici <raphael@root-42.com>
 Ricardo Maraschini <ricardo.maraschini@gmail.com>
 Richard Scothern <richard.scothern@gmail.com>
 Rick Wieman <git@rickw.nl>
+rida <ghreizyrida1@gmail.com>
 Rik Nijessen <rik@keefo.nl>
 Riyaz Faizullabhoy <riyaz.faizullabhoy@docker.com>
 Rober Morales-Chaparro <rober.morales@rstor.io>
@@ -445,10 +496,12 @@ Ryan Abrams <rdabrams@gmail.com>
 Ryan Thomas <rthomas@atlassian.com>
 sakeven <jc5930@sina.cn>
 Sam Alba <sam.alba@gmail.com>
+Sam Jia <yiyunj@twitter.com>
 Samuel Karp <skarp@amazon.com>
 sangluo <sangluo@pinduoduo.com>
 Santiago Torres <torresariass@gmail.com>
 Sargun Dhillon <sargun@sargun.me>
+SAY-5 <SAY-5@users.noreply.github.com>
 sayboras <sayboras@yahoo.com>
 Sean Boran <Boran@users.noreply.github.com>
 Sean P. Kane <spkane00@gmail.com>
@@ -456,6 +509,7 @@ Sebastiaan van Stijn <github@gone.nl>
 Sebastien Coavoux <s.coavoux@free.fr>
 Serge Dubrouski <sergeyfd@gmail.com>
 Sevki Hasirci <sevki@cloudflare.com>
+Shan Desai <shantanoo.desai@gmail.com>
 Sharif Nassar <sharif@mrwacky.com>
 Shawn Chen <chen8132@gmail.com>
 Shawn Falkner-Horine <dreadpirateshawn@gmail.com>
@@ -468,13 +522,16 @@ Silvin Lubecki <31478878+silvin-lubecki@users.noreply.github.com>
 Simon <crydotsnakegithub@gmail.com>
 Simon Thulbourn <simon+github@thulbourn.com>
 Simone Locci <simone.locci@eng.it>
+simpleqt <2015900818@qq.com>
 Smasherr <soundcracker@gmail.com>
 Solomon Hykes <solomon@dagger.io>
+somaz <genius5711@gmail.com>
 Sora Morimoto <sora@morimoto.io>
 spacexnice <yaoyao.xyy@alibaba-inc.com>
 Spencer Rinehart <anubis@overthemonkey.com>
 srajmane <31947381+srajmane@users.noreply.github.com>
 Srini Brahmaroutu <srbrahma@us.ibm.com>
+Srinivas Chippagiri <cvas22@gmail.com>
 Stan Hu <stanhu@gmail.com>
 Stefan Lörwald <10850250+stefanloerwald@users.noreply.github.com>
 Stefan Majewsky <stefan.majewsky@sap.com>
@@ -486,6 +543,7 @@ Steven Hanna <stevenhanna6@gmail.com>
 Steven Kalt <SKalt@users.noreply.github.com>
 Steven Taylor <steven.taylor@me.com>
 stonezdj <stonezdj@gmail.com>
+Sumedh Vats <sumedhvats2004@gmail.com>
 sun jian <cnhttpd@gmail.com>
 Sungho Moon <sungho.moon@navercorp.com>
 Sven Dowideit <SvenDowideit@home.org.au>
@@ -501,6 +559,7 @@ Ted Reed <ted.reed@gmail.com>
 Terin Stock <terinjokes@gmail.com>
 tgic <farmer1992@gmail.com>
 Thomas Berger <loki@lokis-chaos.de>
+Thomas Cuthbert <tom.cuthbert@elastic.co>
 Thomas Sjögren <konstruktoid@users.noreply.github.com>
 Thomas Way <thomas@6f.io>
 Tianon Gravi <admwiggin@gmail.com>
@@ -510,21 +569,25 @@ tifayuki <tifayuki@gmail.com>
 Tiger Kaovilai <tkaovila@redhat.com>
 Tobias Fuhrimann <mastertinner@users.noreply.github.com>
 Tobias Schwab <tobias.schwab@dynport.de>
+Tokuhiro Matsuno <tokuhirom@gmail.com>
 Tom Hayward <thayward@infoblox.com>
 Tom Hu <tomhu1096@gmail.com>
 tomoya-kawaguchi <yamo7yamoto@gmail.com>
 Tonis Tiigi <tonistiigi@gmail.com>
 Tony Holdstock-Brown <tony@docker.com>
 Tosone <i@tosone.cn>
+tranthang2404 <tranthang.mda@gmail.com>
 Trapier Marshall <trapier@users.noreply.github.com>
 Trevor Pounds <trevor.pounds@gmail.com>
 Trevor Wood <Trevor.G.Wood@gmail.com>
 Troels Thomsen <troels@thomsen.io>
+Tyagiquamar <mohdquamartyagi@gmail.com>
 uhayate <uhayate.gong@daocloud.io>
 Usha Mandya <47779042+usha-mandya@users.noreply.github.com>
 Usha Mandya <usha.mandya@docker.com>
 Vadim Bauer <vb@container-registry.com>
 Vaidas Jablonskis <jablonskis@gmail.com>
+Vedant Madane <vedantnm@gmail.com>
 Vega Chou <VegeChou@users.noreply.github.com>
 Veres Lajos <vlajos@gmail.com>
 Victor Barbu <git.zqk3n@vicb.cc>
@@ -548,10 +611,13 @@ Wei Meng <wemeng@microsoft.com>
 weiyuan.yl <weiyuan.yl@alibaba-inc.com>
 Wen-Quan Li <legendarilylwq@gmail.com>
 Wenkai Yin <yinw@vmware.com>
+whosehang <whosehang@outlook.com>
 william wei <1342247033@qq.com>
 xg.song <xg.song@venusource.com>
+Xiaolei.Liang <xiaolei.liang@qq.com>
 xiaoxiangxianzi <zhaoyizheng@outlook.com>
 xiekeyang <xiekeyang@huawei.com>
+xinjun.jiang <xinjun.jiang@daocloud.io>
 Xueshan Feng <xueshan.feng@gmail.com>
 Yann ROBERT <yann.robert@anantaplex.fr>
 Yannick Fricke <YannickFricke@users.noreply.github.com>
@@ -560,9 +626,13 @@ yixi zhang <yixi@memsql.com>
 Yong Tang <yong.tang.github@outlook.com>
 Yong Wen Chua <lawliet89@users.noreply.github.com>
 Yongxin Li <yxli@alauda.io>
+Youfu Zhang <zhangyoufu@gmail.com>
+YoungjuKim <fjvbn2003@gmail.com>
 Yu Wang <yuwa@microsoft.com>
 yuexiao-wang <wang.yuexiao@zte.com.cn>
 YuJie <390282283@qq.com>
+yusheng.wang <yusheng.wang@chaitin.com>
+yuwk <1729065730@qq.com>
 yuzou <zouyu7@huawei.com>
 Zhang Wei <zhangwei555@huawei.com>
 zhipengzuo <zuozhipeng@baidu.com>

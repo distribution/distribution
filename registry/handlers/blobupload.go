@@ -11,42 +11,52 @@ import (
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
-	"github.com/gorilla/handlers"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// blobUploadDispatcher constructs and returns the blob upload handler for the
-// given request context.
-func blobUploadDispatcher(ctx *Context, r *http.Request) http.Handler {
-	buh := &blobUploadHandler{
+// blobUploadDispatcher handles the http blob upload process.
+func blobUploadDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	buh := blobUploadHandler{
 		Context: ctx,
 		UUID:    getUploadUUID(ctx),
 	}
 
-	handler := handlers.MethodHandler{
-		http.MethodGet:  http.HandlerFunc(buh.GetUploadStatus),
-		http.MethodHead: http.HandlerFunc(buh.GetUploadStatus),
-	}
-
-	if !ctx.readOnly {
-		handler[http.MethodPost] = http.HandlerFunc(buh.StartBlobUpload)
-		handler[http.MethodPatch] = http.HandlerFunc(buh.PatchBlobData)
-		handler[http.MethodPut] = http.HandlerFunc(buh.PutBlobUploadComplete)
-		handler[http.MethodDelete] = http.HandlerFunc(buh.CancelBlobUpload)
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		buh.GetUploadStatus(w, r)
+		return
+	case http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+	default:
+		if ctx.readOnly {
+			writeMethodNotAllowed(w, r, allowGetHead)
+			return
+		}
+		writeMethodNotAllowed(w, r, allowBlobUpload)
+		return
 	}
 
 	if buh.UUID != "" {
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			return handler
+		if !buh.resumeBlobUpload(ctx, r) {
+			return
 		}
-		if h := buh.ResumeBlobUpload(ctx, r); h != nil {
-			return h
-		}
-		return closeResources(handler, buh.Upload)
+		defer buh.Upload.Close()
 	}
 
-	return handler
+	switch r.Method {
+	case http.MethodPost:
+		buh.StartBlobUpload(w, r)
+	case http.MethodPatch:
+		buh.PatchBlobData(w, r)
+	case http.MethodPut:
+		buh.PutBlobUploadComplete(w, r)
+	case http.MethodDelete:
+		buh.CancelBlobUpload(w, r)
+	}
 }
 
 // blobUploadHandler handles the http blob upload process.
@@ -67,8 +77,8 @@ type blobUploadHandler struct {
 func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Request) {
 	var options []distribution.BlobCreateOption
 
-	fromRepo := r.FormValue("from")
-	mountDigest := r.FormValue("mount")
+	fromRepo := r.URL.Query().Get("from")
+	mountDigest := r.URL.Query().Get("mount")
 
 	if mountDigest != "" && fromRepo != "" {
 		opt, err := buh.createBlobMountOption(fromRepo, mountDigest)
@@ -81,7 +91,7 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 	upload, err := blobs.Create(buh, options...)
 	if err != nil {
 		if ebm, ok := err.(distribution.ErrBlobMounted); ok {
-			if err := buh.writeBlobCreatedHeaders(w, ebm.Descriptor); err != nil {
+			if err := buh.writeBlobCreatedHeaders(w, r, ebm.Descriptor); err != nil {
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 			}
 		} else if err == distribution.ErrUnsupported {
@@ -191,6 +201,30 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 	}
 	defer buh.Upload.Close()
 
+	cr := r.Header.Get("Content-Range")
+	cl := r.Header.Get("Content-Length")
+	if cr != "" && cl != "" {
+		start, end, err := parseContentRange(cr)
+		if err != nil {
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err.Error()))
+			return
+		}
+		if start > end || start != buh.Upload.Size() {
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeRangeInvalid)
+			return
+		}
+
+		clInt, err := strconv.ParseInt(cl, 10, 64)
+		if err != nil {
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err.Error()))
+			return
+		}
+		if clInt != (end-start)+1 {
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeSizeInvalid)
+			return
+		}
+	}
+
 	dgstStr := r.FormValue("digest") // TODO(stevvooe): Support multiple digest parameters!
 
 	if dgstStr == "" {
@@ -247,7 +281,7 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 
 		return
 	}
-	if err := buh.writeBlobCreatedHeaders(w, desc); err != nil {
+	if err := buh.writeBlobCreatedHeaders(w, r, desc); err != nil {
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 		return
 	}
@@ -270,28 +304,25 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (buh *blobUploadHandler) ResumeBlobUpload(ctx *Context, r *http.Request) http.Handler {
+func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bool {
 	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.FormValue("_state"))
 	if err != nil {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
-		})
+		dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
+		return false
 	}
 	buh.State = state
 
 	if state.Name != ctx.Repository.Named().Name() {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dcontext.GetLogger(ctx).Infof("mismatched repository name in upload state: %q != %q", state.Name, buh.Repository.Named().Name())
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
-		})
+		dcontext.GetLogger(ctx).Infof("mismatched repository name in upload state: %q != %q", state.Name, buh.Repository.Named().Name())
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
+		return false
 	}
 
 	if state.UUID != buh.UUID {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, buh.UUID)
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
-		})
+		dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, buh.UUID)
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
+		return false
 	}
 
 	blobs := ctx.Repository.Blobs(buh)
@@ -299,24 +330,22 @@ func (buh *blobUploadHandler) ResumeBlobUpload(ctx *Context, r *http.Request) ht
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error resolving upload: %v", err)
 		if err == distribution.ErrBlobUploadUnknown {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
-			})
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
+			return false
 		}
 
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
-		})
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+		return false
 	}
 	buh.Upload = upload
 
 	if size := upload.Size(); size != buh.State.Offset {
 		dcontext.GetLogger(ctx).Errorf("upload resumed at wrong offset: %d != %d", size, buh.State.Offset)
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			buh.Errors = append(buh.Errors, errcode.ErrorCodeRangeInvalid.WithDetail(err))
-		})
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeRangeInvalid.WithDetail(err))
+		_ = upload.Close()
+		return false
 	}
-	return nil
+	return true
 }
 
 // blobUploadResponse provides a standard request for uploading blobs and
@@ -326,7 +355,9 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 	// TODO(stevvooe): Need a better way to manage the upload state automatically.
 	buh.State.Name = buh.Repository.Named().Name()
 	buh.State.UUID = buh.Upload.ID()
-	buh.Upload.Close()
+	if err := buh.Upload.Close(); err != nil {
+		return err
+	}
 	buh.State.Offset = buh.Upload.Size()
 	buh.State.StartedAt = buh.Upload.StartedAt()
 
@@ -336,7 +367,7 @@ func (buh *blobUploadHandler) blobUploadResponse(w http.ResponseWriter, r *http.
 		return err
 	}
 
-	uploadURL, err := buh.urlBuilder.BuildBlobUploadChunkURL(
+	uploadURL, err := buh.getURLBuilder(r).BuildBlobUploadChunkURL(
 		buh.Repository.Named(), buh.Upload.ID(),
 		url.Values{
 			"_state": []string{token},
@@ -385,12 +416,12 @@ func (buh *blobUploadHandler) createBlobMountOption(fromRepo, mountDigest string
 // writeBlobCreatedHeaders writes the standard headers describing a newly
 // created blob. A 201 Created is written as well as the canonical URL and
 // blob digest.
-func (buh *blobUploadHandler) writeBlobCreatedHeaders(w http.ResponseWriter, desc v1.Descriptor) error {
+func (buh *blobUploadHandler) writeBlobCreatedHeaders(w http.ResponseWriter, r *http.Request, desc v1.Descriptor) error {
 	ref, err := reference.WithDigest(buh.Repository.Named(), desc.Digest)
 	if err != nil {
 		return err
 	}
-	blobURL, err := buh.urlBuilder.BuildBlobURL(ref)
+	blobURL, err := buh.getURLBuilder(r).BuildBlobURL(ref)
 	if err != nil {
 		return err
 	}

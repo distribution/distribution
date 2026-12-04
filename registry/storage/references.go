@@ -65,7 +65,7 @@ func (r *referenceHandler) Referrers(ctx context.Context, subject digest.Digest,
 	typeDirs, err := r.blobStore.driver.List(ctx, referrersRoot)
 	if err != nil {
 		// If the directory doesn't exist, there are no referrers.
-		if isPathNotFound(err) {
+		if isMissingPath(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("listing referrers: %w", err)
@@ -106,7 +106,7 @@ func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifac
 	// List algorithm directories (e.g., "sha256")
 	algDirs, err := bs.driver.List(ctx, typeDir)
 	if err != nil {
-		if isPathNotFound(err) {
+		if isMissingPath(err) {
 			return nil
 		}
 		return err
@@ -118,7 +118,7 @@ func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifac
 		// List hex digest directories
 		hexDirs, err := bs.driver.List(ctx, algDir)
 		if err != nil {
-			if isPathNotFound(err) {
+			if isMissingPath(err) {
 				continue
 			}
 			return err
@@ -130,7 +130,7 @@ func enumerateReferrerLinks(ctx context.Context, bs *blobStore, typeDir, artifac
 
 			referrerDigest, err := bs.readlink(ctx, linkPath)
 			if err != nil {
-				if isPathNotFound(err) {
+				if isMissingPath(err) {
 					continue
 				}
 				return err
@@ -211,13 +211,9 @@ func enrichDescriptorFromManifest(ctx context.Context, bs *blobStore, dgst diges
 	}
 }
 
-// isPathNotFound returns true if the error indicates the path does not exist.
-func isPathNotFound(err error) bool {
-	switch err.(type) {
-	case driver.PathNotFoundError:
-		return true
-	}
-	return false
+func isMissingPath(err error) bool {
+	_, ok := err.(driver.PathNotFoundError)
+	return ok
 }
 
 // NewReferenceEnumerator creates a ReferenceService that can enumerate

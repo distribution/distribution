@@ -36,8 +36,14 @@ WHALE = "+"
 #
 TESTFLAGS_RACE=
 GOFILES=$(shell find . -type f -name '*.go')
+BUILDTAGS ?= grpcnotrace
 GO_TAGS=$(if $(BUILDTAGS),-tags "$(BUILDTAGS)",)
-GO_LDFLAGS=-ldflags '-extldflags "-Wl,-z,now" -s -w -X $(PKG)/version.version=$(VERSION) -X $(PKG)/version.revision=$(REVISION) -X $(PKG)/version.mainpkg=$(PKG) $(EXTRA_LDFLAGS)'
+# Enable immediate symbol binding on Linux, using the target OS for cross builds.
+GO_EXTLDFLAGS=
+ifeq ($(shell go env GOOS),linux)
+GO_EXTLDFLAGS=-extldflags "-Wl,-z,now"
+endif
+GO_LDFLAGS=-ldflags '$(GO_EXTLDFLAGS) -s -w -X $(PKG)/version.version=$(VERSION) -X $(PKG)/version.revision=$(REVISION) -X $(PKG)/version.mainpkg=$(PKG) $(EXTRA_LDFLAGS)'
 
 BINARIES=$(addprefix bin/,$(COMMANDS))
 
@@ -45,7 +51,7 @@ BINARIES=$(addprefix bin/,$(COMMANDS))
 TESTFLAGS ?= -v $(TESTFLAGS_RACE)
 TESTFLAGS_PARALLEL ?= 8
 
-.PHONY: all build binaries clean test test-race test-full integration test-coverage validate lint validate-git validate-vendor vendor mod-outdated image validate-authors authors
+.PHONY: all build binaries clean test test-race test-full integration conformance conformance-inmemory conformance-filesystem test-coverage validate lint validate-git validate-vendor vendor mod-outdated image validate-authors authors
 .DEFAULT: all
 
 .PHONY: FORCE
@@ -60,14 +66,14 @@ version/version.go:
 
 bin/%: cmd/% FORCE ## build individual binary
 	@echo "$(WHALE) $@${BINARY_SUFFIX}"
-	@go build -buildmode=pie ${GO_GCFLAGS} ${GO_BUILD_FLAGS} -o $@${BINARY_SUFFIX} ${GO_LDFLAGS} --ldflags '-extldflags "-Wl,-z,now" -s' ${GO_TAGS}  ./$<
+	@go build -buildmode=pie ${GO_GCFLAGS} ${GO_BUILD_FLAGS} -o $@${BINARY_SUFFIX} ${GO_LDFLAGS} ${GO_TAGS}  ./$<
 
 binaries: $(BINARIES) ## build binaries
 	@echo "$(WHALE) $@"
 
 build: ## build go packages
 	@echo "$(WHALE) $@"
-	@go build -buildmode=pie ${GO_GCFLAGS} ${GO_BUILD_FLAGS} ${GO_LDFLAGS} --ldflags '-extldflags "-Wl,-z,now" -s' ${GO_TAGS} $(PACKAGES)
+	@go build -buildmode=pie ${GO_GCFLAGS} ${GO_BUILD_FLAGS} ${GO_LDFLAGS} ${GO_TAGS} $(PACKAGES)
 
 image: ## build docker image IMAGE_NAME=<name>
 	docker buildx bake --set "*.tags=${IMAGE_NAME}" image-local
@@ -106,6 +112,18 @@ test-full: ## run tests, except integration tests
 integration: ## run integration tests
 	@echo "$(WHALE) $@"
 	@go test ${TESTFLAGS} -parallel ${TESTFLAGS_PARALLEL} ${INTEGRATION_PACKAGE}
+
+conformance: ## run OCI 1.1 distribution conformance tests locally (requires Docker)
+	@echo "$(WHALE) $@"
+	@OCI_CONFORMANCE_RESULTS="$(ROOTDIR)results" go test -tags conformance -count=1 -v ./tests/conformance -run TestOCIConformance
+
+conformance-inmemory: ## run OCI 1.1 distribution conformance tests against inmemory driver
+	@echo "$(WHALE) $@"
+	@OCI_CONFORMANCE_RESULTS="$(ROOTDIR)results" go test -tags conformance -count=1 -v ./tests/conformance -run TestOCIConformance/inmemory
+
+conformance-filesystem: ## run OCI 1.1 distribution conformance tests against filesystem driver
+	@echo "$(WHALE) $@"
+	@OCI_CONFORMANCE_RESULTS="$(ROOTDIR)results" go test -tags conformance -count=1 -v ./tests/conformance -run TestOCIConformance/filesystem
 
 test-coverage: ## run unit tests and generate test coverprofiles
 	@echo "$(WHALE) $@"

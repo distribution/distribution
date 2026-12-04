@@ -50,7 +50,16 @@ import (
 	"github.com/docker/go-metrics"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
+)
+
+const (
+	attrDriverName    = tracing.AttributePrefix + "storage.driver.name"
+	attrPath          = tracing.AttributePrefix + "storage.path"
+	attrContentLength = tracing.AttributePrefix + "storage.content.length"
+	attrOffset        = tracing.AttributePrefix + "storage.offset"
+	attrAppend        = tracing.AttributePrefix + "storage.append"
+	attrSourcePath    = tracing.AttributePrefix + "storage.source.path"
+	attrDestPath      = tracing.AttributePrefix + "storage.dest.path"
 )
 
 // storageAction is the metrics of blob related operations
@@ -97,15 +106,13 @@ func (base *Base) setDriverName(e error) error {
 
 // GetContent wraps GetContent of underlying storage driver.
 func (base *Base) GetContent(ctx context.Context, path string) ([]byte, error) {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
+	ctx, span := tracer.Start(ctx, "GetContent")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"GetContent",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) {
@@ -120,16 +127,14 @@ func (base *Base) GetContent(ctx context.Context, path string) ([]byte, error) {
 
 // PutContent wraps PutContent of underlying storage driver.
 func (base *Base) PutContent(ctx context.Context, path string, content []byte) error {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
-		attribute.Int(tracing.AttributePrefix+"storage.content.length", len(content)),
+	ctx, span := tracer.Start(ctx, "PutContent")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+			attribute.Int(attrContentLength, len(content)),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"PutContent",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) {
@@ -144,16 +149,14 @@ func (base *Base) PutContent(ctx context.Context, path string, content []byte) e
 
 // Reader wraps Reader of underlying storage driver.
 func (base *Base) Reader(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
-		attribute.Int64(tracing.AttributePrefix+"storage.offset", offset),
+	ctx, span := tracer.Start(ctx, "Reader")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+			attribute.Int64(attrOffset, offset),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"Reader",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if offset < 0 {
@@ -170,16 +173,14 @@ func (base *Base) Reader(ctx context.Context, path string, offset int64) (io.Rea
 
 // Writer wraps Writer of underlying storage driver.
 func (base *Base) Writer(ctx context.Context, path string, append bool) (storagedriver.FileWriter, error) {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
-		attribute.Bool(tracing.AttributePrefix+"storage.append", append),
+	ctx, span := tracer.Start(ctx, "Writer")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+			attribute.Bool(attrAppend, append),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"Writer",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) {
@@ -192,15 +193,13 @@ func (base *Base) Writer(ctx context.Context, path string, append bool) (storage
 
 // Stat wraps Stat of underlying storage driver.
 func (base *Base) Stat(ctx context.Context, path string) (storagedriver.FileInfo, error) {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
+	ctx, span := tracer.Start(ctx, "Stat")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"Stat",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) && path != "/" {
@@ -215,15 +214,13 @@ func (base *Base) Stat(ctx context.Context, path string) (storagedriver.FileInfo
 
 // List wraps List of underlying storage driver.
 func (base *Base) List(ctx context.Context, path string) ([]string, error) {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
+	ctx, span := tracer.Start(ctx, "List")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"List",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) && path != "/" {
@@ -238,16 +235,14 @@ func (base *Base) List(ctx context.Context, path string) ([]string, error) {
 
 // Move wraps Move of underlying storage driver.
 func (base *Base) Move(ctx context.Context, sourcePath string, destPath string) error {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.source.path", sourcePath),
-		attribute.String(tracing.AttributePrefix+"storage.dest.path", destPath),
+	ctx, span := tracer.Start(ctx, "Move")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrSourcePath, sourcePath),
+			attribute.String(attrDestPath, destPath),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"Move",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	ctx, done := dcontext.WithTrace(ctx)
@@ -267,15 +262,13 @@ func (base *Base) Move(ctx context.Context, sourcePath string, destPath string) 
 
 // Delete wraps Delete of underlying storage driver.
 func (base *Base) Delete(ctx context.Context, path string) error {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
+	ctx, span := tracer.Start(ctx, "Delete")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"Delete",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) {
@@ -290,15 +283,13 @@ func (base *Base) Delete(ctx context.Context, path string) error {
 
 // RedirectURL wraps RedirectURL of the underlying storage driver.
 func (base *Base) RedirectURL(r *http.Request, path string) (string, error) {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
+	ctx, span := tracer.Start(r.Context(), "RedirectURL")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+		)
 	}
-	ctx, span := tracer.Start(
-		r.Context(),
-		"RedirectURL",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) {
@@ -313,15 +304,13 @@ func (base *Base) RedirectURL(r *http.Request, path string) (string, error) {
 
 // Walk wraps Walk of underlying storage driver.
 func (base *Base) Walk(ctx context.Context, path string, f storagedriver.WalkFn, options ...func(*storagedriver.WalkOptions)) error {
-	attrs := []attribute.KeyValue{
-		attribute.String(tracing.AttributePrefix+"storage.driver.name", base.Name()),
-		attribute.String(tracing.AttributePrefix+"storage.path", path),
+	ctx, span := tracer.Start(ctx, "Walk")
+	if span.IsRecording() {
+		span.SetAttributes(
+			attribute.String(attrDriverName, base.Name()),
+			attribute.String(attrPath, path),
+		)
 	}
-	ctx, span := tracer.Start(
-		ctx,
-		"Walk",
-		trace.WithAttributes(attrs...))
-
 	defer span.End()
 
 	if !storagedriver.PathRegexp.MatchString(path) && path != "/" {

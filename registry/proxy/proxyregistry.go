@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,12 +27,14 @@ var repositoryTTL = 24 * 7 * time.Hour
 
 // proxyingRegistry fetches content from a remote registry and caches it locally
 type proxyingRegistry struct {
-	embedded       distribution.Namespace // provides local registry functionality
-	scheduler      *scheduler.TTLExpirationScheduler
-	ttl            *time.Duration
-	remoteURL      url.URL
-	authChallenger authChallenger
-	basicAuth      auth.CredentialStore
+	embedded          distribution.Namespace // provides local registry functionality
+	scheduler         *scheduler.TTLExpirationScheduler
+	ttl               *time.Duration
+	cacheWriteTimeout time.Duration
+	rangePassthrough  bool
+	remoteURL         url.URL
+	authChallenger    authChallenger
+	basicAuth         auth.CredentialStore
 }
 
 // NewRegistryPullThroughCache creates a registry acting as a pull through cache
@@ -53,6 +56,12 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	} else {
 		// TTL is disabled, never expire
 		ttl = nil
+	}
+
+	// Set default cache write timeout if not specified
+	cacheWriteTimeout := 5 * time.Minute
+	if config.CacheWriteTimeout != nil && *config.CacheWriteTimeout > 0 {
+		cacheWriteTimeout = *config.CacheWriteTimeout
 	}
 
 	if ttl != nil {
@@ -120,7 +129,7 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 			cs, err := configureExecAuth(*config.Exec)
 			return cs, cs, err
 		default:
-			return configureAuth(config.Username, config.Password, config.RemoteURL)
+			return configureAuth(http.DefaultTransport, config.Username, config.Password, remoteURL)
 		}
 	}()
 	if err != nil {
@@ -128,10 +137,12 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	}
 
 	return &proxyingRegistry{
-		embedded:  registry,
-		scheduler: s,
-		ttl:       ttl,
-		remoteURL: *remoteURL,
+		embedded:          registry,
+		scheduler:         s,
+		ttl:               ttl,
+		cacheWriteTimeout: cacheWriteTimeout,
+		rangePassthrough:  config.RangePassthrough,
+		remoteURL:         *remoteURL,
 		authChallenger: &remoteAuthChallenger{
 			remoteURL: *remoteURL,
 			cm:        challenge.NewSimpleManager(),
@@ -149,26 +160,25 @@ func (pr *proxyingRegistry) Repositories(ctx context.Context, repos []string, la
 	return pr.embedded.Repositories(ctx, repos, last)
 }
 
-func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
-	c := pr.authChallenger
-
+func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository string, tr http.RoundTripper) transport.RequestModifier {
 	tkopts := auth.TokenHandlerOptions{
-		Transport:   http.DefaultTransport,
-		Credentials: c.credentialStore(),
+		Transport:   tr,
+		Credentials: pr.authChallenger.credentialStore(),
 		Scopes: []auth.Scope{
 			auth.RepositoryScope{
-				Repository: name.Name(),
+				Repository: repository,
 				Actions:    []string{"pull"},
 			},
 		},
 		Logger: dcontext.GetLogger(ctx),
 	}
 
-	tr := transport.NewTransport(http.DefaultTransport,
-		auth.NewAuthorizer(c.challengeManager(),
-			auth.NewTokenHandlerWithOptions(tkopts),
-			auth.NewBasicHandler(pr.basicAuth)))
+	return auth.NewAuthorizer(pr.authChallenger.challengeManager(),
+		auth.NewTokenHandlerWithOptions(tkopts), auth.NewBasicHandler(pr.basicAuth))
+}
 
+func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
+	tr := transport.NewTransport(http.DefaultTransport, pr.upstreamAuthorizer(ctx, name.Name(), http.DefaultTransport))
 	localRepo, err := pr.embedded.Repository(ctx, name)
 	if err != nil {
 		return nil, err
@@ -190,12 +200,14 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 
 	return &proxiedRepository{
 		blobStore: &proxyBlobStore{
-			localStore:     localRepo.Blobs(ctx),
-			remoteStore:    remoteRepo.Blobs(ctx),
-			scheduler:      pr.scheduler,
-			ttl:            pr.ttl,
-			repositoryName: name,
-			authChallenger: pr.authChallenger,
+			localStore:        localRepo.Blobs(ctx),
+			remoteStore:       remoteRepo.Blobs(ctx),
+			scheduler:         pr.scheduler,
+			ttl:               pr.ttl,
+			cacheWriteTimeout: pr.cacheWriteTimeout,
+			rangePassthrough:  pr.rangePassthrough,
+			repositoryName:    name,
+			authChallenger:    pr.authChallenger,
 		},
 		manifests: &proxyManifestStore{
 			repositoryName:  name,
@@ -254,7 +266,9 @@ func (r *remoteAuthChallenger) credentialStore() auth.CredentialStore {
 }
 
 func (r *remoteAuthChallenger) challengeManager() challenge.Manager {
-	return r.cm
+	return challenge.NewFilteringManager(r.cm, func(c challenge.Challenge) bool {
+		return !strings.EqualFold(c.Scheme, "bearer") || trustedRealm(&r.remoteURL, c.Parameters["realm"]) != nil
+	})
 }
 
 // tryEstablishChallenges will attempt to get a challenge type for the upstream if none currently exist
@@ -273,8 +287,16 @@ func (r *remoteAuthChallenger) tryEstablishChallenges(ctx context.Context) error
 		return nil
 	}
 
-	// establish challenge type with upstream
-	if err := ping(r.cm, remoteURL.String(), challengeHeader); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteURL.String(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := auth.NewHTTPClient(http.DefaultTransport).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := r.cm.AddResponse(resp); err != nil {
 		return err
 	}
 	dcontext.GetLogger(ctx).Infof("Challenge established with upstream: %s", remoteURL.Redacted())

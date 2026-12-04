@@ -13,16 +13,12 @@ import (
 	"syscall"
 	"time"
 
-	logstash "github.com/bshuster-repo/logrus-logstash-hook"
 	"github.com/docker/go-metrics"
-	gorhandlers "github.com/gorilla/handlers"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/health"
@@ -156,7 +152,7 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	handler = health.Handler(handler)
 	handler = panicHandler(handler)
 	if !config.Log.AccessLog.Disabled {
-		handler = gorhandlers.CombinedLoggingHandler(os.Stdout, handler)
+		handler = accessLogHandler(os.Stdout, handler, config.Log.AccessLog.ProxyHeaders)
 	}
 
 	for _, applyHandlerMiddleware := range handlerMiddlewares {
@@ -167,13 +163,11 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	if err != nil {
 		return nil, fmt.Errorf("error during open telemetry initialization: %v", err)
 	}
-	if config.HTTP.H2C.Enabled {
-		handler = h2c.NewHandler(handler, &http2.Server{})
-	}
 	handler = otelHandler(handler)
 
 	server := &http.Server{
-		Handler: handler,
+		Handler:   handler,
+		Protocols: serverProtocols(config),
 	}
 
 	return &Registry{
@@ -406,8 +400,11 @@ func configureLogging(ctx context.Context, config *configuration.Configuration) 
 			TimestampFormat: time.RFC3339Nano,
 		})
 	case "logstash":
-		logrus.SetFormatter(&logstash.LogstashFormatter{
-			Formatter: &logrus.JSONFormatter{TimestampFormat: time.RFC3339Nano},
+		logrus.SetFormatter(&logrus.JSONFormatter{
+			TimestampFormat: time.RFC3339Nano,
+			FieldMap: logrus.FieldMap{
+				logrus.FieldKeyFunc: "function",
+			},
 		})
 	default:
 		return ctx, fmt.Errorf("unsupported logging formatter: %q", formatter)
@@ -446,6 +443,9 @@ func panicHandler(handler http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if err := recover(); err != nil {
+				if err == http.ErrAbortHandler {
+					panic(err)
+				}
 				logrus.Panic(fmt.Sprintf("%v", err))
 			}
 		}()
@@ -505,4 +505,16 @@ func nextProtos(config *configuration.Configuration) []string {
 	default:
 		return []string{"h2", "http/1.1"}
 	}
+}
+
+func serverProtocols(config *configuration.Configuration) *http.Protocols {
+	if !config.HTTP.H2C.Enabled {
+		return nil
+	}
+
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(!config.HTTP.HTTP2.Disabled)
+	protocols.SetUnencryptedHTTP2(true)
+	return protocols
 }

@@ -25,6 +25,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -167,7 +168,7 @@ func FromParameters(ctx context.Context, parameters map[string]any) (storagedriv
 			return nil, err
 		}
 		ts = jwtConf.TokenSource(ctx)
-		options = append(options, option.WithCredentialsFile(fmt.Sprint(keyfile)))
+		options = append(options, option.WithAuthCredentialsJSON(option.ServiceAccount, jsonKey))
 	} else if credentials, ok := parameters["credentials"]; ok {
 		credentialMap, ok := credentials.(map[any]any)
 		if !ok {
@@ -193,7 +194,7 @@ func FromParameters(ctx context.Context, parameters map[string]any) (storagedriv
 			return nil, err
 		}
 		ts = jwtConf.TokenSource(ctx)
-		options = append(options, option.WithCredentialsJSON(data))
+		options = append(options, option.WithAuthCredentialsJSON(option.ServiceAccount, data))
 	} else {
 		var err error
 		// DefaultTokenSource is a convenience method. It first calls FindDefaultCredentials,
@@ -767,8 +768,8 @@ func (d *driver) Delete(ctx context.Context, path string) error {
 		// docs: Objects will be iterated over lexicographically by name.
 		// This means we don't have to reverse order the slice; we can
 		// range over the keys slice in reverse order
-		for i := len(keys) - 1; i >= 0; i-- {
-			key := keys[i]
+		for _, v := range slices.Backward(keys) {
+			key := v
 			err := d.bucket.Object(key).Delete(ctx)
 			// GCS only guarantees eventual consistency, so listAll might return
 			// paths that no longer exist. If this happens, just ignore any not
@@ -805,12 +806,6 @@ func (d *driver) RedirectURL(r *http.Request, path string) (string, error) {
 		Expires:        time.Now().Add(20 * time.Minute),
 	}
 	return d.bucket.SignedURL(d.pathToKey(path), opts)
-}
-
-// Walk traverses a filesystem defined within driver, starting
-// from the given path, calling f on each file
-func (d *driver) Walk(ctx context.Context, path string, f storagedriver.WalkFn, options ...func(*storagedriver.WalkOptions)) error {
-	return storagedriver.WalkFallback(ctx, d, path, f, options...)
 }
 
 func (w *writer) newSession() (uri string, err error) {

@@ -6,16 +6,38 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 )
 
-// TODO(stevvooe): Set an optimal buffer size here. We'll have to
-// understand the latency characteristics of the underlying network to
-// set this correctly, so we may want to leave it to the driver. For
-// out of process drivers, we'll have to optimize this buffer size for
-// local communication.
-const fileReaderBufferSize = 4 * 1024 * 1024
+const (
+	fileReaderSmallBufferSize = 32 * 1024
+	fileReaderLargeBufferSize = 256 * 1024
+)
+
+var (
+	fileReaderSmallPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, fileReaderSmallBufferSize)
+		},
+	}
+	fileReaderLargePool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, fileReaderLargeBufferSize)
+		},
+	}
+)
+
+func getFileReaderBuf(size int64, r io.Reader) (*bufio.Reader, *sync.Pool) {
+	pool := &fileReaderLargePool
+	if size <= fileReaderSmallBufferSize {
+		pool = &fileReaderSmallPool
+	}
+	brd := pool.Get().(*bufio.Reader)
+	brd.Reset(r)
+	return brd, pool
+}
 
 // remoteFileReader provides a read seeker interface to files stored in
 // storagedriver. Used to implement part of layer interface and will be used
@@ -30,10 +52,11 @@ type fileReader struct {
 	size int64 // size is the total size, must be set.
 
 	// mutable fields
-	rc     io.ReadCloser // remote read closer
-	brd    *bufio.Reader // internal buffered io
-	offset int64         // offset is the current read offset
-	err    error         // terminal error, if set, reader is closed
+	rc      io.ReadCloser // remote read closer
+	brd     *bufio.Reader // internal buffered io
+	brdPool *sync.Pool    // pool that owns brd
+	offset  int64         // offset is the current read offset
+	err     error         // terminal error, if set, reader is closed
 }
 
 // newFileReader initializes a file reader for the remote file. The reader
@@ -134,7 +157,7 @@ func (fr *fileReader) reader() (io.Reader, error) {
 	fr.rc = rc
 
 	if fr.brd == nil {
-		fr.brd = bufio.NewReaderSize(fr.rc, fileReaderBufferSize)
+		fr.brd, fr.brdPool = getFileReaderBuf(fr.size, fr.rc)
 	} else {
 		fr.brd.Reset(fr.rc)
 	}
@@ -169,7 +192,14 @@ func (fr *fileReader) closeWithErr(err error) error {
 	}
 
 	fr.rc = nil
-	fr.brd = nil
+	if fr.brd != nil {
+		fr.brd.Reset(nil)
+		if fr.brdPool != nil {
+			fr.brdPool.Put(fr.brd)
+		}
+		fr.brd = nil
+		fr.brdPool = nil
+	}
 
 	return fr.err
 }

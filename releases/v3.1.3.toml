@@ -1,0 +1,250 @@
+# commit to be tagged for new release
+commit = "HEAD"
+
+project_name = "registry"
+github_repo = "distribution/distribution"
+
+# previous release
+previous = "v3.1.2"
+
+pre_release = false
+
+preface = """\
+registry 3.1.3
+
+Welcome to the v3.1.3 release of registry!
+
+*This is a stable release*
+
+This patch release fixes two security issues and improves blob transfers, tag listing, and garbage collection.
+
+### Security Fixes
+
+* Pull-through caches now require an HTTPS upstream for Bearer authentication. The token service must use the upstream's hostname and effective port, including for anonymous pulls. If you run a separate token service, expose it under the upstream's HTTPS origin and update the Bearer challenge URL before upgrading. Docker Hub's token service remains supported. [GHSA-gc9g-7q8j-mr8f](https://github.com/distribution/distribution/security/advisories/GHSA-gc9g-7q8j-mr8f)
+* The registry now reads blob mount parameters from the URL query. This prevents resource exhaustion from parsing request bodies before authorization. [GHSA-4w35-5628-h8rf](https://github.com/distribution/distribution/security/advisories/GHSA-4w35-5628-h8rf)
+
+### Notable Changes
+
+* Pull-through caches can forward range requests for uncached blobs to the upstream. Set `proxy.rangepassthrough` to `true` to enable it. These responses do not populate the cache (#5044).
+* The filesystem driver can use `sendfile` for blob downloads, supports a configurable `writebuffersize`, and fixes uploads on Windows (#5052, #5053, #5012).
+* Unpaginated tag requests use a single directory listing in the common case. GCS also reuses listing metadata to avoid a lookup per entry (#5045, #5117).
+* Garbage collection avoids redundant manifest lookups, manifest verification is faster, and S3 caps each multipart upload buffer at the configured chunk size (#5100, #4906, #4919).
+* The registry propagates errors when closing blob uploads and only caches a blob descriptor after linking the blob into its repository (#5069, #5105).
+* Malformed manifest digests return `DIGEST_INVALID` and overlong repository names return `NAME_INVALID` (#5114, #4995).
+
+### Build and Dependency Updates
+
+* The registry and tooling images build with Go 1.26.11 (#5124).
+* Updated go-jose to v4.1.9 and the OpenTelemetry SDK to v1.47.0 (#5123, #5088).
+
+See the changelog below for the full list of changes.
+
+Please try out the release binaries and report any issues at
+https://github.com/distribution/distribution/issues.
+
+### Contributors
+
+* Milos Gajdos
+* Perfloop Agent
+* Dr. Jan-Philip Gehrcke
+* yuwk
+* NopeCharon
+* CrazyMax
+* Tianon Gravi
+* jeongho-kim
+* rida
+* somaz
+* xinjun.jiang
+* Adham Kiwan
+* Artem Lytkin
+* Austin Drenski
+* Chareonwit Kunna
+* João Pereira
+* Kulraj
+* Pujitha Paladugu
+* Srinivas Chippagiri
+* Vadim Bauer
+* YoungjuKim
+* alhudz
+* ningmingxiao
+* simpleqt
+* yusheng.wang
+
+### Changes
+<details><summary>150 commits</summary>
+<p>
+
+  * [`d4fefdc2`](https://github.com/distribution/distribution/commit/d4fefdc29037b5abc504986f2e356a6e8813eaa2) chore(deps): bump go-jose to v4.1.9 (#5123)
+  * [`41d48675`](https://github.com/distribution/distribution/commit/41d48675c0a8f61f73388818319aaab75d6af1b1) chore(deps): bump go-jose to v4.1.9
+  * [`debf0927`](https://github.com/distribution/distribution/commit/debf0927caa70d3d37d06ab4104f75fab1e773e3) build: bump Go to 1.26.11 (#5124)
+  * [`c05ec90c`](https://github.com/distribution/distribution/commit/c05ec90c4c3da4f906df24de4d94fe979aeb6766) build: bump Go to 1.26.11
+  * [`db5f9079`](https://github.com/distribution/distribution/commit/db5f9079c933bf8db530ff5b5fb31352488b594a) Merge commit from fork
+  * [`eb9b352a`](https://github.com/distribution/distribution/commit/eb9b352a968fd51e0e77e303b2118675ce40a3af) fix(proxy): restrict bearer realms to trusted HTTPS authorities
+  * [`11c8e75d`](https://github.com/distribution/distribution/commit/11c8e75dcde091d780a8a70909d61366a6533a38) Merge commit from fork
+  * [`af8cbd2e`](https://github.com/distribution/distribution/commit/af8cbd2ea6aca176944b98168a34564d9c1b3201) Read from and mount from the query string
+  * [`3d4d9e0a`](https://github.com/distribution/distribution/commit/3d4d9e0a11a4a09a2f470c4e1b1daa5c3948331f) fix(storage): list unpaginated tags with one directory read (#5045)
+  * [`32571246`](https://github.com/distribution/distribution/commit/325712460220bd5142e78f1887b9fc89a8602a83) fix(storage): list unpaginated tags with one directory read
+  * [`83264b36`](https://github.com/distribution/distribution/commit/83264b36678b830a36faebd2d89a877fd207eeb0) perf(gcs): use listing metadata to avoid a lookup for every entry (#5117)
+  * [`03a4ae3b`](https://github.com/distribution/distribution/commit/03a4ae3b62b6e41f77393e0176b25d858becc559) perf(gcs): use listing metadata to avoid a lookup for every entry
+  * [`d575d3ca`](https://github.com/distribution/distribution/commit/d575d3ca98b5cd66d5b30c9e2d76ae02f7ef9439) fix: return DIGEST_INVALID for malformed manifest references (#5114)
+  * [`dc5b47f2`](https://github.com/distribution/distribution/commit/dc5b47f22c8b9821c4558b825956eb76c546c211) fix: return DIGEST_INVALID for malformed manifest references
+  * [`e490a460`](https://github.com/distribution/distribution/commit/e490a46020e92b880bd7a697294db5e68348c125) registry: log the client address from proxy headers in the access log (#5098)
+  * [`11f0fda9`](https://github.com/distribution/distribution/commit/11f0fda942857e05abbfdf4a93c0a064d28c9835) registry: log the client address from proxy headers in the access log
+  * [`2cb7765e`](https://github.com/distribution/distribution/commit/2cb7765e69b1093c52ee92262a6a666202f3bf62) storage: open filesystem blobs for HEAD requests (#5096)
+  * [`38e2c206`](https://github.com/distribution/distribution/commit/38e2c206cb95d5527222053d4a4ed22222ddc233) storage: open filesystem blobs for HEAD requests
+  * [`a1c74396`](https://github.com/distribution/distribution/commit/a1c74396a4acfbf6ff3f8357898b82a57e741d7a) registry: enable sendfile for filesystem blob GETs (#5052)
+  * [`995ace19`](https://github.com/distribution/distribution/commit/995ace19b8e57c0469c569b4174e1bbf7589d909) registry: forward ReadFrom so that net/http can use sendfile(2)
+  * [`62a00695`](https://github.com/distribution/distribution/commit/62a00695718ceb1245bd4b041f875eee1565ff66) proxy: test that an in-flight blob copy uses Write
+  * [`bd3b50d9`](https://github.com/distribution/distribution/commit/bd3b50d95db47972a71bcca348f266e8f356954e) deps: update otelhttp for ReadFrom response accounting
+  * [`30db6f4c`](https://github.com/distribution/distribution/commit/30db6f4c2b86ce9a6c248de32bd5362e9d378408) fix(proxy): keep blob headers off early error responses (#5115)
+  * [`fa65b6d1`](https://github.com/distribution/distribution/commit/fa65b6d1f2fe27be687dbd41339d01970d475be9) fix(proxy): keep blob headers off early error responses
+  * [`c4275eee`](https://github.com/distribution/distribution/commit/c4275eee2e7a226f93ebe55e52d247f00a11c0e8) fix(ci): fix flaky concurrent file stream test by waiting to clean up (#5112)
+  * [`510a474d`](https://github.com/distribution/distribution/commit/510a474d96c9dea54f47f206cb0f6a254ae80ab7) Fix flaky concurrent file stream test by waiting to clean up
+  * [`fd40183d`](https://github.com/distribution/distribution/commit/fd40183d62792480b1d940db3e82c2f8800f7d6c) fix(handlers): separate mail hook recipients with commas (#5110)
+  * [`eb894a12`](https://github.com/distribution/distribution/commit/eb894a12d51494292300a9824b65eaf149c3bfaa) fix(handlers): separate mail hook recipients with commas
+  * [`efbe3cfd`](https://github.com/distribution/distribution/commit/efbe3cfdb8ae85150f4ee1dd450f4a6c5ad8419f) registry: fix access log showing response size 0 when using ReadFrom (#5103)
+  * [`841b85ef`](https://github.com/distribution/distribution/commit/841b85ef225b3227c3cfea255e6a5021f24c4049) registry: fix response size and status in access log lines
+  * [`18901785`](https://github.com/distribution/distribution/commit/189017852494d40d23fe83f6802dcdcfcbf31430) filesystem: cancel PutContent writer on commit failure (#5102)
+  * [`5a323086`](https://github.com/distribution/distribution/commit/5a32308603e9ebdf44a23baeecaeb9a94dcde3ea) filesystem: cancel PutContent writer when committing fails
+  * [`bd4edd82`](https://github.com/distribution/distribution/commit/bd4edd8297c86fa5a5f2fb22d306e8a767eab08e) fix(storage): cache blob descriptors only after linking (#5105)
+  * [`7ee51e3a`](https://github.com/distribution/distribution/commit/7ee51e3add3bbfae326f04378719555f0094f6c1) fix(storage): cache blob descriptors only after linking
+  * [`8255be54`](https://github.com/distribution/distribution/commit/8255be5422890f6419a4051713f813af8a3ec076) build(deps): bump go.opentelemetry.io/otel/sdk/log from 0.21.0 to 1.47.0 in the go_modules group across 1 directory (#5088)
+  * [`730a56a5`](https://github.com/distribution/distribution/commit/730a56a5ae4c23d79a43869df5cfc693c163f518) build(deps): bump go.opentelemetry.io/otel/sdk/log
+  * [`7705f4a9`](https://github.com/distribution/distribution/commit/7705f4a943b5c1218e7d40931417c48b1913ef1a) docs: make the full example configuration valid YAML (#5101)
+  * [`360a3aac`](https://github.com/distribution/distribution/commit/360a3aac2c1fc645a33bf609bd202488e5c7159b) docs: make the full example configuration valid YAML
+  * [`8ffb6275`](https://github.com/distribution/distribution/commit/8ffb6275891fff24f71e3c3bdf216c6c3989bdca) build(deps): bump actions/setup-go from 7.0.0 to 7.1.0 (#5099)
+  * [`44a99709`](https://github.com/distribution/distribution/commit/44a99709b0ac391f8b176317d71203b33b9aba0c) build(deps): bump actions/setup-go from 7.0.0 to 7.1.0
+  * [`ad5dd81c`](https://github.com/distribution/distribution/commit/ad5dd81cbb46403e7b4ecd5fce619d8896659345) storage: avoid per-blob manifest lookups during garbage collection (#5100)
+  * [`9151b487`](https://github.com/distribution/distribution/commit/9151b487d3807d10a2be5c42a41978fee9b4e6e9) storage: keep GC revision inventory tracking local
+  * [`4b59c7f6`](https://github.com/distribution/distribution/commit/4b59c7f63ffb1f5536b18aea1c99cf62c3fee05b) storage: cover alias traversal with a complete GC inventory
+  * [`bed8888f`](https://github.com/distribution/distribution/commit/bed8888f67f6c0eb79da130c9b40edf6c3485e3d) storage: fall back after skipped manifest revisions
+  * [`2e9a0cf2`](https://github.com/distribution/distribution/commit/2e9a0cf2edae2be7f9a2f8f46641c1bede8e0fdf) storage: keep GC lookup errors unchanged and cover fallback traversal
+  * [`e8963465`](https://github.com/distribution/distribution/commit/e8963465ce02590099fbba644ea4a8b868c6beae) storage: reuse enumerated manifests during garbage collection
+  * [`0ce61175`](https://github.com/distribution/distribution/commit/0ce61175bc6cb0772e53c2b727eac3653a94c64f) storage: exercise garbage collection reference traversal
+  * [`68d8a5fa`](https://github.com/distribution/distribution/commit/68d8a5faf3b357b6155539adbc28b0f74c8ac3c6) Fix doubled word in comment (#5095)
+  * [`c8560258`](https://github.com/distribution/distribution/commit/c856025835563f668572efca0f508184af55fb87) docs: fix doubled word
+  * [`1ceccfa2`](https://github.com/distribution/distribution/commit/1ceccfa2d2048b3c6fe5936ca925e3b513b86e3e) storage: serve filesystem blobs directly from the file (#5081)
+  * [`0ecd45f2`](https://github.com/distribution/distribution/commit/0ecd45f2f55c2f3cb83d24e43366537828cfe699) storage: serve filesystem blobs directly from the file
+  * [`ad813c0f`](https://github.com/distribution/distribution/commit/ad813c0fc8a68258affc7de1258935766b4da12f) docs: fix typos (#5093)
+  * [`54319faa`](https://github.com/distribution/distribution/commit/54319faaf4dbd2d2e27e04764df0074f07ea5160) docs: fix typos
+  * [`78467f9a`](https://github.com/distribution/distribution/commit/78467f9a2c5f0a2df17c2ce3a35063782068275b) build(deps): bump docker/login-action from 4.7.0 to 4.8.0 in the docker-actions group across 1 directory (#5078)
+  * [`e7f7692e`](https://github.com/distribution/distribution/commit/e7f7692e8ef49525c672be7e5dca836d51ecc61b) build(deps): bump docker/login-action
+  * [`5d73bd2c`](https://github.com/distribution/distribution/commit/5d73bd2c35e6fe82aadb2d5c9367411df0840f49) docs: make the Apache proxy recipe runnable (#5091)
+  * [`474c175b`](https://github.com/distribution/distribution/commit/474c175b4b3c0d553ddccad021391ee218a8d78e) docs: make the Apache proxy recipe runnable
+  * [`12fc724b`](https://github.com/distribution/distribution/commit/12fc724bc9168e563786efdd38727325a7c17b36) storage: do not set Content-Length before http.ServeContent (#5084)
+  * [`a4245cde`](https://github.com/distribution/distribution/commit/a4245cdedf6a81815f0b5d3ae69e219986eaa1d7) storage: do not set Content-Length before http.ServeContent
+  * [`a48e06c1`](https://github.com/distribution/distribution/commit/a48e06c15a0431267b7a2addd98556f53e671583) tests: fix actual status code being shown as "expected" (#5085)
+  * [`42cfc0ef`](https://github.com/distribution/distribution/commit/42cfc0efac270b279331a839d15f3b3d67a62451) tests: fix actual status code being shown as "expected"
+  * [`64bbe136`](https://github.com/distribution/distribution/commit/64bbe136631b9ed568c7415c5e6eaef6c79697f5) fix(handlers): propagate blob upload close errors (#5069)
+  * [`306e0635`](https://github.com/distribution/distribution/commit/306e0635f0794d84823874eccc474f45c7524ef3) fix(handlers): propagate blob upload close errors
+  * [`f38cd9c0`](https://github.com/distribution/distribution/commit/f38cd9c02bf0c9a50d8a03adf7b57e2b3c92141b) deps: update go-jose to v4.1.6 (#5077)
+  * [`019121c1`](https://github.com/distribution/distribution/commit/019121c1cd198d580e924f1f699d115a3bb28869) deps: update go-jose to v4.1.6
+  * [`d14ff2fb`](https://github.com/distribution/distribution/commit/d14ff2fb72913fd3692932bb4656421e2ba7b6e9) deps: update otelhttp to v0.72.0 (#5076)
+  * [`ba3d3372`](https://github.com/distribution/distribution/commit/ba3d3372cf72825627156f8a080935f57bbb162f) deps: update otelhttp to v0.72.0
+  * [`5c4aa632`](https://github.com/distribution/distribution/commit/5c4aa632002c3d52c783e8093cd1f227933cf6bd) build(deps): bump docker/login-action from 4.6.0 to 4.7.0 in the docker-actions group across 1 directory (#5058)
+  * [`5853f4fb`](https://github.com/distribution/distribution/commit/5853f4fb67030b11c53a7a088de61fc51d583c4a) build(deps): bump docker/login-action
+  * [`0a352e68`](https://github.com/distribution/distribution/commit/0a352e683c3618c35594c96e19bafc74213396a5) chore(deps): golang.org/x/sys v0.49.0 (#5075)
+  * [`11eb4765`](https://github.com/distribution/distribution/commit/11eb47658ffd8e73824d2251c107daa8c3502c4b) chore(deps): golang.org/x/sys v0.49.0
+  * [`ae19f098`](https://github.com/distribution/distribution/commit/ae19f0981c8e0b92b1d12430c2038d41889afce5) storage: reduce manifest verification latency (#4906)
+  * [`4d4b6246`](https://github.com/distribution/distribution/commit/4d4b624606228d19556c18e05f21581d18c48ef3) storage: reduce manifest verification latency
+  * [`0a17283b`](https://github.com/distribution/distribution/commit/0a17283bc5060925af848351d659283975d3425f) fix(proxy): quote blob ETags consistently with local storage (#5072)
+  * [`11575fc0`](https://github.com/distribution/distribution/commit/11575fc0afc6821c415a5900a0f38aa0fe20088f) fix(proxy): quote blob ETags consistently with local storage
+  * [`dfb3deaa`](https://github.com/distribution/distribution/commit/dfb3deaa2dfb35f1c339292a24e199d3651273fc) registry/storage: skip duplicate checkpoints after a successful Close (#5071)
+  * [`6af19ae0`](https://github.com/distribution/distribution/commit/6af19ae0672d55c7a8a73f06eb8b6d056390f99c) registry/storage: avoid duplicate upload checkpoints after Close
+  * [`7ef76eb0`](https://github.com/distribution/distribution/commit/7ef76eb0e8331961ee1eaa7c70e809fe406a63ca) storage: size file reader buffers for small blobs (#5070)
+  * [`5bc095a4`](https://github.com/distribution/distribution/commit/5bc095a43d1e734ac2e8f366e2f51584453952e4) storage: cap file reader buffers at the blob size
+  * [`624eaf2a`](https://github.com/distribution/distribution/commit/624eaf2a0e9eb048e262b158632dd41be5c9e496) storage: benchmark cold file reader streams
+  * [`f49f4873`](https://github.com/distribution/distribution/commit/f49f48736337e8fc9f7816a044819b0f7967d557) fix(api/v2): reject duplicate quoted parameters in Forwarded header (#5061)
+  * [`28fdae65`](https://github.com/distribution/distribution/commit/28fdae654cb6381b3b91e11add795d728feecfbe) fix(api/v2): reject duplicate quoted parameters in Forwarded header
+  * [`54eda36d`](https://github.com/distribution/distribution/commit/54eda36d7fb9487e4d217226a1f1255febd420c8) docs: fix systemd unit installation directory (#5060)
+  * [`60432a69`](https://github.com/distribution/distribution/commit/60432a69cc5e8345f2ebc9b8f45213975aa918b3) docs: fix systemd unit installation directory
+  * [`cf01e254`](https://github.com/distribution/distribution/commit/cf01e2549c931b0c3d6b0aa7d267eba1330da7aa) fix(s3): bound pooled part buffer growth to chunk size (#4919)
+  * [`a37e49b4`](https://github.com/distribution/distribution/commit/a37e49b478782520c4ee0e50d36a0dbab1a87d42) fix(s3): bound pooled part buffer growth to chunk size
+  * [`98895fe0`](https://github.com/distribution/distribution/commit/98895fe0bf1b84e27ab686e16acd285359ee89dc) feat(filesystem): make the write buffer size configurable (#5053)
+  * [`dad39903`](https://github.com/distribution/distribution/commit/dad39903c932475c87a906b840b232ddaed9dfdf) filesystem: make the write buffer size configurable
+  * [`e548d3a7`](https://github.com/distribution/distribution/commit/e548d3a7cf5061f08af4aaa6cc005d6cf85f4c37) docs: implement the push restriction in the nginx recipe (#5054)
+  * [`569ac830`](https://github.com/distribution/distribution/commit/569ac83020b3b9182021e066b23f7ef60156b907) docs: implement the push restriction in the nginx recipe
+  * [`e4ee88b9`](https://github.com/distribution/distribution/commit/e4ee88b91163b129f07fa0465153d6499915b20a) docs(notifications): describe the event target fields separately (#5051)
+  * [`fd43b537`](https://github.com/distribution/distribution/commit/fd43b53786d533ba3d4271e594a9f02bb7837332) docs: describe the notification event target fields separately
+  * [`5c6afb92`](https://github.com/distribution/distribution/commit/5c6afb92ff203f69b41279dafc23df2a5f2b1c26) build(deps): bump go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc from 1.42.0 to 1.45.0 in the go_modules group across 1 directory (#5047)
+  * [`9b7b98ce`](https://github.com/distribution/distribution/commit/9b7b98ce628a0fbcc13b15460dfd05dcbf1cb1b8) build(deps): bump go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc
+  * [`b506aa7a`](https://github.com/distribution/distribution/commit/b506aa7a7546f2b7ebe981f32d42437e6f023c55) fix(deps): bump vulnerable deps (#5046)
+  * [`89bd8001`](https://github.com/distribution/distribution/commit/89bd800143ad369680d7c1c2c7ab404b5ddad161) fix(deps): bump vulnerable deps
+  * [`ee80aa6a`](https://github.com/distribution/distribution/commit/ee80aa6ad689d51f1ba1cbc7bd10fb0e9eca906f) build: bump Go to 1.26.10 in Dockerfiles (#5043)
+  * [`a22d72fb`](https://github.com/distribution/distribution/commit/a22d72fb434f383eaa5c4d0adb93e42bd8a43681) build: bump Go to 1.26.10 in Dockerfiles
+  * [`ddf4b31f`](https://github.com/distribution/distribution/commit/ddf4b31fc6b825b17b338b9e103ef699278b42f5) feat(proxy): add opt-in Range pass-through (#5044)
+  * [`89fc7049`](https://github.com/distribution/distribution/commit/89fc70490ef2feda879d00c8000d0addd60d270f) client: preserve blob digest after redirects
+  * [`355b036b`](https://github.com/distribution/distribution/commit/355b036bf902d2f774e378d0d4b38d54ae9e30fe) proxy: add opt-in Range pass-through
+  * [`b9a47458`](https://github.com/distribution/distribution/commit/b9a474581122adb0777e8af836352ee4f77f3313) build(deps): bump docker/bake-action from 7.4.0 to 7.5.0 in the docker-actions group (#5032)
+  * [`7e0da439`](https://github.com/distribution/distribution/commit/7e0da43908b1af8394d56bae0025a02b3d5ec665) build(deps): bump docker/bake-action
+  * [`cff0ff0c`](https://github.com/distribution/distribution/commit/cff0ff0c926e86fb73c88c302e42cdbfc2c960ea) build(deps): bump the codeql-actions group across 1 directory with 4 updates (#5014)
+  * [`6cb08c86`](https://github.com/distribution/distribution/commit/6cb08c86db122027107b99891095c8e709707384) build(deps): bump the codeql-actions group across 1 directory with 4 updates
+  * [`7e14f50c`](https://github.com/distribution/distribution/commit/7e14f50c522970374d3b7f69a2edcd734795927a) build(deps): bump ossf/scorecard-action from 2.4.4 to 2.5.0 (#5031)
+  * [`878dbe59`](https://github.com/distribution/distribution/commit/878dbe59a5385b8ece37651983c9a14b1dffdbed) build(deps): bump ossf/scorecard-action from 2.4.4 to 2.5.0
+  * [`cc325ae7`](https://github.com/distribution/distribution/commit/cc325ae74ca84e4c10bae779568df384c26eba76) build(deps): bump codecov/codecov-action from 6.0.1 to 7.1.1 (#5005)
+  * [`3d7df6c5`](https://github.com/distribution/distribution/commit/3d7df6c5fa3b01f9fab3e2fc48f8fbb9989970f1) build(deps): bump codecov/codecov-action from 6.0.1 to 7.1.1
+  * [`952d81c6`](https://github.com/distribution/distribution/commit/952d81c67be4ddd35b8fdb65b3f175ce6f569e93) registry/storage: do not write hash state when closing a cancelled upload (#5021)
+  * [`54058ad7`](https://github.com/distribution/distribution/commit/54058ad7247e646b0ee0b06a96236cdcf68f5b98) registry/storage: do not write hash state when closing a cancelled upload
+  * [`042c3a9a`](https://github.com/distribution/distribution/commit/042c3a9a51c30f2720fe6b489963ba99c0791e34) docs(storage-drivers/gcs): document credentials, maxconcurrency and useragent (#5018)
+  * [`41688c0f`](https://github.com/distribution/distribution/commit/41688c0f58ef53b6629326f9fd8d025b05d919aa) docs(storage-drivers/gcs): document credentials, maxconcurrency and useragent
+  * [`7ffd4690`](https://github.com/distribution/distribution/commit/7ffd469066bac0139cde3cae699f29d2ae994966) docs(storage-drivers/gcs): correct the documented chunksize default (#5017)
+  * [`92195a09`](https://github.com/distribution/distribution/commit/92195a0912e5f97ac4be7b7509fc5bf62769e293) docs(storage-drivers/gcs): correct the documented chunksize default
+  * [`315f44a9`](https://github.com/distribution/distribution/commit/315f44a9259bf0dd0ddb085730723374d5727435) docs: fix the YAML key name in the platforms validation section (#5015)
+  * [`f023eaf0`](https://github.com/distribution/distribution/commit/f023eaf01a40c7d883e24f5985c9d6ad067ab61b) docs: fix the YAML key name in the platforms validation section
+  * [`f7d69d28`](https://github.com/distribution/distribution/commit/f7d69d28c2e302f31d1f6ce8e193da58407225a7) driver/filesystem: fix uploads on Windows (#5012)
+  * [`cf25a54a`](https://github.com/distribution/distribution/commit/cf25a54ab368cc056ceba203cb918d6cb8df8a11) ci: run unit tests on Linux and Windows
+  * [`65804bfb`](https://github.com/distribution/distribution/commit/65804bfb7824acf700abeb1bd2a28b0ad502fa64) driver/filesystem: fix uploads on Windows
+  * [`84baa469`](https://github.com/distribution/distribution/commit/84baa4692de78225eab9f6809f4f5faa6e2fda25) registry/storage: avoid duplicate SHA-256 in canonical full-fallback validation (#4921)
+  * [`5a9d2d17`](https://github.com/distribution/distribution/commit/5a9d2d17e9fa0b6c43207200af093b69a6e32471) registry/storage: avoid duplicate SHA-256 in canonical full-fallback validation
+  * [`1c8ef77d`](https://github.com/distribution/distribution/commit/1c8ef77db252c227b3fd6c93983a4fd6d81a6ab0) build(deps): bump actions/upload-artifact from 7.0.1 to 7.0.2 (#5013)
+  * [`67ec2216`](https://github.com/distribution/distribution/commit/67ec22168998c0e6eb1d4a6e902e408d6f77df15) build(deps): bump actions/upload-artifact from 7.0.1 to 7.0.2
+  * [`d7da5da1`](https://github.com/distribution/distribution/commit/d7da5da1ce1d52c0806c85e65216f7ebb498937a) build(deps): bump actions/labeler from 6.1.0 to 7.0.0 (#4985)
+  * [`5b70e7ec`](https://github.com/distribution/distribution/commit/5b70e7ecbb883484f814a464dad6d2ec52b06d8b) build(deps): bump actions/labeler from 6.1.0 to 7.0.0
+  * [`be78ef94`](https://github.com/distribution/distribution/commit/be78ef94173af59e50aa49be40d84760e2aed3a5) Include filesystem rootdirectory in PathNotFound errors (#5007)
+  * [`89b23570`](https://github.com/distribution/distribution/commit/89b235700948342f2d051323e62228df8b5d8d8f) Include filesystem rootdirectory in PathNotFound errors
+  * [`036e830f`](https://github.com/distribution/distribution/commit/036e830f8069d73e57bd1a1e1b72b002253031d9) fix(handlers): return 400 NAME_INVALID for over-long repository names (#4995)
+  * [`b1b87d95`](https://github.com/distribution/distribution/commit/b1b87d955059391210c9e712a2ddcd7c3f6f18c0) fix(handlers): return 400 NAME_INVALID for over-long repository names
+  * [`bbf0a189`](https://github.com/distribution/distribution/commit/bbf0a189dcae5a3b1f58407bc49418638a9aa36a) build(deps): bump the codeql-actions group across 1 directory with 4 updates (#4994)
+  * [`9992df89`](https://github.com/distribution/distribution/commit/9992df89b9d2709f007cf88c9070449a91e958a2) build(deps): bump the codeql-actions group across 1 directory with 4 updates
+  * [`fd9609dd`](https://github.com/distribution/distribution/commit/fd9609dd58e2294e8bbbaf7f5221b7c69b4446f8) Fix inmemory driver `find` traversing too deep into directory nodes (#4996)
+  * [`2ff9628d`](https://github.com/distribution/distribution/commit/2ff9628d81e5640a63fbb1d8efab90e2be5c2a2d) Add a regression test for inmemory race
+  * [`f9e83ae0`](https://github.com/distribution/distribution/commit/f9e83ae0b7fa42f2981bffaf48d93d0231500e69) Fix inmemory driver `find` traversing too deep into directory nodes
+  * [`8ceb7bbf`](https://github.com/distribution/distribution/commit/8ceb7bbf72b30f140187f8f78101e109dea0c21d) build: reduce binary size via improved dead‑code elimination (#4997)
+  * [`f3556cda`](https://github.com/distribution/distribution/commit/f3556cdabfcc6dbd1ea19a15d1dab9fefaad2943) build: reduce binary size via improved dead‑code elimination
+  * [`f01dfc40`](https://github.com/distribution/distribution/commit/f01dfc400e8f872421fa08884e88bd6d4d56f247) docs: fix "offical" typo in Azure storage documentation (#4992)
+  * [`7a667cb1`](https://github.com/distribution/distribution/commit/7a667cb13b0af0feb7acf4daa59f7c24c0e52dac) docs: restore generated API error-code anchor
+  * [`d5857649`](https://github.com/distribution/distribution/commit/d585764950e5a835ddfd2d89fd362513413ac0bb) docs: fix "offical" typo and stale Errors anchor
+  * [`1d71a5c7`](https://github.com/distribution/distribution/commit/1d71a5c78e86aa8c5d673c8b2ddd7dbfb26e7491) build(deps): bump ossf/scorecard-action from 2.4.3 to 2.4.4 (#4991)
+  * [`3cf5242f`](https://github.com/distribution/distribution/commit/3cf5242fb6e15b3580dc6b2ece4c5ac7a183f292) build(deps): bump ossf/scorecard-action from 2.4.3 to 2.4.4
+  * [`e0904092`](https://github.com/distribution/distribution/commit/e0904092e25feeb32925484ddfe6bccd406c5202) build(deps): bump actions/checkout from 6.0.2 to 7.0.1 (#4990)
+  * [`de6e36b0`](https://github.com/distribution/distribution/commit/de6e36b0666e36d2753a989dad42a71ff00bcd6b) build(deps): bump actions/checkout from 6.0.2 to 7.0.1
+  * [`905f26de`](https://github.com/distribution/distribution/commit/905f26de4b02b10be3d088c8aeb44cd3c7beec53) build(deps): bump the codeql-actions group across 1 directory with 4 updates (#4984)
+  * [`9c8ed05a`](https://github.com/distribution/distribution/commit/9c8ed05ae0de9a07ac9ff63ae78f9abb957862ae) build(deps): bump the codeql-actions group across 1 directory with 4 updates
+  * [`f68cd9cf`](https://github.com/distribution/distribution/commit/f68cd9cf7e3458cdc50c9f5ebb8554aaa83573ed) wire validateManifestList into manifest list unmarshal (#4893)
+  * [`b5ffd213`](https://github.com/distribution/distribution/commit/b5ffd213016c860a78f0601d79b9b1bb80a5b548) wire validateManifestList into manifest list unmarshal
+  * [`923efdb8`](https://github.com/distribution/distribution/commit/923efdb825c7fa70428e67e833dd1d787299c077) Update containerd client link `.../{master => main/core}/remotes/docker` (#4902)
+  * [`ff284ce9`](https://github.com/distribution/distribution/commit/ff284ce93647435674a575cef4bd328f71882850) Update containerd client link `.../{master => main/core}/remotes/docker`
+</p>
+</details>
+
+### Dependency Changes
+
+* **github.com/felixge/httpsnoop**                                     v1.0.4 -> v1.1.0
+* **github.com/go-jose/go-jose/v4**                                    v4.1.4 -> v4.1.9
+* **github.com/klauspost/compress**                                    v1.18.4 -> v1.18.7
+* **go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp**    v0.67.0 -> ec3c636e3541
+* **go.opentelemetry.io/otel**                                         v1.45.0 -> v1.47.0
+* **go.opentelemetry.io/otel/exporters/otlp/otlptrace**                v1.43.0 -> v1.45.0
+* **go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc**  v1.42.0 -> v1.45.0
+* **go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp**  v1.43.0 -> v1.45.0
+* **go.opentelemetry.io/otel/log**                                     v0.21.0 -> v1.47.0
+* **go.opentelemetry.io/otel/metric**                                  v1.45.0 -> v1.47.0
+* **go.opentelemetry.io/otel/sdk**                                     v1.45.0 -> v1.47.0
+* **go.opentelemetry.io/otel/sdk/log**                                 v0.21.0 -> v1.47.0
+* **go.opentelemetry.io/otel/sdk/metric**                              v1.45.0 -> v1.47.0
+* **go.opentelemetry.io/otel/trace**                                   v1.45.0 -> v1.47.0
+* **golang.org/x/sys**                                                 v0.48.0 -> v0.49.0
+* **google.golang.org/protobuf**                                       v1.36.11 -> v1.36.12
+
+Previous release can be found at [v3.1.2](https://github.com/distribution/distribution/releases/tag/v3.1.2)
+"""

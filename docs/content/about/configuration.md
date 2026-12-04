@@ -116,6 +116,7 @@ storage:
   filesystem:
     rootdirectory: /var/lib/registry
     maxthreads: 100
+    writebuffersize: 4096
   azure:
     accountname: accountname
     accountkey: base64encodedaccountkey
@@ -216,13 +217,16 @@ middleware:
         keypairid: cloudfrontkeypairid
         duration: 3000s
         ipfilteredby: awsregion
-        awsregion: us-east-1, use-east-2
+        awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
-  storage:
     - name: redirect
       options:
         baseurl: https://example.com/
+catalog:
+  maxentries: 1000
+tags:
+  maxtags: 1000
 http:
   addr: localhost:5000
   prefix: /my/nested/registry/
@@ -286,8 +290,6 @@ redis:
   maxidleconns: 16
   poolsize: 64
   connmaxidletime: 300s
-  tls:
-    enabled: false
 health:
   storagedriver:
     enabled: true
@@ -381,6 +383,18 @@ system. By default, the access logging system outputs to stdout in
 [Combined Log Format](https://httpd.apache.org/docs/2.4/logs.html#combined).
 Access logging can be disabled by setting the boolean flag `disabled` to `true`.
 
+By default, the access log shows the address of the connection, which is the
+proxy or load balancer when the registry runs behind one. Set `proxyheaders` to
+`true` to log the client address from the `X-Forwarded-For` header instead,
+falling back to `X-Real-Ip` and then to the connection address. Clients can set
+these headers themselves, so only enable it when every request comes through a
+proxy that overwrites them.
+
+```yaml
+accesslog:
+  proxyheaders: true
+```
+
 ## `hooks`
 
 ```yaml
@@ -420,6 +434,8 @@ Permitted values are `error`, `warn`, `info` and `debug`. The default is
 storage:
   filesystem:
     rootdirectory: /var/lib/registry
+    maxthreads: 100
+    writebuffersize: 4096
   azure:
     accountname: accountname
     accountkey: base64encodedaccountkey
@@ -755,7 +771,7 @@ middleware:
         keypairid: cloudfrontkeypairid
         duration: 3000s
         ipfilteredby: awsregion
-        awsregion: us-east-1, use-east-2
+        awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
 ```
@@ -799,6 +815,46 @@ location of a proxy for the layer stored by the S3 storage driver.
 | Parameter | Required | Description                                                                                                 |
 |-----------|----------|-------------------------------------------------------------------------------------------------------------|
 | `baseurl` | yes      | `SCHEME://HOST` at which layers are served. Can also contain port. For example, `https://example.com:5443`. |
+
+## `catalog`
+
+The `catalog` subsection provides configuration to limit the maximum number of
+entries returned in a single response from the catalog API endpoint
+(`/v2/_catalog`). When a client does not specify the `n` query parameter, at
+most 100 entries are returned. When a client requests more than `maxentries`
+via the `n` query parameter, the server rejects the request with a
+`400 Bad Request` response and a `PAGINATION_NUMBER_INVALID` error.
+
+The catalog endpoint is designed for registry synchronization with search or
+other API systems, and serving a request may put significant load on the
+backend storage. It is strongly recommended to keep this endpoint behind
+heightened privilege and avoid exposing it to the internet.
+
+```yaml
+catalog:
+  maxentries: 1000
+```
+
+| Parameter    | Required | Description                                                                               |
+|--------------|----------|-------------------------------------------------------------------------------------------|
+| `maxentries` | no       | Overrides the maximum number of entries returned by the catalog endpoint, default: `1000` |
+
+## `tags`
+
+The `tags` subsection provides configuration to limit the maximum number of tags
+returned in a single response from the tags API endpoint. When a client requests
+more than `maxtags` via the `n` query parameter, the server returns `maxtags`
+results along with a `Link` header so the client can paginate to retrieve the
+rest.
+
+```yaml
+tags: 
+  maxtags: 100
+```
+
+| Parameter | Required | Description                                                                         |
+|-----------|----------|-------------------------------------------------------------------------------------|
+| `maxtags` | no       | Overrides the maximum number of tags returned by the tags endpoint, default: `1000` |
 
 ## `http`
 
@@ -1081,17 +1137,45 @@ Under the hood distribution uses [`go-redis`](https://github.com/redis/go-redis)
 Redis connectivity and its [`UniversalOptions`](https://pkg.go.dev/github.com/redis/go-redis/v9#UniversalOptions)
 struct.
 
+To use Redis Sentinel, set `mastername` to the name of the monitored Redis master
+and `addrs` to the Sentinel endpoints. Setting `mastername` selects the
+Sentinel-backed failover client; without it, multiple addresses select a Redis
+Cluster client instead.
+
+```yaml
+redis:
+  addrs:
+    - sentinel1.example.com:26379
+    - sentinel2.example.com:26379
+    - sentinel3.example.com:26379
+  mastername: mymaster
+```
+
+The equivalent environment variable for the master name is
+`REGISTRY_REDIS_MASTERNAME`. If authentication is required, use `username` and
+`password` for Redis, and `sentinelusername` and `sentinelpassword` for Sentinel.
+
 You can optionally specify TLS configuration on top of the `UniversalOptions` settings.
 
 Use these settings to configure Redis TLS:
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
-| `certificate`  | yes  | Absolute path to the x509 certificate file.           |
-| `key`          | yes  | Absolute path to the x509 private key file.           |
+| `certificate`  | no   | Absolute path to the x509 client certificate file. Required for mTLS.  |
+| `key`          | no   | Absolute path to the x509 client private key file. Required for mTLS.  |
 | `rootcas`      | no   | An array of absolute paths to x509 CA files.          |
 
+**Note:** For server-side TLS only (e.g., AWS Elasticache), provide only `rootcas`. For mutual TLS (mTLS), provide both `certificate` and `key` along with optional `rootcas`.
+
 ```yaml
+# Server-side TLS only (validate server certificate)
+redis:
+  tls:
+    rootcas:
+      - /path/to/ca-bundle.crt
+  addrs: [localhost:6379]
+
+# Mutual TLS (client and server certificates)
 redis:
   tls:
     certificate: /path/to/cert.crt
@@ -1202,6 +1286,7 @@ proxy:
   username: [username]
   password: [password]
   ttl: 168h
+  rangepassthrough: false
 ```
 
 The `proxy` structure allows a registry to be configured as a pull-through cache
@@ -1210,10 +1295,34 @@ to an upstream registry such as Docker Hub. See
 for more information. Pushing to a registry configured as a pull-through cache
 is unsupported.
 
+For upstreams that use Bearer authentication, configure an HTTPS `remoteurl`.
+The token service must use the same hostname and effective port as the upstream,
+including for anonymous pulls. Docker Hub's `registry-1.docker.io` uses
+`auth.docker.io` on HTTPS port 443 as an explicit exception. If your registry
+uses a separate token service, expose that service under the registry's HTTPS
+authority and update its Bearer challenge to advertise that URL. Token requests
+can follow redirects within the token service's HTTPS authority.
+
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `remoteurl`| yes     | The URL for the repository on Docker Hub.             |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
+
+Set `proxy.rangepassthrough: true` or
+`REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
+Omitting the setting or setting it to `false` preserves the existing cache-miss
+behavior. This option does not disable Range support for cached blobs: cache
+hits retain local serving or storage redirects. Ordinary GET requests still
+fetch and cache the complete blob, and HEAD requests keep their existing path.
+
+With pass-through enabled, the upstream interprets `Range` and `If-Range`.
+Its `206` response (including multipart ranges) is relayed without assembling
+pieces or verifying the whole blob digest. If the upstream ignores Range or
+`If-Range` selects the full representation, its `200` response is also relayed
+without caching. An unsatisfiable range is relayed as `416`, including its
+`Content-Range` and body. Traffic consisting only of Range requests therefore
+does not populate the registry's complete blob cache.
 
 To enable pulling private repositories (e.g. `batman/robin`), specify one of the
 following authentication methods for the pull-through cache to authenticate with
@@ -1307,7 +1416,7 @@ index manifests uploaded to the registry.
 
 ##### `platforms`
 
-Set `platformexist` to `all` (the default) to validate all platform images exist.
+Set `platforms` to `all` (the default) to validate all platform images exist.
 The registry will validate that the images referenced by the index exist in the
 registry before accepting the image index.
 

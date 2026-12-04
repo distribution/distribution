@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/suite"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 )
 
 // configStruct is a canonical example configuration, which should map to configYamlV0_1
@@ -74,6 +74,9 @@ var configStruct = Configuration{
 		H2C: H2C{
 			Enabled: true,
 		},
+	},
+	Tags: Tags{
+		MaxTags: 1000,
 	},
 	Redis: Redis{
 		Options: RedisOptions{
@@ -139,6 +142,8 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+tags:
+  maxtags: 1000
 http:
   tls:
     clientcas:
@@ -192,6 +197,8 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+tags:
+  maxtags: 1000
 http:
   headers:
     X-Content-Type-Options: [nosniff]
@@ -475,7 +482,7 @@ func (suite *ConfigSuite) TestParseEnvInlinedStruct() {
 func checkStructs(tt *testing.T, t reflect.Type, structsChecked map[string]struct{}) {
 	tt.Helper()
 
-	for t.Kind() == reflect.Ptr || t.Kind() == reflect.Map || t.Kind() == reflect.Slice {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Map || t.Kind() == reflect.Slice {
 		t = t.Elem()
 	}
 
@@ -558,6 +565,8 @@ func copyConfig(config Configuration) *Configuration {
 		Disabled:  config.Validation.Disabled,
 		Manifests: config.Validation.Manifests,
 	}
+
+	configCopy.Tags = config.Tags
 
 	return configCopy
 }

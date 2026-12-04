@@ -1,11 +1,17 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -297,6 +303,144 @@ func TestProxyStoreStat(t *testing.T) {
 	}
 }
 
+func TestProxyStoreETagRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty", data: []byte{}},
+		{name: "one byte", data: []byte("x")},
+		{name: "65 bytes", data: []byte(strings.Repeat("x", 65))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := makeTestEnv(t, "foo/bar")
+			te.store.cacheWriteTimeout = 5 * time.Minute
+			desc, err := te.store.remoteStore.Put(te.ctx, "application/octet-stream", tc.data)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			serve := func(etag string) *httptest.ResponseRecorder {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodGet, "/", nil)
+				r.Header.Set("If-None-Match", etag)
+				w := httptest.NewRecorder()
+				if err := te.store.ServeBlob(te.ctx, w, r, desc.Digest); err != nil {
+					t.Fatal(err)
+				}
+				return w
+			}
+
+			cold := serve("")
+			etag := cold.Header().Get("ETag")
+			conditional := serve(etag)
+			if conditional.Code != http.StatusNotModified || conditional.Body.Len() != 0 {
+				t.Errorf("conditional GET with cold ETag %q returned status %d and %d body bytes", etag, conditional.Code, conditional.Body.Len())
+			}
+
+			warm := serve("")
+			for _, w := range []*httptest.ResponseRecorder{cold, warm, serve(`"stale"`)} {
+				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), tc.data) {
+					t.Errorf("full GET returned status %d and body %q", w.Code, w.Body.Bytes())
+				}
+				if got := w.Header().Get("Content-Length"); got != strconv.Itoa(len(tc.data)) {
+					t.Errorf("Content-Length = %q, want %d", got, len(tc.data))
+				}
+				if got := w.Header().Get("Docker-Content-Digest"); got != desc.Digest.String() {
+					t.Errorf("Docker-Content-Digest = %q, want %s", got, desc.Digest)
+				}
+				if got := w.Header().Get("ETag"); got != `"`+desc.Digest.String()+`"` {
+					t.Errorf("ETag = %q, want quoted digest %s", got, desc.Digest)
+				}
+			}
+		})
+	}
+}
+
+type emptyRemoteBlobStore struct {
+	distribution.BlobStore
+	openErr error
+}
+
+func (s emptyRemoteBlobStore) Open(context.Context, digest.Digest) (io.ReadSeekCloser, error) {
+	if s.openErr != nil {
+		return nil, s.openErr
+	}
+	return os.Open(os.DevNull)
+}
+
+func TestProxyStoreInflightBlobHeaders(t *testing.T) {
+	openErr := errors.New("cannot open upstream blob")
+	for _, tc := range []struct {
+		name    string
+		content string
+		openErr error
+		wantErr error
+	}{
+		{name: "open fails", content: "blob", openErr: openErr, wantErr: openErr},
+		{name: "first read fails", content: "blob", wantErr: io.EOF},
+		{name: "empty blob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := makeTestEnv(t, "foo/bar")
+			remote := te.store.remoteStore
+			desc, err := remote.Put(te.ctx, "application/octet-stream", []byte(tc.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			te.store.remoteStore = emptyRemoteBlobStore{BlobStore: remote, openErr: tc.openErr}
+			mu.Lock()
+			inflight[desc.Digest] = struct{}{}
+			mu.Unlock()
+			t.Cleanup(func() {
+				mu.Lock()
+				delete(inflight, desc.Digest)
+				mu.Unlock()
+			})
+
+			w := httptest.NewRecorder()
+			w.Header().Set("ETag", `"original"`)
+			before := w.Header().Clone()
+			err = te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), desc.Digest)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ServeBlob error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if !reflect.DeepEqual(w.Header(), before) {
+					t.Errorf("failed transfer changed headers from %v to %v", before, w.Header())
+				}
+				return
+			}
+			if w.Header().Get("Content-Length") != "0" || w.Header().Get("Docker-Content-Digest") != desc.Digest.String() {
+				t.Errorf("unexpected empty blob headers: %v", w.Header())
+			}
+		})
+	}
+}
+
+func TestProxyStoreCacheWriteErrorPreservesBlobHeaders(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 10, 1)
+	dgst := te.inRemote[0].Digest
+	w := httptest.NewRecorder()
+	reader, cache := io.Pipe()
+	reader.Close()
+	defer cache.Close()
+
+	_, err := te.store.copyContent(te.ctx, dgst, io.MultiWriter(w, cache), w.Header())
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("copyContent error = %v, want cache write failure", err)
+	}
+	resp := w.Result()
+	defer resp.Body.Close()
+	if digest.FromBytes(w.Body.Bytes()) != dgst || resp.Header.Get("Docker-Content-Digest") != dgst.String() {
+		t.Fatal("client did not receive the blob and its digest before the cache write failed")
+	}
+	if !reflect.DeepEqual(w.Header(), resp.Header) {
+		t.Errorf("cache write failure changed committed headers from %v to %v", resp.Header, w.Header())
+	}
+}
+
 func TestProxyStoreServeHighConcurrency(t *testing.T) {
 	te := makeTestEnv(t, "foo/bar")
 	blobSize := 200
@@ -432,9 +576,7 @@ func testProxyStoreServe(t *testing.T, te *testEnv, numClients int) {
 
 	for range numClients {
 		// Serveblob - pulls through blobs
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for _, remoteBlob := range te.inRemote {
 				w := httptest.NewRecorder()
 				r, err := http.NewRequest(http.MethodGet, "", nil)
@@ -475,7 +617,7 @@ func testProxyStoreServe(t *testing.T, te *testEnv, numClients int) {
 				delete(descHitMap, desc.Digest)
 				hitLock.Unlock()
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -530,5 +672,37 @@ func testProxyStoreServe(t *testing.T, te *testEnv, numClients int) {
 	defer sbsMu.Unlock()
 	if (*remoteStats)["stat"] != remoteStatCount && (*remoteStats)["open"] != remoteOpenCount {
 		t.Fatalf("unexpected remote stats: %#v", remoteStats)
+	}
+}
+
+// readerFromRecorder fails the test if a copy selects ReadFrom.
+type readerFromRecorder struct {
+	*httptest.ResponseRecorder
+	t *testing.T
+}
+
+func (w readerFromRecorder) ReadFrom(r io.Reader) (int64, error) {
+	w.t.Error("copyContent used ReadFrom; wrappers such as promhttp send 200 before the first byte")
+	return io.Copy(w.ResponseRecorder, r)
+}
+
+func TestProxyStoreServeInflightUsesWrite(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 10, 1)
+	dgst := te.inRemote[0].Digest
+	mu.Lock()
+	inflight[dgst] = struct{}{}
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		delete(inflight, dgst)
+		mu.Unlock()
+	})
+	w := readerFromRecorder{httptest.NewRecorder(), t}
+	if err := te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
+		t.Fatal(err)
+	}
+	if w.Body.Len() != 10 {
+		t.Errorf("body length = %d, want 10", w.Body.Len())
 	}
 }

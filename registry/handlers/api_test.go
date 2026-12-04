@@ -13,12 +13,14 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/distribution/distribution/v3/manifest/ocischema"
 
@@ -30,6 +32,7 @@ import (
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
+	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/distribution/distribution/v3/testutil"
 	"github.com/distribution/reference"
@@ -556,6 +559,12 @@ func TestTagsAPI(t *testing.T) {
 			}},
 		},
 		{
+			name:               "page after last tag",
+			queryParams:        url.Values{"last": []string{"sb71y"}, "n": []string{"1"}},
+			expectedStatusCode: http.StatusOK,
+			expectedBody:       tagsAPIResponse{Name: imageName.Name(), Tags: []string{}},
+		},
+		{
 			name:               "page size bigger than full list",
 			queryParams:        url.Values{"n": []string{"100"}},
 			expectedStatusCode: http.StatusOK,
@@ -610,7 +619,7 @@ func TestTagsAPI(t *testing.T) {
 					t.Fatalf("unexpected error decoding response body: %v", err)
 				}
 				if !reflect.DeepEqual(body, test.expectedBody) {
-					t.Fatalf("expected response body to be:\n%+v\ngot:\n%+v", test.expectedBody, body)
+					t.Fatalf("expected response body to be:\n%#v\ngot:\n%#v", test.expectedBody, body)
 				}
 			}
 
@@ -618,6 +627,63 @@ func TestTagsAPI(t *testing.T) {
 				t.Fatalf("expected response Link header to be %q, got %q", test.expectedLinkHeader, resp.Header.Get("Link"))
 			}
 		})
+	}
+}
+
+// TestTagsAPIMaxTagsClamp verifies that the tags/list endpoint clamps an n
+// query parameter greater than the server's configured MaxTags down to MaxTags
+// rather than returning 400 — the OCI distribution-spec permits a server to
+// return fewer than n results when a Link header is provided.
+func TestTagsAPIMaxTagsClamp(t *testing.T) {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory":    configuration.Parameters{},
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{"enabled": false}},
+		},
+		Catalog: configuration.Catalog{MaxEntries: 5},
+		Tags:    configuration.Tags{MaxTags: 2},
+	}
+	config.HTTP.Headers = headerConfig
+	env := newTestEnvWithConfig(t, &config)
+	defer env.Shutdown()
+
+	imageName, err := reference.WithName("test")
+	if err != nil {
+		t.Fatalf("unable to parse reference: %v", err)
+	}
+
+	tags := []string{"2j2ar", "asj9e", "jyi7b", "kb0j5", "sb71y"}
+	for _, tag := range tags {
+		createRepository(env, t, imageName.Name(), tag)
+	}
+
+	tagsURL, err := env.builder.BuildTagsURL(imageName, url.Values{"n": []string{"100"}})
+	if err != nil {
+		t.Fatalf("unexpected error building tags URL: %v", err)
+	}
+
+	resp, err := http.Get(tagsURL)
+	if err != nil {
+		t.Fatalf("unexpected error issuing request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected response status code to be %d, got %d", http.StatusOK, resp.StatusCode)
+	}
+
+	var body tagsAPIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("unexpected error decoding response body: %v", err)
+	}
+	expected := tagsAPIResponse{Name: imageName.Name(), Tags: []string{"2j2ar", "asj9e"}}
+	if !reflect.DeepEqual(body, expected) {
+		t.Fatalf("expected response body to be:\n%+v\ngot:\n%+v", expected, body)
+	}
+
+	wantLink := `</v2/test/tags/list?last=asj9e&n=2>; rel="next"`
+	if got := resp.Header.Get("Link"); got != wantLink {
+		t.Fatalf("expected response Link header to be %q, got %q", wantLink, got)
 	}
 }
 
@@ -704,6 +770,58 @@ func makeBlobArgs(t *testing.T) blobArgs {
 	return args
 }
 
+type closeErrorBlobWriter struct {
+	distribution.BlobWriter
+	err error
+}
+
+func (w closeErrorBlobWriter) Close() error {
+	_ = w.BlobWriter.Close()
+	return w.err
+}
+
+func TestBlobUploadResponseCloseError(t *testing.T) {
+	env := newTestEnv(t, false)
+	defer env.Shutdown()
+	name, err := reference.WithName("foo/bar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := env.app.registry.Repository(env.ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload, err := repository.Blobs(env.ctx).Create(env.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upload.Cancel(env.ctx)
+	if _, err := upload.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	closeErr := errors.New("upload close failed")
+	buh := &blobUploadHandler{
+		Context: &Context{
+			App:        env.app,
+			Context:    env.ctx,
+			Repository: repository,
+			urlBuilder: env.builder,
+		},
+		Upload: closeErrorBlobWriter{BlobWriter: upload, err: closeErr},
+		UUID:   upload.ID(),
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPatch, "/", nil)
+	if err := buh.blobUploadResponse(w, r); !errors.Is(err, closeErr) {
+		t.Fatalf("blobUploadResponse error = %v, want %v", err, closeErr)
+	}
+	for _, header := range []string{"Location", "Range", "Docker-Upload-UUID", "Content-Length"} {
+		if value := w.Header().Get(header); value != "" {
+			t.Errorf("failed upload advertised %s: %q", header, value)
+		}
+	}
+}
+
 // TestBlobAPI conducts a full test of the of the blob api.
 func TestBlobAPI(t *testing.T) {
 	deleteEnabled := false
@@ -717,6 +835,61 @@ func TestBlobAPI(t *testing.T) {
 	defer env2.Shutdown()
 	args = makeBlobArgs(t)
 	testBlobAPI(t, env2, args)
+}
+
+func TestBlobAPIFilesystem(t *testing.T) {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"filesystem": configuration.Parameters{"rootdirectory": t.TempDir()},
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+				"enabled": false,
+			}},
+		},
+	}
+	config.HTTP.Headers = headerConfig
+	env := newTestEnvWithConfig(t, &config)
+	defer env.Shutdown()
+	testBlobAPI(t, env, makeBlobArgs(t))
+}
+
+// The registry answers GET and HEAD with BLOB_UNKNOWN when the blob file is missing
+// on disk and the blob descriptor cache still has its descriptor.
+func TestBlobAPIFilesystemMissingFile(t *testing.T) {
+	root := t.TempDir()
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"filesystem": configuration.Parameters{"rootdirectory": root},
+			"cache":      configuration.Parameters{"blobdescriptor": "inmemory"},
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+				"enabled": false,
+			}},
+		},
+	}
+	config.HTTP.Headers = headerConfig
+	env := newTestEnvWithConfig(t, &config)
+	defer env.Shutdown()
+
+	args := makeBlobArgs(t)
+	uploadURLBase, _ := startPushLayer(t, env, args.imageName)
+	blobURL := pushLayer(t, env.builder, args.imageName, args.layerDigest, uploadURLBase, args.layerFile)
+
+	// Remove the blob file; the cached descriptor stays.
+	if err := os.RemoveAll(filepath.Join(root, "docker/registry/v2/blobs")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Head(blobURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	checkResponse(t, "checking a blob whose file is missing", resp, http.StatusNotFound)
+	resp, err = http.Get(blobURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	checkResponse(t, "fetching a blob whose file is missing", resp, http.StatusNotFound)
+	checkBodyHasErrorCodes(t, "fetching a blob whose file is missing", resp, errcode.ErrorCodeBlobUnknown)
 }
 
 func TestBlobDelete(t *testing.T) {
@@ -1088,6 +1261,26 @@ func testBlobAPI(t *testing.T, env *testEnv, args blobArgs) *testEnv {
 	defer resp.Body.Close()
 	checkResponse(t, "fetching layer with etag", resp, http.StatusNotModified)
 
+	// Send an If-Match value that does not match the ETag of the blob.
+	// The registry must answer with 412 Precondition Failed.
+	req, err = http.NewRequest(http.MethodGet, layerURL, nil)
+	if err != nil {
+		t.Fatalf("Error constructing request: %s", err)
+	}
+	req.Header.Set("If-Match", `"different"`)
+
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Error constructing request: %s", err)
+	}
+	defer resp.Body.Close()
+	checkResponse(t, "in response to request with bad If-Match value", resp, http.StatusPreconditionFailed)
+	// The registry sends this 412 without a body, so the response
+	// must announce a Content-Length of 0.
+	if resp.ContentLength != 0 {
+		t.Fatalf("412 response announces Content-Length %d, want 0", resp.ContentLength)
+	}
+
 	// Non-matching etag, gives 200
 	req, err = http.NewRequest(http.MethodGet, layerURL, nil)
 	if err != nil {
@@ -1296,6 +1489,112 @@ type manifestArgs struct {
 	dgst      digest.Digest
 }
 
+func TestPutManifestInvalidReferenceDigest(t *testing.T) {
+	env := newTestEnv(t, false)
+	defer env.Shutdown()
+
+	repo, err := reference.WithName("foo/invalid-digest")
+	checkErr(t, err, "creating repository name")
+	ref, err := reference.WithTag(repo, "latest")
+	checkErr(t, err, "creating tag reference")
+	manifestURL, err := env.builder.BuildManifestURL(ref)
+	checkErr(t, err, "building manifest URL")
+
+	for _, mediaType := range []string{
+		v1.MediaTypeImageIndex,
+		manifestlist.MediaTypeManifestList,
+		v1.MediaTypeImageManifest,
+		schema2.MediaTypeManifest,
+	} {
+		for _, dgst := range []digest.Digest{
+			"notadigest",
+			"sha256:abcd",
+			"md5:d41d8cd98f00b204e9800998ecf8427e",
+		} {
+			descriptor := v1.Descriptor{Digest: dgst, Size: 1}
+			var manifest any
+			switch mediaType {
+			case v1.MediaTypeImageIndex, manifestlist.MediaTypeManifestList:
+				manifest = v1.Index{
+					Versioned: specs.Versioned{SchemaVersion: 2},
+					MediaType: mediaType,
+					Manifests: []v1.Descriptor{descriptor},
+				}
+			default:
+				manifest = v1.Manifest{
+					Versioned: specs.Versioned{SchemaVersion: 2},
+					MediaType: mediaType,
+					Config:    descriptor,
+				}
+			}
+
+			msg := fmt.Sprintf("putting %s manifest with reference %s", mediaType, dgst)
+			resp := putManifest(t, msg, manifestURL, mediaType, manifest)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("unexpected status %s: expected %d, got %d", msg, http.StatusBadRequest, resp.StatusCode)
+			}
+			checkBodyHasErrorCodes(t, msg, resp, errcode.ErrorCodeDigestInvalid, errcode.ErrorCodeManifestBlobUnknown)
+		}
+	}
+}
+
+func TestPutManifestInvalidStoredDigest(t *testing.T) {
+	env := newTestEnv(t, false)
+	defer env.Shutdown()
+
+	repo, err := reference.WithName("foo/invalid-stored-digest")
+	checkErr(t, err, "creating repository name")
+	ref, err := reference.WithTag(repo, "latest")
+	checkErr(t, err, "creating tag reference")
+	manifestURL, err := env.builder.BuildManifestURL(ref)
+	checkErr(t, err, "building manifest URL")
+
+	for _, mediaType := range []string{
+		v1.MediaTypeImageIndex,
+		manifestlist.MediaTypeManifestList,
+		v1.MediaTypeImageManifest,
+		schema2.MediaTypeManifest,
+	} {
+		for _, storedDigest := range []string{
+			"notadigest",
+			"sha256:abcd",
+			"md5:d41d8cd98f00b204e9800998ecf8427e",
+		} {
+			t.Run(mediaType+"/"+storedDigest, func(t *testing.T) {
+				descriptor := v1.Descriptor{Digest: digest.FromString("child"), Size: 1}
+				var manifest any
+				var linkPath string
+				switch mediaType {
+				case v1.MediaTypeImageIndex, manifestlist.MediaTypeManifestList:
+					manifest = v1.Index{
+						Versioned: specs.Versioned{SchemaVersion: 2},
+						MediaType: mediaType,
+						Manifests: []v1.Descriptor{descriptor},
+					}
+					linkPath = path.Join("/docker/registry/v2/repositories", repo.Name(), "_manifests/revisions/sha256", descriptor.Digest.Encoded(), "link")
+				default:
+					manifest = v1.Manifest{
+						Versioned: specs.Versioned{SchemaVersion: 2},
+						MediaType: mediaType,
+						Config:    descriptor,
+					}
+					linkPath = path.Join("/docker/registry/v2/repositories", repo.Name(), "_layers/sha256", descriptor.Digest.Encoded(), "link")
+				}
+				checkErr(t, env.app.driver.PutContent(env.ctx, linkPath, []byte(storedDigest)), "writing damaged link")
+
+				msg := "putting manifest with damaged stored link"
+				resp := putManifest(t, msg, manifestURL, mediaType, manifest)
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusInternalServerError {
+					t.Fatalf("unexpected status for damaged stored link: expected %d, got %d", http.StatusInternalServerError, resp.StatusCode)
+				}
+				checkBodyHasErrorCodes(t, msg, resp, errcode.ErrorCodeUnknown, errcode.ErrorCodeManifestBlobUnknown)
+			})
+		}
+	}
+}
+
 func TestManifestAPI(t *testing.T) {
 	schema2Repo, _ := reference.WithName("foo/schema2")
 
@@ -1313,7 +1612,7 @@ func TestManifestAPI(t *testing.T) {
 }
 
 func TestManifestAPI_DeleteTag(t *testing.T) {
-	env := newTestEnv(t, false)
+	env := newTestEnv(t, true)
 	defer env.Shutdown()
 
 	imageName, err := reference.WithName("foo/bar")
@@ -1358,7 +1657,7 @@ func TestManifestAPI_DeleteTag(t *testing.T) {
 }
 
 func TestManifestAPI_DeleteTag_Unknown(t *testing.T) {
-	env := newTestEnv(t, false)
+	env := newTestEnv(t, true)
 	defer env.Shutdown()
 
 	imageName, err := reference.WithName("foo/bar")
@@ -1400,6 +1699,76 @@ func TestManifestAPI_DeleteTag_ReadOnly(t *testing.T) {
 	defer resp.Body.Close()
 
 	checkResponse(t, msg, resp, http.StatusMethodNotAllowed)
+}
+
+func TestManifestAPI_DeleteTag_DeleteDisabled(t *testing.T) {
+	env := newTestEnv(t, false)
+	defer env.Shutdown()
+
+	imageName, err := reference.WithName("foo/bar")
+	checkErr(t, err, "building named object")
+
+	tag := "latest"
+	createRepository(env, t, imageName.Name(), tag)
+
+	ref, err := reference.WithTag(imageName, tag)
+	checkErr(t, err, "building tag reference")
+
+	u, err := env.builder.BuildManifestURL(ref)
+	checkErr(t, err, "building tag URL")
+
+	resp, err := httpDelete(u)
+	msg := "deleting tag with delete disabled"
+	checkErr(t, err, msg)
+	defer resp.Body.Close()
+
+	checkResponse(t, msg, resp, http.StatusMethodNotAllowed)
+	// nolint:errcheck
+	checkBodyHasErrorCodes(t, msg, resp, errcode.ErrorCodeUnsupported)
+
+	msg = "checking tag exists after rejected delete"
+	resp, err = http.Get(u)
+	checkErr(t, err, msg)
+	defer resp.Body.Close()
+	checkResponse(t, msg, resp, http.StatusOK)
+}
+
+func TestManifestAPI_NameTooLong(t *testing.T) {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory":    configuration.Parameters{},
+			"cache":       configuration.Parameters{"blobdescriptor": "inmemory"},
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{"enabled": false}},
+		},
+	}
+	config.HTTP.Headers = headerConfig
+	env := newTestEnvWithConfig(t, &config)
+	defer env.Shutdown()
+
+	// "foo" is a domain to WithName but part of the path (docker.io/foo/...) to the cache.
+	for _, tc := range []struct {
+		name string
+		repo string
+	}{
+		{
+			name: "rejected by reference.WithName",
+			repo: "foo/" + strings.Repeat("a", reference.RepositoryNameTotalLengthMax+1),
+		},
+		{
+			name: "rejected by the blob descriptor cache",
+			repo: "foo/" + strings.Repeat("a", reference.RepositoryNameTotalLengthMax),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.Get(env.server.URL + "/v2/" + tc.repo + "/manifests/latest")
+			checkErr(t, err, tc.name)
+			defer resp.Body.Close()
+
+			checkResponse(t, tc.name, resp, http.StatusBadRequest)
+			// nolint:errcheck
+			checkBodyHasErrorCodes(t, tc.name, resp, errcode.ErrorCodeNameInvalid)
+		})
+	}
 }
 
 // storageManifestErrDriverFactory implements the factory.StorageDriverFactory interface.
@@ -2265,6 +2634,9 @@ func newTestEnv(t *testing.T, deleteEnabled bool) *testEnv {
 		Catalog: configuration.Catalog{
 			MaxEntries: 5,
 		},
+		Tags: configuration.Tags{
+			MaxTags: 1000,
+		},
 	}
 
 	config.HTTP.Headers = headerConfig
@@ -2530,7 +2902,7 @@ func pushChunk(t *testing.T, ub *v2.URLBuilder, name reference.Named, uploadURLB
 
 func checkResponse(t *testing.T, msg string, resp *http.Response, expectedStatus int) {
 	if resp.StatusCode != expectedStatus {
-		t.Logf("unexpected status %s: expected %v, got %v", msg, resp.StatusCode, expectedStatus)
+		t.Logf("unexpected status %s: expected %v, got %v", msg, expectedStatus, resp.StatusCode)
 		maybeDumpResponse(t, resp)
 		t.FailNow()
 	}
@@ -2806,6 +3178,66 @@ func TestRegistryAsCacheMutationAPIs(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	checkResponse(t, "deleting blob from cache", resp, errcode.ErrorCodeUnsupported.Descriptor().HTTPStatusCode)
+}
+
+func TestProxyBlobReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "first read fails", size: 4096},
+		{name: "empty body fails digest verification", size: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dgst := digest.FromString(strings.Repeat("x", 4096))
+			blobPath := "/v2/foo/bar/blobs/" + dgst.String()
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v2/" {
+					return
+				}
+				if r.URL.Path != blobPath {
+					http.NotFound(w, r)
+					return
+				}
+				// The origin has metadata for the blob but sends an empty body.
+				w.Header().Set("Content-Length", strconv.Itoa(tc.size))
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Docker-Content-Digest", dgst.String())
+			}))
+			defer origin.Close()
+
+			config := &configuration.Configuration{
+				Storage: configuration.Storage{
+					"inmemory":    {},
+					"maintenance": {"uploadpurging": map[any]any{"enabled": false}},
+				},
+				Proxy: configuration.Proxy{RemoteURL: origin.URL, TTL: new(time.Duration)},
+			}
+			config.HTTP.Headers = headerConfig
+			env := newTestEnvWithConfig(t, config)
+			defer env.app.Shutdown()
+			defer env.Shutdown()
+
+			resp, err := env.server.Client().Get(env.server.URL + blobPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			checkResponse(t, tc.name, resp, http.StatusInternalServerError)
+			_, body, _ := checkBodyHasErrorCodes(t, tc.name, resp, errcode.ErrorCodeUnknown)
+			if resp.ContentLength != int64(len(body)) {
+				t.Errorf("Content-Length = %d for %d bytes of JSON", resp.ContentLength, len(body))
+			}
+			if got := resp.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			for _, header := range []string{"ETag", "Docker-Content-Digest"} {
+				if got := resp.Header.Get(header); got != "" {
+					t.Errorf("unexpected %s on error response: %q", header, got)
+				}
+			}
+		})
+	}
 }
 
 func TestProxyManifestGetByTag(t *testing.T) {

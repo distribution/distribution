@@ -8,18 +8,17 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/gorilla/handlers"
 )
 
-// tagsDispatcher constructs the tags handler api endpoint.
-func tagsDispatcher(ctx *Context, r *http.Request) http.Handler {
-	tagsHandler := &tagsHandler{
-		Context: ctx,
+// tagsDispatcher handles requests for lists of tags under a repository name.
+func tagsDispatcher(ctx *Context, r *http.Request, w http.ResponseWriter) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, r, allowGet)
+		return
 	}
 
-	return handlers.MethodHandler{
-		http.MethodGet: http.HandlerFunc(tagsHandler.GetTags),
-	}
+	th := tagsHandler{Context: ctx}
+	th.GetTags(w, r)
 }
 
 // tagsHandler handles requests for lists of tags under a repository name.
@@ -41,15 +40,19 @@ func (th *tagsHandler) GetTags(w http.ResponseWriter, r *http.Request) {
 
 	limit := -1
 
-	// parse n, if n unparseable, or negative assign it to defaultReturnedEntries
 	if n := q.Get("n"); n != "" {
 		parsedMax, err := strconv.Atoi(n)
 		if err != nil || parsedMax < 0 {
 			th.Errors = append(th.Errors, errcode.ErrorCodePaginationNumberInvalid.WithDetail(map[string]int{"n": parsedMax}))
 			return
-
 		}
 		limit = parsedMax
+		// Per the OCI distribution-spec, a server MAY return fewer than n
+		// results when a Link header is provided for continuation. Clamp to
+		// MaxTags instead of rejecting oversized requests.
+		if maxTags := th.App.Config.Tags.MaxTags; maxTags > 0 && limit > maxTags {
+			limit = maxTags
+		}
 	}
 
 	filled := make([]string, 0)
@@ -75,7 +78,9 @@ func (th *tagsHandler) GetTags(w http.ResponseWriter, r *http.Request) {
 			// err is either io.EOF
 			moreEntries = false
 		}
-		filled = returnedTags
+		if returnedTags != nil {
+			filled = returnedTags
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

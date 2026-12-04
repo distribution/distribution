@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 
 	"github.com/distribution/distribution/v3/internal/client"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
@@ -122,9 +126,9 @@ type clock interface {
 }
 
 type tokenHandler struct {
-	creds     CredentialStore
-	transport http.RoundTripper
-	clock     clock
+	creds  CredentialStore
+	client *http.Client
+	clock  clock
 
 	offlineAccess bool
 	forceOAuth    bool
@@ -227,7 +231,7 @@ func NewTokenHandler(transport http.RoundTripper, creds CredentialStore, scope s
 // options structure.
 func NewTokenHandlerWithOptions(options TokenHandlerOptions) AuthenticationHandler {
 	handler := &tokenHandler{
-		transport:     options.Transport,
+		client:        NewHTTPClient(options.Transport),
 		creds:         options.Credentials,
 		offlineAccess: options.OfflineAccess,
 		forceOAuth:    options.ForceOAuth,
@@ -240,11 +244,60 @@ func NewTokenHandlerWithOptions(options TokenHandlerOptions) AuthenticationHandl
 	return handler
 }
 
-func (th *tokenHandler) client() *http.Client {
+// NewHTTPClient returns a client for challenge discovery and token requests.
+// Redirects stay on the origin of the initial request.
+func NewHTTPClient(transport http.RoundTripper) *http.Client {
 	return &http.Client{
-		Transport: th.transport,
-		Timeout:   15 * time.Second,
+		Transport:     transport,
+		Timeout:       15 * time.Second,
+		CheckRedirect: checkAuthRedirect,
 	}
+}
+
+func checkAuthRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	target := CanonicalOrigin(req.URL)
+	if req.URL.User != nil || target == "" || target != CanonicalOrigin(via[0].URL) {
+		return errors.New("refusing authentication redirect outside the initial origin or with userinfo")
+	}
+	return nil
+}
+
+// CanonicalOrigin returns the normalized HTTP(S) origin, or "" for an invalid origin.
+func CanonicalOrigin(u *url.URL) string {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return ""
+	}
+
+	host := u.Hostname()
+	switch {
+	case strings.HasPrefix(u.Host, "["):
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() {
+			return ""
+		}
+		host = "[" + addr.String() + "]"
+	case strings.Contains(host, ":"):
+		return ""
+	case strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }):
+		name, err := idna.Lookup.ToASCII(host)
+		if err != nil || name == "" {
+			return ""
+		}
+		host = name
+	default:
+		// Like net/http, use ASCII hostnames directly, including internal names.
+		host = strings.ToLower(host)
+	}
+
+	origin := u.Scheme + "://" + host
+	port := u.Port()
+	if port == "" || (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		return origin
+	}
+	return origin + ":" + port
 }
 
 func (th *tokenHandler) Scheme() string {
@@ -350,7 +403,7 @@ func (th *tokenHandler) fetchTokenWithOAuth(ctx context.Context, realm *url.URL,
 		return "", time.Time{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := th.client().Do(req)
+	resp, err := th.client.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -432,7 +485,7 @@ func (th *tokenHandler) fetchTokenWithBasicAuth(ctx context.Context, realm *url.
 
 	req.URL.RawQuery = reqParams.Encode()
 
-	resp, err := th.client().Do(req)
+	resp, err := th.client.Do(req)
 	if err != nil {
 		return "", time.Time{}, err
 	}
