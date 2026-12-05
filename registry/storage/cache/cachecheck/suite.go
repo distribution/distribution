@@ -20,6 +20,7 @@ func CheckBlobDescriptorCache(t *testing.T, provider cache.BlobDescriptorCachePr
 	checkBlobDescriptorCacheEmptyRepository(ctx, t, provider)
 	checkBlobDescriptorCacheSetAndRead(ctx, t, provider)
 	checkBlobDescriptorCacheClear(ctx, t, provider)
+	checkBlobDescriptorCacheClearShared(ctx, t, provider)
 }
 
 func checkBlobDescriptorCacheEmptyRepository(ctx context.Context, t *testing.T, provider cache.BlobDescriptorCacheProvider) {
@@ -184,5 +185,34 @@ func checkBlobDescriptorCacheClear(ctx context.Context, t *testing.T, provider c
 
 	if _, err = cache.Stat(ctx, localDigest); err == nil {
 		t.Fatalf("expected error statting deleted blob: %v", err)
+	}
+}
+
+// checkBlobDescriptorCacheClearShared checks that a clear in one repository
+// invalidates the descriptor of the blob in the other repositories.
+func checkBlobDescriptorCacheClearShared(ctx context.Context, t *testing.T, provider cache.BlobDescriptorCacheProvider) {
+	desc := v1.Descriptor{
+		Digest:    "sha256:fed1111111111111111111111111111111111111111111111111111111111111",
+		Size:      10,
+		MediaType: "application/octet-stream",
+	}
+
+	var scoped [2]distribution.BlobDescriptorService
+	for i, repo := range []string{"foo/bar", "foo/baz"} {
+		cache, err := provider.RepositoryScoped(repo)
+		if err != nil {
+			t.Fatalf("unexpected error getting scoped cache: %v", err)
+		}
+		if err := cache.SetDescriptor(ctx, desc.Digest, desc); err != nil {
+			t.Fatalf("error setting descriptor: %v", err)
+		}
+		scoped[i] = cache
+	}
+
+	if err := scoped[0].Clear(ctx, desc.Digest); err != nil {
+		t.Fatalf("error clearing descriptor: %v", err)
+	}
+	if _, err := scoped[1].Stat(ctx, desc.Digest); err != distribution.ErrBlobUnknown {
+		t.Fatalf("expected unknown blob error after a clear in another repository: %v", err)
 	}
 }

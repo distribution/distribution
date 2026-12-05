@@ -256,6 +256,14 @@ func pathFor(spec pathSpec) (string, error) {
 	}
 }
 
+// RepositoriesRootPath returns the storage path that contains all
+// repositories.
+func RepositoriesRootPath() string {
+	// pathFor cannot fail for this spec: it has no digest to validate.
+	p, _ := pathFor(repositoriesRootPathSpec{})
+	return p
+}
+
 // pathSpec is a type to mark structs as path specs. There is no
 // implementation because we'd like to keep the specs and the mappers
 // decoupled.
