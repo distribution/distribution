@@ -54,6 +54,48 @@ upon startup:
 INFO[0000] configuring endpoint alistener (https://mylistener.example.com/event), timeout=500ms, headers=map[Authorization:[Bearer <your token if needed>]]  app.id=812bfeb2-62d6-43cf-b0c6-152f541618a3 environment=development service=registry
 ```
 
+### Example: collect push counts by repository
+
+The following dependency-free Python endpoint counts push notifications by
+repository and exposes the counts at `http://127.0.0.1:5003/counts`:
+
+```python
+import json
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+counts = Counter()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        envelope = json.loads(self.rfile.read(length))
+        for event in envelope.get("events", []):
+            target = event.get("target", {})
+            if event.get("action") == "push" and target.get("repository"):
+                counts[target["repository"]] += 1
+        self.send_response(202)
+        self.end_headers()
+
+    def do_GET(self):
+        body = json.dumps(dict(counts), sort_keys=True).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+HTTPServer(("127.0.0.1", 5003), Handler).serve_forever()
+```
+
+Run the receiver beside the registry and use
+`url: http://127.0.0.1:5003/events` in the endpoint configuration. The example
+keeps state only in memory and counts deliveries; a production metrics
+collector should deduplicate retries by event `id` and export the counts to a
+durable metrics system.
+
 ## Events
 
 Events have a well-defined JSON structure and are sent as the body of
