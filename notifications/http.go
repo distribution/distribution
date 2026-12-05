@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
 	events "github.com/docker/go-events"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // httpSink implements a single-flight, http notification endpoint. This is
@@ -16,6 +18,10 @@ import (
 // Reliability should be provided by the caller.
 type httpSink struct {
 	url string
+
+	// propagateBaggage controls whether the baggage recorded on an event
+	// is sent to the endpoint along with its trace context.
+	propagateBaggage bool
 
 	mu        sync.Mutex
 	closed    bool
@@ -28,13 +34,14 @@ type httpSink struct {
 
 // newHTTPSink returns an unreliable, single-flight http sink. Wrap in other
 // sinks for increased reliability.
-func newHTTPSink(u string, timeout time.Duration, headers http.Header, transport *http.Transport, listeners ...httpStatusListener) *httpSink {
+func newHTTPSink(u string, timeout time.Duration, headers http.Header, propagateBaggage bool, transport *http.Transport, listeners ...httpStatusListener) *httpSink {
 	if transport == nil {
 		transport = http.DefaultTransport.(*http.Transport)
 	}
 	return &httpSink{
-		url:       u,
-		listeners: listeners,
+		url:              u,
+		propagateBaggage: propagateBaggage,
+		listeners:        listeners,
 		client: &http.Client{
 			Transport: &headerRoundTripper{
 				Transport: transport,
@@ -80,8 +87,30 @@ func (hs *httpSink) Write(event events.Event) error {
 		return fmt.Errorf("%v: error marshaling event envelope: %v", hs, err)
 	}
 
-	body := bytes.NewReader(p)
-	resp, err := hs.client.Post(hs.url, EventsMediaType, body)
+	req, err := http.NewRequest(http.MethodPost, hs.url, bytes.NewReader(p))
+	if err != nil {
+		for _, listener := range hs.listeners {
+			listener.err(err, event)
+		}
+
+		return fmt.Errorf("%v: error creating request: %v", hs, err)
+	}
+	req.Header.Set("Content-Type", EventsMediaType)
+
+	// Propagate the trace context of the request that generated the event,
+	// so that the endpoint can continue the trace. Baggage can carry
+	// arbitrary data set by clients of the registry, so it is only sent to
+	// endpoints that opt in.
+	if e, ok := event.(Event); ok {
+		for key, value := range e.traceContext {
+			if !hs.propagateBaggage && slices.Contains(propagation.Baggage{}.Fields(), key) {
+				continue
+			}
+			req.Header.Set(key, value)
+		}
+	}
+
+	resp, err := hs.client.Do(req)
 	if err != nil {
 		for _, listener := range hs.listeners {
 			listener.err(err, event)
