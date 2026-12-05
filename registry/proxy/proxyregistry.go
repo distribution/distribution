@@ -21,9 +21,17 @@ import (
 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
+	"github.com/opencontainers/go-digest"
 )
 
 var repositoryTTL = 24 * 7 * time.Hour
+
+// blobLinkDeleter is implemented by repositories that can remove a
+// repository's link to a blob independently of the user-facing delete
+// toggle, for internal cache eviction such as pull-through TTL expiry.
+type blobLinkDeleter interface {
+	RemoveBlobLink(ctx context.Context, dgst digest.Digest) error
+}
 
 // proxyingRegistry fetches content from a remote registry and caches it locally
 type proxyingRegistry struct {
@@ -78,10 +86,14 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 				return err
 			}
 
-			blobs := repo.Blobs(ctx)
-
-			// Clear the repository reference and descriptor caches
-			err = blobs.Delete(ctx, r.Digest())
+			// Clear the repository reference and descriptor caches. Blob
+			// expiry is internal cache eviction, not a client delete, so it
+			// must not depend on storage.delete being enabled.
+			if deleter, ok := repo.(blobLinkDeleter); ok {
+				err = deleter.RemoveBlobLink(ctx, r.Digest())
+			} else {
+				err = repo.Blobs(ctx).Delete(ctx, r.Digest())
+			}
 			if err != nil {
 				return err
 			}

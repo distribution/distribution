@@ -9,6 +9,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage/cache"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
+	"github.com/opencontainers/go-digest"
 )
 
 var (
@@ -333,6 +334,18 @@ func (repo *repository) Manifests(ctx context.Context, options ...distribution.M
 // may be context sensitive in the future. The instance should be used similar
 // to a request local.
 func (repo *repository) Blobs(ctx context.Context) distribution.BlobStore {
+	return repo.linkedBlobStore(ctx, repo.registry.deleteEnabled)
+}
+
+// RemoveBlobLink deletes the repository's link to dgst and clears the cached
+// descriptor for it, regardless of whether user-facing deletion is enabled.
+// It is intended for internal cache eviction, such as pull-through cache TTL
+// expiry, where removing the link is not a client-initiated delete.
+func (repo *repository) RemoveBlobLink(ctx context.Context, dgst digest.Digest) error {
+	return repo.linkedBlobStore(ctx, true).delete(ctx, dgst)
+}
+
+func (repo *repository) linkedBlobStore(ctx context.Context, deleteEnabled bool) *linkedBlobStore {
 	var statter distribution.BlobDescriptorService = &linkedBlobStatter{
 		blobStore:  repo.blobStore,
 		repository: repo,
@@ -359,7 +372,7 @@ func (repo *repository) Blobs(ctx context.Context) distribution.BlobStore {
 		// This instance cannot be used for manifest checks.
 		linkPath:               blobLinkPath,
 		linkDirectoryPathSpec:  layersPathSpec{name: repo.name.Name()},
-		deleteEnabled:          repo.registry.deleteEnabled,
+		deleteEnabled:          deleteEnabled,
 		resumableDigestEnabled: repo.resumableDigestEnabled,
 	}
 }
