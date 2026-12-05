@@ -80,6 +80,13 @@ func (v Vacuum) RemoveManifest(name string, dgst digest.Digest, tags []string) e
 	if err != nil {
 		return err
 	}
+	// Reverse links belong to the surviving referrers, even when their
+	// subject is collected. In that case only remove the revision link.
+	if _, err := v.driver.Stat(v.ctx, path.Join(manifestPath, referrersDirectory)); err == nil {
+		manifestPath = path.Join(manifestPath, "link")
+	} else if !isMissingPath(err) {
+		return err
+	}
 	dcontext.GetLogger(v.ctx).Infof("deleting manifest: %s", manifestPath)
 	return v.driver.Delete(v.ctx, manifestPath)
 }

@@ -116,9 +116,8 @@ func (ms *manifestStore) Get(ctx context.Context, dgst digest.Digest, options ..
 
 			// First see if it looks like an image index
 			res, err := ms.ocischemaIndexHandler.Unmarshal(ctx, dgst, content)
-			resIndex := res.(*ocischema.DeserializedImageIndex)
-			if err == nil && resIndex.Manifests != nil {
-				return resIndex, nil
+			if err == nil && res.(*ocischema.DeserializedImageIndex).Manifests != nil {
+				return res, nil
 			}
 
 			// Otherwise, assume it must be an image manifest
