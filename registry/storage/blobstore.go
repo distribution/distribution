@@ -2,8 +2,10 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 
 	"github.com/distribution/distribution/v3"
@@ -138,9 +140,23 @@ func (bs *blobStore) path(dgst digest.Digest) (string, error) {
 // target file. Caller must ensure that the blob actually exists.
 func (bs *blobStore) link(ctx context.Context, path string, dgst digest.Digest) error {
 	err := bs.driver.PutContent(ctx, path, []byte(dgst))
-	if err != nil {
-		dcontext.GetLogger(ctx).Warnf("failed to link blob %s at path %s: %v", dgst, path, err)
+	if err == nil {
+		return nil
 	}
+
+	// Windows can deny renaming over a link that another request just wrote.
+	// The write is satisfied if the destination already points to this digest.
+	cause := err
+	if driverErr, ok := err.(driver.Error); ok {
+		cause = driverErr.Detail
+	}
+	if renameErr, ok := errors.AsType[*os.LinkError](cause); ok && renameErr.Op == "rename" && errors.Is(renameErr.Err, os.ErrPermission) {
+		if linked, readErr := bs.readlink(ctx, path); readErr == nil && linked == dgst {
+			return nil
+		}
+	}
+
+	dcontext.GetLogger(ctx).Warnf("failed to link blob %s at path %s: %v", dgst, path, err)
 	return err
 }
 
