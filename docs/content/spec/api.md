@@ -4984,7 +4984,7 @@ The following parameters should be specified on the request:
 
 ```none
 200 OK
-Link: <<url>?n=<last n value>&last=<last entry from response>>; rel="next"
+Link: <<next-page-url>>; rel="next"
 OCI-Filters-Applied: artifactType
 Content-Type: application/vnd.oci.image.index.v1+json
 
@@ -5002,13 +5002,13 @@ Content-Type: application/vnd.oci.image.index.v1+json
 }
 ```
 
-An OCI image index containing a page of matching descriptors, or an empty list when there are none. Follow the Link header for additional pages.
+An OCI image index containing a page of matching descriptors. Follow the Link header when present, even if the manifests list is empty.
 
 The following headers will be returned with the response:
 
 |Name|Description|
 |----|-----------|
-|`Link`|RFC5988 compliant rel='next' with URL to next result set, if available|
+|`Link`|URL with an opaque last cursor for the next page. Follow the URL as returned.|
 |`OCI-Filters-Applied`|Present when the `artifactType` query parameter was applied.|
 
 

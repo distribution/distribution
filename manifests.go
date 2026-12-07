@@ -47,8 +47,8 @@ type Referrer interface {
 var ErrInvalidReferrersCursor = errors.New("invalid referrers cursor")
 
 // ReferrerLister is implemented by manifest services that support discovery.
-// The cursor is opaque to callers. A nonempty returned cursor identifies a
-// continuation of the listing.
+// The tag service must come from the same repository as the manifest service.
+// A nonempty opaque cursor identifies a continuation, even on an empty page.
 type ReferrerLister interface {
 	Referrers(ctx context.Context, tags TagService, subject digest.Digest, artifactType string, cursor string, limit int) ([]v1.Descriptor, string, error)
 }

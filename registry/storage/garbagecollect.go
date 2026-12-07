@@ -39,14 +39,14 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	}
 
 	// mark
-	markSet := make(map[digest.Digest]struct{})
+	retainedDigests := make(map[digest.Digest]struct{})
 	deleteLayerSet := make(map[string][]digest.Digest)
 	manifestArr := make([]ManifestDel, 0)
 	var repos []string
 	// Revisions are retained by global blob digest. Keep the native edges
 	// of every repository that has a retained subject revision.
-	referrerMarks := make(map[digest.Digest][]func() error)
-	var markedSubjects []digest.Digest
+	markReferrersBySubject := make(map[digest.Digest][]func() error)
+	var newlyRetainedDigests []digest.Digest
 	err := repositoryEnumerator.Enumerate(ctx, func(repoName string) error {
 		repos = append(repos, repoName)
 		if !opts.Quiet {
@@ -93,35 +93,37 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			}
 		}
 
-		var reachable map[digest.Digest]struct{}
+		var seenInRepo map[digest.Digest]struct{}
 		if opts.RemoveUntagged {
-			reachable = make(map[digest.Digest]struct{})
+			seenInRepo = make(map[digest.Digest]struct{})
 		}
 
-		mark := func(dgst digest.Digest) bool {
-			_, marked := markSet[dgst]
+		// With native referrer retention, a manifest's dependencies still
+		// need to be visited in each repository that retains its revision.
+		markAndReportSeen := func(dgst digest.Digest) bool {
+			_, marked := retainedDigests[dgst]
 			if !marked {
-				markSet[dgst] = struct{}{}
+				retainedDigests[dgst] = struct{}{}
 				if opts.RemoveUntagged {
-					markedSubjects = append(markedSubjects, dgst)
+					newlyRetainedDigests = append(newlyRetainedDigests, dgst)
 				}
 				if !opts.Quiet {
 					emit("%s: marking blob %s", repoName, dgst)
 				}
 			}
-			if reachable != nil {
-				_, seen := reachable[dgst]
-				reachable[dgst] = struct{}{}
+			if seenInRepo != nil {
+				_, seen := seenInRepo[dgst]
+				seenInRepo[dgst] = struct{}{}
 				return seen
 			}
 			return marked
 		}
 
 		markReachable := func(dgst digest.Digest) error {
-			if mark(dgst) && opts.RemoveUntagged {
+			if markAndReportSeen(dgst) && opts.RemoveUntagged {
 				return nil
 			}
-			return markManifestReferences(dgst, manifestService, manifestSet, ctx, mark)
+			return markManifestReferences(dgst, manifestService, manifestSet, ctx, markAndReportSeen)
 		}
 		if opts.RemoveUntagged {
 			edges, err := collectNativeReferrerEdges(ctx, storageDriver, repoName, manifestService, manifestSet)
@@ -129,7 +131,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 				return err
 			}
 			for subject, referrers := range edges {
-				referrerMarks[subject] = append(referrerMarks[subject], func() error {
+				markReferrersBySubject[subject] = append(markReferrersBySubject[subject], func() error {
 					for _, referrer := range referrers {
 						if err := markReachable(referrer); err != nil {
 							return err
@@ -185,7 +187,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 
 		var deleteLayers []digest.Digest
 		err = layerEnumerator.Enumerate(ctx, func(dgst digest.Digest) error {
-			if _, ok := markSet[dgst]; !ok {
+			if _, ok := retainedDigests[dgst]; !ok {
 				deleteLayers = append(deleteLayers, dgst)
 			}
 			return nil
@@ -202,15 +204,17 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		return fmt.Errorf("failed to mark: %v", err)
 	}
 
-	for i := 0; i < len(markedSubjects); i++ {
-		for _, markReferrers := range referrerMarks[markedSubjects[i]] {
+	// A retained digest can activate reverse edges in several repositories.
+	// Follow entries appended while marking referrers and their dependencies.
+	for i := 0; i < len(newlyRetainedDigests); i++ {
+		for _, markReferrers := range markReferrersBySubject[newlyRetainedDigests[i]] {
 			if err := markReferrers(); err != nil {
-				return fmt.Errorf("failed to mark referrers of %s: %w", markedSubjects[i], err)
+				return fmt.Errorf("failed to mark referrers of %s: %w", newlyRetainedDigests[i], err)
 			}
 		}
 	}
 
-	manifestArr = unmarkReferencedManifest(manifestArr, markSet, opts.Quiet)
+	manifestArr = unmarkReferencedManifest(manifestArr, retainedDigests, opts.Quiet)
 
 	// sweep
 	vacuum := NewVacuum(ctx, storageDriver)
@@ -246,8 +250,8 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	blobService := registry.Blobs()
 	deleteSet := make(map[digest.Digest]struct{})
 	err = blobService.Enumerate(ctx, func(dgst digest.Digest) error {
-		// check if digest is in markSet. If not, delete it!
-		if _, ok := markSet[dgst]; !ok {
+		// Only blobs outside the retained set are eligible for deletion.
+		if _, ok := retainedDigests[dgst]; !ok {
 			deleteSet[dgst] = struct{}{}
 		}
 		return nil
@@ -256,7 +260,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		return fmt.Errorf("error enumerating blobs: %v", err)
 	}
 	if !opts.Quiet {
-		emit("\n%d blobs marked, %d blobs and %d manifests eligible for deletion", len(markSet), len(deleteSet), len(manifestArr))
+		emit("\n%d blobs marked, %d blobs and %d manifests eligible for deletion", len(retainedDigests), len(deleteSet), len(manifestArr))
 	}
 	for dgst := range deleteSet {
 		if !opts.Quiet {
@@ -273,7 +277,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 
 	for repo, dgsts := range deleteLayerSet {
 		for _, dgst := range dgsts {
-			if _, retained := markSet[dgst]; retained {
+			if _, retained := retainedDigests[dgst]; retained {
 				continue
 			}
 			if !opts.Quiet {
@@ -292,11 +296,11 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	return err
 }
 
-// unmarkReferencedManifest filters out manifest present in markSet
-func unmarkReferencedManifest(manifestArr []ManifestDel, markSet map[digest.Digest]struct{}, quietOutput bool) []ManifestDel {
+// unmarkReferencedManifest filters out revisions whose digests are retained.
+func unmarkReferencedManifest(manifestArr []ManifestDel, retainedDigests map[digest.Digest]struct{}, quietOutput bool) []ManifestDel {
 	filtered := make([]ManifestDel, 0)
 	for _, obj := range manifestArr {
-		if _, ok := markSet[obj.Digest]; !ok {
+		if _, ok := retainedDigests[obj.Digest]; !ok {
 			if !quietOutput {
 				emit("manifest eligible for deletion: %s", obj)
 			}

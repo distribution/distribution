@@ -46,12 +46,13 @@ func (r *referenceHandler) link(ctx context.Context, subject digest.Digest, desc
 const (
 	nativeCursor = "native."
 	legacyCursor = "legacy."
-	// Bound verification work even if all examined candidates are stale or
-	// fail the filter. A page can therefore be empty and still have a cursor.
+	// Bound consumed candidates even if all are stale or fail the filter.
+	// Verification can read one lookahead candidate, which the next page
+	// retries. Drivers may list entries before the walk callback runs.
 	referrerPageCandidates = 100
 )
 
-// Referrers streams native records first, then reads the legacy fallback index
+// Referrers visits native records first, then reads the legacy fallback index
 // for entries that have no native record.
 func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagService, subject digest.Digest, artifactType, cursor string, limit int) ([]v1.Descriptor, string, error) {
 	if limit < 1 {
@@ -89,7 +90,7 @@ func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagSer
 		return nil, "", distribution.ErrInvalidReferrersCursor
 	}
 
-	page := referrerPage{limit: min(limit, referrerPageCandidates), previous: cursor}
+	page := referrerPage{limit: min(limit, referrerPageCandidates), lastConsumed: cursor}
 	if legacyAfter == "" {
 		err := ms.blobStore.driver.Walk(ctx, prefix, func(file driver.FileInfo) error {
 			key := file.Path()
@@ -113,7 +114,7 @@ func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagSer
 				return fmt.Errorf("reading referrer %s: %w", dgst, err)
 			}
 			position := nativeCursor + relative
-			if !page.add(desc, size, position) {
+			if !page.consumeCandidate(desc, size, position) {
 				return driver.ErrFilledBuffer
 			}
 			return nil
@@ -130,6 +131,8 @@ func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagSer
 	if err != nil {
 		return nil, "", err
 	}
+	// The fallback index is loaded in full. Sort its digests so the cursor
+	// resumes in the same order regardless of the index order.
 	digests := make([]digest.Digest, 0, len(legacy))
 	for _, desc := range legacy {
 		if desc.Digest > legacyAfter && desc.Digest.Validate() == nil {
@@ -159,7 +162,7 @@ func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagSer
 				}
 			}
 		}
-		if !page.add(desc, size, legacyCursor+dgst.String()) {
+		if !page.consumeCandidate(desc, size, legacyCursor+dgst.String()) {
 			break
 		}
 	}
@@ -167,22 +170,23 @@ func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagSer
 }
 
 type referrerPage struct {
-	descriptors []v1.Descriptor
-	previous    string
-	next        string
-	bytes       int
-	candidates  int
-	limit       int
+	descriptors  []v1.Descriptor
+	lastConsumed string
+	next         string
+	bytes        int
+	candidates   int
+	limit        int
 }
 
-func (p *referrerPage) add(desc v1.Descriptor, size int, position string) bool {
+// consumeCandidate advances the cursor even when a candidate has no descriptor.
+func (p *referrerPage) consumeCandidate(desc v1.Descriptor, size int, position string) bool {
 	if p.candidates == referrerPageCandidates ||
 		(desc.Digest != "" && len(p.descriptors) > 0 && (len(p.descriptors) == p.limit || p.bytes+size > referrerPageBytes)) {
-		p.next = p.previous
+		p.next = p.lastConsumed
 		return false
 	}
 	p.candidates++
-	p.previous = position
+	p.lastConsumed = position
 	if desc.Digest != "" {
 		p.bytes += size
 		p.descriptors = append(p.descriptors, desc)
@@ -199,8 +203,9 @@ func validReferrerBucket(name string) bool {
 }
 
 func (ms *manifestStore) revisionPublished(ctx context.Context, dgst digest.Digest) (bool, error) {
-	// The subsequent manifest operation checks the revision on a cache miss.
-	// A populated cache by itself cannot protect against a removed revision.
+	// The repository revision publishes the reverse record. On a cache miss
+	// the manifest operation checks that revision. With a descriptor cache
+	// we also check storage, since a removed revision can still be cached.
 	if ms.repository.descriptorCache == nil && ms.repository.registry.blobDescriptorServiceFactory == nil {
 		return true, nil
 	}
@@ -271,6 +276,8 @@ func encodeReferrerDescriptor(desc v1.Descriptor) ([]byte, error) {
 }
 
 // describeStoredReferrer uses the bytes that determine the manifest digest.
+// OCI decoders tolerate legacy field shapes. ValidateReferrerMetadata applies
+// stricter rules to HTTP uploads before they reach storage.
 func describeStoredReferrer(mediaType string, payload []byte) (digest.Digest, v1.Descriptor, error) {
 	var raw struct {
 		Subject      json.RawMessage   `json:"subject"`

@@ -1592,9 +1592,14 @@ var routeDescriptors = []RouteDescriptor{
 						Successes: []ResponseDescriptor{
 							{
 								StatusCode:  http.StatusOK,
-								Description: "An OCI image index containing a page of matching descriptors, or an empty list when there are none. Follow the Link header for additional pages.",
+								Description: "An OCI image index containing a page of matching descriptors. Follow the Link header when present, even if the manifests list is empty.",
 								Headers: []ParameterDescriptor{
-									linkHeader,
+									{
+										Name:        "Link",
+										Type:        "link",
+										Format:      `<<next-page-url>>; rel="next"`,
+										Description: "URL with an opaque last cursor for the next page. Follow the URL as returned.",
+									},
 									{
 										Name:        "OCI-Filters-Applied",
 										Type:        "string",

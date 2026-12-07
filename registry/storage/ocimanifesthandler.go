@@ -74,12 +74,13 @@ func putManifest(ctx context.Context, blobStore *linkedBlobStore, references *re
 		return revision.Digest, nil
 	}
 
-	revision, err := blobStore.put(ctx, mediaType, payload)
+	revision, err := blobStore.storeContent(ctx, mediaType, payload)
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error putting payload into blobstore: %v", err)
 		return "", err
 	}
 
+	// The reverse record is visible only after publish writes the repository revision.
 	desc.Digest = revision.Digest
 	if err := references.link(ctx, subject, desc); err != nil {
 		return "", err

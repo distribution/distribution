@@ -83,7 +83,7 @@ func (lbs *linkedBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter
 }
 
 func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
-	desc, err := lbs.put(ctx, mediaType, p)
+	desc, err := lbs.storeContent(ctx, mediaType, p)
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
@@ -95,8 +95,8 @@ func (lbs *linkedBlobStore) Put(ctx context.Context, mediaType string, p []byte)
 	return desc, nil
 }
 
-// put stores content globally without making it available from this repository.
-func (lbs *linkedBlobStore) put(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
+// storeContent stores content globally without making it available from this repository.
+func (lbs *linkedBlobStore) storeContent(ctx context.Context, mediaType string, p []byte) (v1.Descriptor, error) {
 	// Place the data in the blob store first.
 	desc, err := lbs.blobStore.Put(ctx, mediaType, p)
 	if err != nil {
