@@ -17,6 +17,7 @@ import (
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
+	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/notifications"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	repositorymiddleware "github.com/distribution/distribution/v3/registry/middleware/repository"
@@ -36,15 +37,14 @@ func TestReferrersAPI(t *testing.T) {
 
 	repo, err := reference.WithName("test/referrers")
 	checkErr(t, err, "creating repository name")
-	subject := testManifestAPISchema2(t, env, repo, "subject-tag")
-	pushScratch(t, env, repo)
+	subject := pushReferrersTestSubject(t, env, repo)
 
 	const artifactType = "application/vnd.dev.sigstore.bundle.v0.3+json"
-	artifactDigest, mediaType, payload := referrerArtifactPayload(t, subject.dgst, artifactType, "artifact")
+	artifactDigest, mediaType, payload := referrerArtifactPayload(t, subject.Digest, artifactType, "artifact")
 	repoURL := env.server.URL + "/v2/" + repo.Name()
 	putReferrersTestManifest(t, repoURL, artifactDigest.String(), mediaType, json.RawMessage(payload))
 
-	endpoint := repoURL + "/referrers/" + subject.dgst.String()
+	endpoint := repoURL + "/referrers/" + subject.Digest.String()
 	index := getReferrersTestIndex(t, endpoint)
 	if len(index.Manifests) != 1 {
 		t.Fatalf("expected 1 referrer, got %d", len(index.Manifests))
@@ -190,51 +190,30 @@ func TestReferrersConcurrentPushes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating repository name: %v", err)
 	}
-	subject := testManifestAPISchema2(t, env, repo, "subject")
-	_, subjectPayload, err := subject.manifest.Payload()
-	if err != nil {
-		t.Fatalf("getting subject payload: %v", err)
-	}
-	subjectDigest := digest.FromBytes(subjectPayload)
-	pushScratch(t, env, repo)
+	subject := pushReferrersTestSubject(t, env, repo)
+	repoURL := env.server.URL + "/v2/" + repo.Name()
 
 	type push struct {
-		digest digest.Digest
-		url    string
-		media  string
-		body   []byte
+		url   string
+		media string
+		body  []byte
 	}
 
 	const artifactType = "application/vnd.example.concurrent"
 	pushes := make([]push, 0, 16)
 	expected := make(map[digest.Digest]struct{})
-	for i := range 8 {
-		dgst, media, body := referrerArtifactPayload(t, subjectDigest, artifactType, fmt.Sprintf("distinct-%d", i))
-		ref, err := reference.WithDigest(repo, dgst)
-		if err != nil {
-			t.Fatalf("creating artifact reference: %v", err)
-		}
-		manifestURL, err := env.builder.BuildManifestURL(ref)
-		if err != nil {
-			t.Fatalf("building artifact URL: %v", err)
-		}
-		pushes = append(pushes, push{digest: dgst, url: manifestURL, media: media, body: body})
+	makePush := func(annotation string) push {
+		dgst, media, body := referrerArtifactPayload(t, subject.Digest, artifactType, annotation)
 		expected[dgst] = struct{}{}
+		return push{url: repoURL + "/manifests/" + dgst.String(), media: media, body: body}
 	}
-
-	duplicateDigest, duplicateMedia, duplicateBody := referrerArtifactPayload(t, subjectDigest, artifactType, "duplicate")
-	duplicateRef, err := reference.WithDigest(repo, duplicateDigest)
-	if err != nil {
-		t.Fatalf("creating duplicate artifact reference: %v", err)
+	for i := range 8 {
+		pushes = append(pushes, makePush(fmt.Sprintf("distinct-%d", i)))
 	}
-	duplicateURL, err := env.builder.BuildManifestURL(duplicateRef)
-	if err != nil {
-		t.Fatalf("building duplicate artifact URL: %v", err)
-	}
+	duplicate := makePush("duplicate")
 	for range 8 {
-		pushes = append(pushes, push{digest: duplicateDigest, url: duplicateURL, media: duplicateMedia, body: duplicateBody})
+		pushes = append(pushes, duplicate)
 	}
-	expected[duplicateDigest] = struct{}{}
 
 	start := make(chan struct{})
 	results := make(chan error, len(pushes))
@@ -268,20 +247,7 @@ func TestReferrersConcurrentPushes(t *testing.T) {
 		}
 	}
 
-	referrersURL := fmt.Sprintf("%s/v2/%s/referrers/%s", env.server.URL, repo.Name(), subjectDigest)
-	response, err := http.Get(referrersURL)
-	if err != nil {
-		t.Fatalf("getting referrers: %v", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("referrers status = %d, want %d", response.StatusCode, http.StatusOK)
-	}
-
-	var index v1.Index
-	if err := json.NewDecoder(response.Body).Decode(&index); err != nil {
-		t.Fatalf("decoding referrers response: %v", err)
-	}
+	index := getReferrersTestIndex(t, repoURL+"/referrers/"+subject.Digest.String())
 	if len(index.Manifests) != len(expected) {
 		t.Fatalf("referrers count = %d, want %d", len(index.Manifests), len(expected))
 	}
@@ -321,100 +287,35 @@ func referrerArtifactPayload(t *testing.T, subject digest.Digest, artifactType, 
 }
 
 func TestFailedReferrerLinkLeavesManifestUnreachable(t *testing.T) {
-	for name, makeManifest := range map[string]func(*testing.T, *v1.Descriptor) distribution.Manifest{
-		"image_manifest": func(t *testing.T, subject *v1.Descriptor) distribution.Manifest {
-			manifest, err := ocischema.FromStruct(ocischema.Manifest{
-				Versioned:    specs.Versioned{SchemaVersion: 2},
-				ArtifactType: "application/vnd.example.link-failure",
-				Config:       emptyJSONDescriptor,
-				Subject:      subject,
-			})
-			if err != nil {
-				t.Fatalf("creating OCI image manifest: %v", err)
-			}
-			return manifest
-		},
-		"image_index": func(t *testing.T, subject *v1.Descriptor) distribution.Manifest {
-			payload, err := json.Marshal(ocischema.ImageIndex{
-				Versioned:    specs.Versioned{SchemaVersion: 2},
-				MediaType:    v1.MediaTypeImageIndex,
-				ArtifactType: "application/vnd.example.link-failure",
-				Subject:      subject,
-			})
-			if err != nil {
-				t.Fatalf("marshaling OCI image index: %v", err)
-			}
-			index := &ocischema.DeserializedImageIndex{}
-			if err := index.UnmarshalJSON(payload); err != nil {
-				t.Fatalf("creating OCI image index: %v", err)
-			}
-			return index
-		},
+	for name, mediaType := range map[string]string{
+		"image_manifest": v1.MediaTypeImageManifest,
+		"image_index":    v1.MediaTypeImageIndex,
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newReferrerLinkFailureTestEnv(t)
 			defer env.Shutdown()
 
 			repo, err := reference.WithName("test/referrer-link-failure")
-			if err != nil {
-				t.Fatalf("creating repository name: %v", err)
-			}
-			subjectArgs := testManifestAPISchema2(t, env, repo, "subject")
-			_, subjectPayload, err := subjectArgs.manifest.Payload()
-			if err != nil {
-				t.Fatalf("getting subject payload: %v", err)
-			}
-			pushScratch(t, env, repo)
+			checkErr(t, err, "creating repository name")
+			subject := pushReferrersTestSubject(t, env, repo)
+			payload := referrerTestPayload(t, mediaType, "application/vnd.example.link-failure", &subject)
+			repoURL := env.server.URL + "/v2/" + repo.Name()
+			manifestURL := repoURL + "/manifests/" + digest.FromBytes(payload).String()
 
-			subject := &v1.Descriptor{
-				MediaType: subjectArgs.mediaType,
-				Digest:    subjectArgs.dgst,
-				Size:      int64(len(subjectPayload)),
-			}
-			manifest := makeManifest(t, subject)
-			mediaType, payload, err := manifest.Payload()
-			if err != nil {
-				t.Fatalf("getting manifest payload: %v", err)
-			}
-			manifestDigest := digest.FromBytes(payload)
-			ref, err := reference.WithDigest(repo, manifestDigest)
-			if err != nil {
-				t.Fatalf("creating manifest reference: %v", err)
-			}
-			manifestURL, err := env.builder.BuildManifestURL(ref)
-			if err != nil {
-				t.Fatalf("building manifest URL: %v", err)
-			}
-
-			req, err := http.NewRequest(http.MethodPut, manifestURL, bytes.NewReader(payload))
-			if err != nil {
-				t.Fatalf("creating manifest PUT request: %v", err)
-			}
-			req.Header.Set("Content-Type", mediaType)
-			response, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("putting manifest: %v", err)
-			}
+			response := putManifest(t, "publishing with a failed reverse write", manifestURL, mediaType, payload)
 			defer response.Body.Close()
 			checkResponse(t, "publishing with a failed reverse write", response, http.StatusInternalServerError)
 			checkBodyHasErrorCodes(t, "publishing with a failed reverse write", response, errcode.ErrorCodeUnknown)
 
-			req, err = http.NewRequest(http.MethodGet, manifestURL, nil)
-			if err != nil {
-				t.Fatalf("creating manifest GET request: %v", err)
-			}
+			req, err := http.NewRequest(http.MethodGet, manifestURL, nil)
+			checkErr(t, err, "creating manifest GET request")
 			req.Header.Set("Accept", mediaType)
 			response, err = http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("getting manifest by digest: %v", err)
-			}
+			checkErr(t, err, "getting manifest by digest")
 			defer response.Body.Close()
-			if response.StatusCode != http.StatusNotFound {
-				t.Fatalf("manifest GET status = %d, want %d", response.StatusCode, http.StatusNotFound)
-			}
+			checkResponse(t, "getting manifest after failed publication", response, http.StatusNotFound)
 
-			referrersURL := fmt.Sprintf("%s/v2/%s/referrers/%s", env.server.URL, repo.Name(), subject.Digest)
-			index := getReferrersTestIndex(t, referrersURL)
+			index := getReferrersTestIndex(t, repoURL+"/referrers/"+subject.Digest.String())
 			if len(index.Manifests) != 0 {
 				t.Errorf("referrers count = %d, want 0", len(index.Manifests))
 			}
@@ -695,6 +596,50 @@ func getReferrersTestIndex(t *testing.T, endpoint string) v1.Index {
 		t.Errorf("referrers index has schemaVersion %d and mediaType %q", index.SchemaVersion, index.MediaType)
 	}
 	return index
+}
+
+// pushReferrersTestSubject stores a tagged Docker manifest with an empty
+// config blob, which also serves as the config for test referrers.
+func pushReferrersTestSubject(t *testing.T, env *testEnv, repo reference.Named) v1.Descriptor {
+	t.Helper()
+	pushScratch(t, env, repo)
+
+	config := emptyJSONDescriptor
+	config.MediaType = schema2.MediaTypeImageConfig
+	payload, err := json.Marshal(schema2.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: schema2.MediaTypeManifest,
+		Config:    config,
+		Layers:    []v1.Descriptor{},
+	})
+	checkErr(t, err, "encoding subject manifest")
+	repoURL := env.server.URL + "/v2/" + repo.Name()
+	dgst := putReferrersTestManifest(t, repoURL, "subject", schema2.MediaTypeManifest, json.RawMessage(payload))
+	return v1.Descriptor{MediaType: schema2.MediaTypeManifest, Digest: dgst, Size: int64(len(payload))}
+}
+
+func referrerTestPayload(t *testing.T, mediaType, artifactType string, subject *v1.Descriptor) json.RawMessage {
+	t.Helper()
+
+	version := specs.Versioned{SchemaVersion: 2}
+	var manifest any
+	switch mediaType {
+	case v1.MediaTypeImageManifest:
+		manifest = ocischema.Manifest{
+			Versioned: version, ArtifactType: artifactType, Subject: subject,
+			Config: emptyJSONDescriptor, Layers: []v1.Descriptor{},
+		}
+	case v1.MediaTypeImageIndex:
+		manifest = ocischema.ImageIndex{
+			Versioned: version, MediaType: mediaType, ArtifactType: artifactType,
+			Subject: subject, Manifests: []v1.Descriptor{},
+		}
+	default:
+		t.Fatalf("unsupported referrer test media type %q", mediaType)
+	}
+	payload, err := json.Marshal(manifest)
+	checkErr(t, err, "encoding referrer manifest")
+	return payload
 }
 
 func putReferrersTestManifest(t *testing.T, repoURL, ref, mediaType string, manifest any) digest.Digest {

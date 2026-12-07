@@ -3410,23 +3410,13 @@ func TestArtifactManifest(t *testing.T) {
 		// subject is deleted
 		"subject_exists": {
 			manifest: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Manifest {
-				args := testManifestAPISchema2(t, testEnv, repo, "schema2tag")
-				_, payload, err := args.manifest.Payload()
-				if err != nil {
-					t.Fatalf("Failed to get subject payload: %s", err)
-				}
-
-				pushScratch(t, testEnv, repo)
+				subject := pushReferrersTestSubject(t, testEnv, repo)
 
 				manifest, err := ocischema.FromStruct(ocischema.Manifest{
 					Versioned:    specs.Versioned{SchemaVersion: 2},
 					ArtifactType: "application/vnd.example.sbom.v1",
 					Config:       emptyJSONDescriptor,
-					Subject: &distribution.Descriptor{
-						MediaType: args.mediaType,
-						Digest:    args.dgst,
-						Size:      int64(len(payload)),
-					},
+					Subject:      &subject,
 				})
 				if err != nil {
 					t.Fatalf("Failed to create manifest: %s", err)
@@ -3645,124 +3635,36 @@ func TestManifestPutOCISubjectHeader(t *testing.T) {
 		Digest:    v1.DescriptorEmptyJSON.Digest,
 		Size:      v1.DescriptorEmptyJSON.Size,
 	}
+	const artifactType = "application/vnd.example.artifact"
 
 	for name, test := range map[string]struct {
-		manifest func(*testing.T, *v1.Descriptor) distribution.Manifest
-		byDigest bool
-		subject  *v1.Descriptor
+		mediaType    string
+		artifactType string
+		byDigest     bool
+		subject      *v1.Descriptor
 	}{
-		"image_manifest_by_tag_with_subject": {
-			manifest: func(t *testing.T, subject *v1.Descriptor) distribution.Manifest {
-				manifest, err := ocischema.FromStruct(ocischema.Manifest{
-					Versioned:    specs.Versioned{SchemaVersion: 2},
-					ArtifactType: "application/vnd.example.artifact",
-					Config:       emptyJSONDescriptor,
-					Subject:      subject,
-				})
-				if err != nil {
-					t.Fatalf("creating OCI image manifest: %v", err)
-				}
-				return manifest
-			},
-			subject: &subject,
-		},
-		"image_manifest_by_digest_without_subject": {
-			manifest: func(t *testing.T, subject *v1.Descriptor) distribution.Manifest {
-				manifest, err := ocischema.FromStruct(ocischema.Manifest{
-					Versioned:    specs.Versioned{SchemaVersion: 2},
-					ArtifactType: "application/vnd.example.artifact",
-					Config:       emptyJSONDescriptor,
-					Subject:      subject,
-				})
-				if err != nil {
-					t.Fatalf("creating OCI image manifest: %v", err)
-				}
-				return manifest
-			},
-			byDigest: true,
-		},
-		"image_index_by_tag_without_subject": {
-			manifest: func(t *testing.T, subject *v1.Descriptor) distribution.Manifest {
-				payload, err := json.Marshal(ocischema.ImageIndex{
-					Versioned: specs.Versioned{SchemaVersion: 2},
-					MediaType: v1.MediaTypeImageIndex,
-					Subject:   subject,
-				})
-				if err != nil {
-					t.Fatalf("marshaling OCI image index: %v", err)
-				}
-				index := &ocischema.DeserializedImageIndex{}
-				if err := index.UnmarshalJSON(payload); err != nil {
-					t.Fatalf("creating OCI image index: %v", err)
-				}
-				return index
-			},
-		},
-		"image_index_by_digest_with_subject": {
-			manifest: func(t *testing.T, subject *v1.Descriptor) distribution.Manifest {
-				payload, err := json.Marshal(ocischema.ImageIndex{
-					Versioned: specs.Versioned{SchemaVersion: 2},
-					MediaType: v1.MediaTypeImageIndex,
-					Subject:   subject,
-				})
-				if err != nil {
-					t.Fatalf("marshaling OCI image index: %v", err)
-				}
-				index := &ocischema.DeserializedImageIndex{}
-				if err := index.UnmarshalJSON(payload); err != nil {
-					t.Fatalf("creating OCI image index: %v", err)
-				}
-				return index
-			},
-			byDigest: true,
-			subject:  &subject,
-		},
+		"image_manifest_by_tag_with_subject":       {mediaType: v1.MediaTypeImageManifest, artifactType: artifactType, subject: &subject},
+		"image_manifest_by_digest_without_subject": {mediaType: v1.MediaTypeImageManifest, artifactType: artifactType, byDigest: true},
+		"image_index_by_tag_without_subject":       {mediaType: v1.MediaTypeImageIndex},
+		"image_index_by_digest_with_subject":       {mediaType: v1.MediaTypeImageIndex, byDigest: true, subject: &subject},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t, true)
 			defer env.Shutdown()
 
 			repo, err := reference.WithName("test/oci-subject")
-			if err != nil {
-				t.Fatalf("creating repository name: %v", err)
-			}
+			checkErr(t, err, "creating repository name")
 			pushScratch(t, env, repo)
 
-			manifest := test.manifest(t, test.subject)
-			mediaType, payload, err := manifest.Payload()
-			if err != nil {
-				t.Fatalf("getting manifest payload: %v", err)
-			}
-
-			var ref reference.Named
+			payload := referrerTestPayload(t, test.mediaType, test.artifactType, test.subject)
+			ref := "latest"
 			if test.byDigest {
-				ref, err = reference.WithDigest(repo, digest.FromBytes(payload))
-			} else {
-				ref, err = reference.WithTag(repo, "latest")
+				ref = digest.FromBytes(payload).String()
 			}
-			if err != nil {
-				t.Fatalf("creating manifest reference: %v", err)
-			}
-
-			manifestURL, err := env.builder.BuildManifestURL(ref)
-			if err != nil {
-				t.Fatalf("building manifest URL: %v", err)
-			}
-
-			req, err := http.NewRequest(http.MethodPut, manifestURL, bytes.NewReader(payload))
-			if err != nil {
-				t.Fatalf("creating manifest PUT request: %v", err)
-			}
-			req.Header.Set("Content-Type", mediaType)
-			res, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("putting manifest: %v", err)
-			}
+			manifestURL := env.server.URL + "/v2/" + repo.Name() + "/manifests/" + ref
+			res := putManifest(t, "pushing manifest for OCI-Subject check", manifestURL, test.mediaType, payload)
 			defer res.Body.Close()
-
-			if res.StatusCode != http.StatusCreated {
-				t.Fatalf("unexpected manifest PUT status: %d", res.StatusCode)
-			}
+			checkResponse(t, "pushing manifest for OCI-Subject check", res, http.StatusCreated)
 
 			wantSubject := ""
 			if test.subject != nil {

@@ -255,197 +255,93 @@ func TestValidateManifest(t *testing.T) {
 }
 
 func TestArtifactManifest(t *testing.T) {
-	for name, test := range map[string]struct {
-		manifest             Manifest
-		expectedArtifactType string
-	}{
-		"not_artifact": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				MediaType: v1.MediaTypeImageManifest,
-				Config: distribution.Descriptor{
-					MediaType: v1.MediaTypeImageConfig,
-					Size:      200,
-					Digest:    "sha256:4de6702c739d8c9ed907f4c031fd0abc54ee1bf372603a585e139730772cc0b8",
-				},
-				Layers: []distribution.Descriptor{
-					{
-						MediaType: v1.MediaTypeImageLayerGzip,
-						Size:      23423,
-						Digest:    "sha256:ff1b4a27562d8ffc821b4d7368818ad7c759cfc2068b7adf0d2712315d67359a",
-					},
-				},
-			},
-			expectedArtifactType: v1.MediaTypeImageConfig,
-		},
-		"typical_artifact": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				Config: distribution.Descriptor{
-					MediaType: "application/vnd.example.thing",
-					Size:      200,
-					Digest:    "sha256:4de6702c739d8c9ed907f4c031fd0abc54ee1bf372603a585e139730772cc0b8",
-				},
-				Layers: []distribution.Descriptor{
-					{
-						MediaType: v1.MediaTypeImageLayerGzip,
-						Size:      23423,
-						Digest:    "sha256:ff1b4a27562d8ffc821b4d7368818ad7c759cfc2068b7adf0d2712315d67359a",
-					},
-				},
-			},
-			expectedArtifactType: "application/vnd.example.thing",
-		},
-		"also_typical_artifact": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				ArtifactType: "application/vnd.example.sbom",
-				Config: distribution.Descriptor{
-					MediaType: v1.MediaTypeImageConfig,
-					Size:      200,
-					Digest:    "sha256:4de6702c739d8c9ed907f4c031fd0abc54ee1bf372603a585e139730772cc0b8",
-				},
-				Layers: []distribution.Descriptor{
-					{
-						MediaType: v1.MediaTypeImageLayerGzip,
-						Size:      23423,
-						Digest:    "sha256:ff1b4a27562d8ffc821b4d7368818ad7c759cfc2068b7adf0d2712315d67359a",
-					},
-				},
-			},
-			expectedArtifactType: "application/vnd.example.sbom",
-		},
-		"configless_artifact": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				ArtifactType: "application/vnd.example.catgif",
-				Config:       emptyJSONDescriptor,
-				Layers: []distribution.Descriptor{
-					{
-						MediaType: "image/gif",
-						Size:      23423,
-						Digest:    "sha256:ff1b4a27562d8ffc821b4d7368818ad7c759cfc2068b7adf0d2712315d67359a",
-					},
-				},
-			},
-			expectedArtifactType: "application/vnd.example.catgif",
-		},
-		"legacy_artifact_without_type": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				Config: emptyJSONDescriptor,
-				Layers: []distribution.Descriptor{
-					{
-						MediaType: "image/gif",
-						Size:      23423,
-						Digest:    "sha256:ff1b4a27562d8ffc821b4d7368818ad7c759cfc2068b7adf0d2712315d67359a",
-					},
-				},
-			},
-			expectedArtifactType: v1.MediaTypeEmptyJSON,
-		},
-		"annotation_artifact": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2.,
-				},
-				ArtifactType: "application/vnd.example.comment",
-				Config:       emptyJSONDescriptor,
-				Layers: []distribution.Descriptor{
-					emptyJSONDescriptor,
-				},
-				Annotations: map[string]string{
-					"com.example.data": "payload",
-				},
-			},
-			expectedArtifactType: "application/vnd.example.comment",
-		},
-		"valid_subject": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				ArtifactType: "application/vnd.example.comment",
-				Config:       emptyJSONDescriptor,
-				Layers: []distribution.Descriptor{
-					emptyJSONDescriptor,
-				},
-				Subject: &distribution.Descriptor{
-					MediaType: v1.MediaTypeImageManifest,
-					Size:      365,
-					Digest:    "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
-				},
-				Annotations: map[string]string{
-					"com.example.data": "payload",
-				},
-			},
-			expectedArtifactType: "application/vnd.example.comment",
-		},
-		"legacy_subject_media_type": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				ArtifactType: "application/vnd.example.comment",
-				Config:       emptyJSONDescriptor,
-				Layers: []distribution.Descriptor{
-					emptyJSONDescriptor,
-				},
-				Subject: &distribution.Descriptor{
-					MediaType: v1.MediaTypeImageLayerGzip,
-					Size:      365,
-					Digest:    "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
-				},
-				Annotations: map[string]string{
-					"com.example.data": "payload",
-				},
-			},
-			expectedArtifactType: "application/vnd.example.comment",
-		},
-		"docker_manifest_valid_as_subject": {
-			manifest: Manifest{
-				Versioned: specs.Versioned{
-					SchemaVersion: 2,
-				},
-				ArtifactType: "application/vnd.example.comment",
-				Config:       emptyJSONDescriptor,
-				Layers: []distribution.Descriptor{
-					emptyJSONDescriptor,
-				},
-				Subject: &distribution.Descriptor{
-					MediaType: schema2.MediaTypeManifest,
-					Size:      365,
-					Digest:    "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
-				},
-				Annotations: map[string]string{
-					"com.example.data": "payload",
-				},
-			},
-			expectedArtifactType: "application/vnd.example.comment",
-		},
-	} {
+	imageConfig := distribution.Descriptor{
+		MediaType: v1.MediaTypeImageConfig,
+		Size:      200,
+		Digest:    "sha256:4de6702c739d8c9ed907f4c031fd0abc54ee1bf372603a585e139730772cc0b8",
+	}
+	artifactConfig := imageConfig
+	artifactConfig.MediaType = "application/vnd.example.thing"
+	layer := distribution.Descriptor{
+		MediaType: v1.MediaTypeImageLayerGzip,
+		Size:      23423,
+		Digest:    "sha256:ff1b4a27562d8ffc821b4d7368818ad7c759cfc2068b7adf0d2712315d67359a",
+	}
+	imageLayers := []distribution.Descriptor{layer}
+	layer.MediaType = "image/gif"
+	artifactLayers := []distribution.Descriptor{layer}
+
+	checkArtifactType := func(name string, manifest Manifest, wantType string) {
 		t.Run(name, func(t *testing.T) {
-			dm, err := FromStruct(test.manifest)
+			manifest.SchemaVersion = 2
+			dm, err := FromStruct(manifest)
 			if err != nil {
-				t.Fatalf("Error making DeserializedManifest from struct: %s", err)
+				t.Fatalf("encoding manifest: %v", err)
 			}
 			m, _, err := distribution.UnmarshalManifest(v1.MediaTypeImageManifest, dm.canonical)
 			if err != nil {
 				t.Fatalf("decoding stored manifest: %v", err)
 			}
-			if artifactType := m.(distribution.Referrer).Type(); artifactType != test.expectedArtifactType {
-				t.Errorf("Expected artifactType to be %q but got %q", test.expectedArtifactType, artifactType)
+			if got := m.(distribution.Referrer).Type(); got != wantType {
+				t.Errorf("artifactType = %q, want %q", got, wantType)
 			}
 		})
+	}
+
+	for _, test := range []struct {
+		name     string
+		manifest Manifest
+		wantType string
+	}{
+		{
+			name:     "not_artifact",
+			manifest: Manifest{MediaType: v1.MediaTypeImageManifest, Config: imageConfig, Layers: imageLayers},
+			wantType: v1.MediaTypeImageConfig,
+		},
+		{
+			name:     "typical_artifact",
+			manifest: Manifest{Config: artifactConfig, Layers: imageLayers},
+			wantType: artifactConfig.MediaType,
+		},
+		{
+			name:     "also_typical_artifact",
+			manifest: Manifest{ArtifactType: "application/vnd.example.sbom", Config: imageConfig, Layers: imageLayers},
+			wantType: "application/vnd.example.sbom",
+		},
+		{
+			name:     "configless_artifact",
+			manifest: Manifest{ArtifactType: "application/vnd.example.catgif", Config: emptyJSONDescriptor, Layers: artifactLayers},
+			wantType: "application/vnd.example.catgif",
+		},
+		{
+			name:     "legacy_artifact_without_type",
+			manifest: Manifest{Config: emptyJSONDescriptor, Layers: artifactLayers},
+			wantType: v1.MediaTypeEmptyJSON,
+		},
+	} {
+		checkArtifactType(test.name, test.manifest, test.wantType)
+	}
+
+	const commentType = "application/vnd.example.comment"
+	for name, subjectMediaType := range map[string]string{
+		"annotation_artifact":              "",
+		"valid_subject":                    v1.MediaTypeImageManifest,
+		"legacy_subject_media_type":        v1.MediaTypeImageLayerGzip,
+		"docker_manifest_valid_as_subject": schema2.MediaTypeManifest,
+	} {
+		manifest := Manifest{
+			ArtifactType: commentType,
+			Config:       emptyJSONDescriptor,
+			Layers:       []distribution.Descriptor{emptyJSONDescriptor},
+			Annotations:  map[string]string{"com.example.data": "payload"},
+		}
+		if subjectMediaType != "" {
+			manifest.Subject = &distribution.Descriptor{
+				MediaType: subjectMediaType,
+				Size:      365,
+				Digest:    "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+			}
+		}
+		checkArtifactType(name, manifest, commentType)
 	}
 }
