@@ -59,7 +59,11 @@ func newAccessController(options map[string]any) (auth.AccessController, error) 
 	var dummyHash []byte
 	if hash, ok := options["overrideDummyHash"]; ok {
 		// override dummy hash for testing
-		dummyHash = hash.([]byte)
+		bytes, ok := hash.([]byte)
+		if !ok {
+			return nil, fmt.Errorf(`"overrideDummyHash" must be []byte`)
+		}
+		dummyHash = bytes
 	}
 
 	return &accessController{realm: realm.(string), path: path, overrideDummyHash: dummyHash}, nil
