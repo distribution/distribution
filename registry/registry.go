@@ -22,6 +22,7 @@ import (
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/health"
+	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/handlers"
 	"github.com/distribution/distribution/v3/registry/listener"
@@ -137,6 +138,10 @@ type Registry struct {
 
 // NewRegistry creates a new registry from a context and configuration struct.
 func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Registry, error) {
+	if _, err := challenge.TrustedRealmOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRealms); err != nil {
+		return nil, err
+	}
+
 	var err error
 	ctx, err = configureLogging(ctx, config)
 	if err != nil {

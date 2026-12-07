@@ -1296,16 +1296,29 @@ for more information. Pushing to a registry configured as a pull-through cache
 is unsupported.
 
 For upstreams that use Bearer authentication, configure an HTTPS `remoteurl`.
-The token service must use the same hostname and effective port as the upstream,
-including for anonymous pulls. Docker Hub's `registry-1.docker.io` uses
-`auth.docker.io` on HTTPS port 443 as an explicit exception. If your registry
-uses a separate token service, expose that service under the registry's HTTPS
-authority and update its Bearer challenge to advertise that URL. Token requests
-can follow redirects within the token service's HTTPS authority.
+By default, the token service must use the same hostname and effective port as
+the upstream, including for anonymous pulls. Docker Hub's `registry-1.docker.io`
+also trusts `auth.docker.io` on HTTPS port 443.
+
+If the upstream advertises a separate token service, list its exact HTTPS origin
+in `trustedrealms`. Each listed origin may receive the upstream credentials.
+For example, a token endpoint at `https://auth.example.com/token` uses this configuration.
+
+```yaml
+proxy:
+  remoteurl: https://registry.example.com
+  trustedrealms: ["https://auth.example.com"]
+```
+
+Entries accept an optional port and trailing slash. Wildcards, user information,
+paths, queries, and fragments are invalid. To replace the entire list from the
+environment, set `REGISTRY_PROXY_TRUSTEDREALMS='["https://auth.example.com"]'`.
+Token requests may follow redirects only within the initial token service's origin.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
-| `remoteurl`| yes     | The URL for the repository on Docker Hub.             |
+| `remoteurl`| yes     | The URL of the upstream registry.                     |
+| `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
 
@@ -1336,13 +1349,15 @@ access the private repositories.
 
 ### `exec`
 
-Run a custom exec-based [Docker credential helper](https://github.com/docker/docker-credential-helpers)
-to retrieve the credentials to authenticate with the upstream registry.
+The cache runs a [Docker credential helper](https://github.com/docker/docker-credential-helpers)
+to look up credentials. For Bearer authentication, it passes the token service's
+hostname to the helper, including the port if the token URL specifies one.
+For Basic authentication, it passes the upstream registry's hostname and any explicit port.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `command` | yes      | The command to execute.                               |
-| `lifetime`| no       | The expiry period of the credentials. The credentials returned by the command is reused through the configured lifetime, then the command will be re-executed to retrieve new credentials. If set to zero, the command will be executed for every request. If not set, the command will only be executed once. |
+| `lifetime`| no       | How long to reuse credentials for each origin. If omitted, successful lookups never expire. Set to zero to run the helper on every lookup. |
 
 
 > **Note**: These private repositories are stored in the proxy cache's storage.

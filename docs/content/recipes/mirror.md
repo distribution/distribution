@@ -111,6 +111,18 @@ proxy:
 > be enabled in the registry configuration. See
 > [Registry Configuration](../about/configuration.md) for more details.
 
+For an upstream with a separate token service, configure the service's HTTPS
+origin on the cache.
+
+```yaml
+proxy:
+  remoteurl: https://registry.example.com
+  trustedrealms: ["https://auth.example.com"]
+```
+
+Clients can pull explicitly through this cache, for example with
+`docker pull mirror.company.example/team/image:tag`.
+
 ### Configure the Docker daemon
 
 Either pass the `--registry-mirror` option when starting `dockerd` manually,
@@ -129,8 +141,8 @@ and add the `registry-mirrors` key and value, to make the change persistent.
 
 > **Note**
 >
-> Currently Docker daemon supports only mirrors of Docker Hub.
-> It is not possible to run the Docker daemon against a pull through cache with another upstream registry.
+> The Docker daemon's `registry-mirrors` setting applies only to Docker Hub.
+> Address the cache explicitly when pulling images from another upstream registry.
 
 Save the file and reload Docker for the change to take effect.
 
