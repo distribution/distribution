@@ -257,7 +257,6 @@ func TestValidateManifest(t *testing.T) {
 func TestArtifactManifest(t *testing.T) {
 	for name, test := range map[string]struct {
 		manifest             Manifest
-		expectValid          bool
 		expectedArtifactType string
 	}{
 		"not_artifact": {
@@ -279,7 +278,6 @@ func TestArtifactManifest(t *testing.T) {
 					},
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: v1.MediaTypeImageConfig,
 		},
 		"typical_artifact": {
@@ -300,7 +298,6 @@ func TestArtifactManifest(t *testing.T) {
 					},
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.thing",
 		},
 		"also_typical_artifact": {
@@ -322,7 +319,6 @@ func TestArtifactManifest(t *testing.T) {
 					},
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.sbom",
 		},
 		"configless_artifact": {
@@ -340,7 +336,6 @@ func TestArtifactManifest(t *testing.T) {
 					},
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.catgif",
 		},
 		"legacy_artifact_without_type": {
@@ -357,7 +352,6 @@ func TestArtifactManifest(t *testing.T) {
 					},
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: v1.MediaTypeEmptyJSON,
 		},
 		"annotation_artifact": {
@@ -374,7 +368,6 @@ func TestArtifactManifest(t *testing.T) {
 					"com.example.data": "payload",
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.comment",
 		},
 		"valid_subject": {
@@ -396,10 +389,9 @@ func TestArtifactManifest(t *testing.T) {
 					"com.example.data": "payload",
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.comment",
 		},
-		"invalid_subject": {
+		"legacy_subject_media_type": {
 			manifest: Manifest{
 				Versioned: specs.Versioned{
 					SchemaVersion: 2,
@@ -410,7 +402,7 @@ func TestArtifactManifest(t *testing.T) {
 					emptyJSONDescriptor,
 				},
 				Subject: &distribution.Descriptor{
-					MediaType: v1.MediaTypeImageLayerGzip, // The subject is a manifest
+					MediaType: v1.MediaTypeImageLayerGzip,
 					Size:      365,
 					Digest:    "sha256:05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
 				},
@@ -418,7 +410,7 @@ func TestArtifactManifest(t *testing.T) {
 					"com.example.data": "payload",
 				},
 			},
-			expectValid: false,
+			expectedArtifactType: "application/vnd.example.comment",
 		},
 		"docker_manifest_valid_as_subject": {
 			manifest: Manifest{
@@ -439,7 +431,6 @@ func TestArtifactManifest(t *testing.T) {
 					"com.example.data": "payload",
 				},
 			},
-			expectValid:          true,
 			expectedArtifactType: "application/vnd.example.comment",
 		},
 	} {
@@ -449,11 +440,8 @@ func TestArtifactManifest(t *testing.T) {
 				t.Fatalf("Error making DeserializedManifest from struct: %s", err)
 			}
 			m, _, err := distribution.UnmarshalManifest(v1.MediaTypeImageManifest, dm.canonical)
-			if test.expectValid != (nil == err) {
-				t.Fatalf("expectValid=%t but got err=%v", test.expectValid, err)
-			}
 			if err != nil {
-				return
+				t.Fatalf("decoding stored manifest: %v", err)
 			}
 			if artifactType := m.(distribution.Referrer).Type(); artifactType != test.expectedArtifactType {
 				t.Errorf("Expected artifactType to be %q but got %q", test.expectedArtifactType, artifactType)

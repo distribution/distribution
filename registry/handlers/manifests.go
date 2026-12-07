@@ -178,11 +178,11 @@ func (imh *manifestHandler) GetManifest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if manifestType == ociSchema && !supports[ociSchema] {
-		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestNotAcceptable.WithMessage("OCI manifest found, but accept header does not support OCI manifests"))
+		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithMessage("OCI manifest found, but accept header does not support OCI manifests"))
 		return
 	}
 	if manifestType == ociImageIndexSchema && !supports[ociImageIndexSchema] {
-		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestNotAcceptable.WithMessage("OCI index found, but accept header does not support OCI indexes"))
+		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestUnknown.WithMessage("OCI index found, but accept header does not support OCI indexes"))
 		return
 	}
 
@@ -274,10 +274,18 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(err))
 		return
 	}
-	if image, ok := manifest.(*ocischema.DeserializedManifest); ok && image.Config.MediaType == v1.MediaTypeEmptyJSON && image.ArtifactType == "" {
-		detail := fmt.Sprintf("if config.mediaType is '%s' then artifactType must be set", v1.MediaTypeEmptyJSON)
-		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
-		return
+	if image, ok := manifest.(*ocischema.DeserializedManifest); ok {
+		// Validate new uploads here so previously stored manifests remain readable.
+		if subject := image.Subject(); subject != nil && !distribution.ManifestMediaTypeSupported(subject.MediaType) {
+			detail := fmt.Sprintf("unsupported subject.mediaType %q: expected a manifest media type", subject.MediaType)
+			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
+			return
+		}
+		if image.Config.MediaType == v1.MediaTypeEmptyJSON && image.ArtifactType == "" {
+			detail := fmt.Sprintf("if config.mediaType is '%s' then artifactType must be set", v1.MediaTypeEmptyJSON)
+			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
+			return
+		}
 	}
 
 	if imh.Digest != "" {

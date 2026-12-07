@@ -3325,93 +3325,75 @@ func TestProxyManifestGetByTag(t *testing.T) {
 	})
 }
 
-func TestLegacyOCIManifestWithoutArtifactType(t *testing.T) {
-	env := newTestEnv(t, false)
-	t.Cleanup(env.Shutdown)
+func TestLegacyOCIManifestsRemainReadable(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		artifactType string
+		subject      *v1.Descriptor
+	}{
+		{name: "missing artifact type"},
+		{
+			name:         "unknown subject media type",
+			artifactType: "application/vnd.example.artifact",
+			subject: &v1.Descriptor{
+				MediaType: "application/vnd.example.legacy-manifest",
+				Digest:    digest.FromString("subject"),
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env := newTestEnv(t, false)
+			t.Cleanup(env.Shutdown)
 
-	name, err := reference.WithName("test/legacy-artifact")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pushScratch(t, env, name)
-	manifest, err := ocischema.FromStruct(ocischema.Manifest{
-		Versioned: specs.Versioned{SchemaVersion: 2},
-		MediaType: v1.MediaTypeImageManifest,
-		Config:    emptyJSONDescriptor,
-		Layers:    []distribution.Descriptor{emptyJSONDescriptor},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	contentType, payload, err := manifest.Payload()
-	if err != nil {
-		t.Fatal(err)
-	}
+			name, err := reference.WithName("test/legacy-artifact")
+			checkErr(t, err, "creating repository name")
+			pushScratch(t, env, name)
+			manifest, err := ocischema.FromStruct(ocischema.Manifest{
+				Versioned:    specs.Versioned{SchemaVersion: 2},
+				MediaType:    v1.MediaTypeImageManifest,
+				ArtifactType: test.artifactType,
+				Config:       emptyJSONDescriptor,
+				Layers:       []distribution.Descriptor{emptyJSONDescriptor},
+				Subject:      test.subject,
+			})
+			checkErr(t, err, "building legacy manifest")
+			contentType, payload, err := manifest.Payload()
+			checkErr(t, err, "reading manifest payload")
+			ref, err := reference.WithDigest(name, digest.FromBytes(payload))
+			checkErr(t, err, "creating manifest reference")
+			manifestURL, err := env.builder.BuildManifestURL(ref)
+			checkErr(t, err, "building manifest URL")
 
-	ref, err := reference.WithDigest(name, digest.FromBytes(payload))
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifestURL, err := env.builder.BuildManifestURL(ref)
-	if err != nil {
-		t.Fatal(err)
-	}
+			rejected := putManifest(t, "uploading the legacy manifest", manifestURL, contentType, json.RawMessage(payload))
+			defer rejected.Body.Close()
+			checkResponse(t, "uploading the legacy manifest", rejected, http.StatusBadRequest)
+			checkBodyHasErrorCodes(t, "uploading the legacy manifest", rejected, errcode.ErrorCodeManifestInvalid)
 
-	t.Run("reject new upload", func(t *testing.T) {
-		req, err := http.NewRequestWithContext(env.ctx, http.MethodPut, manifestURL, bytes.NewReader(payload))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Content-Type", contentType)
-		resp, err := env.server.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			maybeDumpResponse(t, resp)
-			t.Fatalf("PUT status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
-		}
-		checkBodyHasErrorCodes(t, "uploading a manifest without an artifact type", resp, errcode.ErrorCodeManifestInvalid)
-	})
+			// Seed storage as if the manifest was uploaded before validation.
+			repo, err := env.app.registry.Repository(env.ctx, name)
+			checkErr(t, err, "opening the repository")
+			manifests, err := repo.Manifests(env.ctx)
+			checkErr(t, err, "opening the manifest store")
+			_, err = manifests.Put(env.ctx, manifest)
+			checkErr(t, err, "seeding the legacy manifest")
 
-	// Seed storage as if the manifest was uploaded before artifact type validation.
-	repo, err := env.app.registry.Repository(env.ctx, name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifests, err := repo.Manifests(env.ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := manifests.Put(env.ctx, manifest); err != nil {
-		t.Fatal(err)
-	}
-
-	req, err := http.NewRequestWithContext(env.ctx, http.MethodGet, manifestURL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Accept", contentType)
-	resp, err := env.server.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		maybeDumpResponse(t, resp)
-		t.Fatalf("GET status = %d, want %d", resp.StatusCode, http.StatusOK)
-	}
-	checkHeaders(t, resp, http.Header{
-		"Content-Type":          {contentType},
-		"Docker-Content-Digest": {ref.Digest().String()},
-	})
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(body, payload) {
-		t.Errorf("GET body = %q, want stored manifest %q", body, payload)
+			req, err := http.NewRequestWithContext(env.ctx, http.MethodGet, manifestURL, nil)
+			checkErr(t, err, "building the manifest GET request")
+			req.Header.Set("Accept", contentType)
+			resp, err := env.server.Client().Do(req)
+			checkErr(t, err, "fetching the legacy manifest")
+			defer resp.Body.Close()
+			checkResponse(t, "fetching the legacy manifest", resp, http.StatusOK)
+			checkHeaders(t, resp, http.Header{
+				"Content-Type":          {contentType},
+				"Docker-Content-Digest": {ref.Digest().String()},
+			})
+			body, err := io.ReadAll(resp.Body)
+			checkErr(t, err, "reading the manifest response")
+			if !bytes.Equal(body, payload) {
+				t.Errorf("GET body = %q, want stored manifest %q", body, payload)
+			}
+		})
 	}
 }
 
@@ -3559,26 +3541,25 @@ func TestArtifactManifest(t *testing.T) {
 				t.Errorf("Subject's referrers link has incorrect content:\n%s\nexpected:\n%s", string(link), ref.Digest().String())
 			}
 
-			// When an artifact manifest has been PUT it can be retrieved with GET.
 			location := res.Header.Get("Location")
-			req, err = http.NewRequest(http.MethodGet, location, nil)
-			if err != nil {
-				t.Fatalf("Failed to create artifact GET request: %s", err)
-			}
-
-			res, err = http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("Failed to GET manifest: %s", err)
-			}
-			defer res.Body.Close()
-			expectedStatus := http.StatusNotAcceptable
+			expectedStatus := http.StatusNotFound
 			if contentType == v1.MediaTypeImageIndex {
 				expectedStatus = http.StatusOK
 			}
-			if res.StatusCode != expectedStatus {
-				t.Fatalf("Incorrect status code for manifest GET: %d, expected: %d", res.StatusCode, expectedStatus)
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				req, err := http.NewRequest(method, location, nil)
+				checkErr(t, err, "building a manifest request without Accept")
+				resp, err := http.DefaultClient.Do(req)
+				checkErr(t, err, "requesting a manifest without Accept")
+				defer resp.Body.Close()
+				checkResponse(t, method+" without Accept", resp, expectedStatus)
+				if method == http.MethodGet && expectedStatus == http.StatusNotFound {
+					checkBodyHasErrorCodes(t, "getting a manifest without Accept", resp, errcode.ErrorCodeManifestUnknown)
+				}
 			}
 
+			req, err = http.NewRequest(http.MethodGet, location, nil)
+			checkErr(t, err, "building a manifest request with Accept")
 			req.Header.Set("Accept", contentType)
 			res, err = http.DefaultClient.Do(req)
 			if err != nil {
