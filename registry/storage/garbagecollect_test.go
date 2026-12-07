@@ -1250,3 +1250,62 @@ func TestGCInvalidReferences(t *testing.T) {
 		t.Fatalf("valid reference after invalid references was lost: %v", err)
 	}
 }
+
+func TestGCMarksCanonicalManifestReferencesAcrossRepositories(t *testing.T) {
+	ctx := dcontext.Background()
+	d := inmemory.New()
+	registry := createRegistry(t, d)
+
+	// Upload a child manifest and its unique blobs to target repo, referenced
+	// via a tagged index so child itself has no direct tag.
+	targetRepo := makeRepository(t, registry, "gc/1-target")
+	child := uploadRandomOCIImage(t, targetRepo)
+	index, err := ocischema.FromDescriptors([]v1.Descriptor{{Digest: child.manifestDigest}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRoot, err := makeManifestService(t, targetRepo).Put(ctx, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := targetRepo.Tags(ctx).Tag(ctx, "latest", v1.Descriptor{Digest: targetRoot}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark the child manifest digest as a raw blob reference in a lexically
+	// earlier repository without expanding child's references there.
+	priorRepo := makeRepository(t, registry, "gc/0-prior")
+	_, payload, err := child.manifest.Payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalDesc, err := priorRepo.Blobs(ctx).Put(ctx, v1.MediaTypeImageManifest, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorIndex, err := ocischema.FromDescriptors([]v1.Descriptor{canonicalDesc}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorRoot, err := makeManifestService(t, priorRepo).Put(ctx, priorIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := priorRepo.Tags(ctx).Tag(ctx, "latest", v1.Descriptor{Digest: priorRoot}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MarkAndSweep(ctx, d, registry, GCOpts{RemoveUntagged: true, Quiet: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	blobs := allBlobs(t, registry)
+	for _, ref := range child.manifest.References() {
+		if _, err := targetRepo.Blobs(ctx).Stat(ctx, ref.Digest); err != nil {
+			t.Errorf("canonical child's referenced blob %s was deleted: %v", ref.Digest, err)
+		}
+		if _, ok := blobs[ref.Digest]; !ok {
+			t.Errorf("canonical child's global blob %s was deleted", ref.Digest)
+		}
+	}
+}
