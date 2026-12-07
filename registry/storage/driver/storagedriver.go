@@ -39,11 +39,23 @@ type WalkOptions struct {
 	// If StartAfterHint is set, the walk may start with the first item lexographically
 	// after the hint, but it is not guaranteed and drivers may start the walk from the path.
 	StartAfterHint string
+
+	// StartAfterFile indicates that StartAfterHint is a file path. The file
+	// can already have been removed when a subsequent page is requested.
+	StartAfterFile bool
 }
 
 func WithStartAfterHint(startAfterHint string) func(*WalkOptions) {
 	return func(s *WalkOptions) {
 		s.StartAfterHint = startAfterHint
+	}
+}
+
+// WithStartAfterFile resumes a walk after a leaf even if that leaf is gone.
+func WithStartAfterFile(path string) func(*WalkOptions) {
+	return func(s *WalkOptions) {
+		s.StartAfterHint = path
+		s.StartAfterFile = true
 	}
 }
 

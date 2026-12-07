@@ -56,8 +56,16 @@ func (ms *ocischemaManifestHandler) Put(ctx context.Context, manifest distributi
 }
 
 func putManifest(ctx context.Context, blobStore *linkedBlobStore, references *referenceHandler, manifest distribution.Manifest, mediaType string, payload []byte) (digest.Digest, error) {
-	referrer, ok := manifest.(distribution.Referrer)
-	if references == nil || !ok || referrer.Subject() == nil {
+	var subject digest.Digest
+	var desc v1.Descriptor
+	if _, ok := manifest.(distribution.Referrer); references != nil && ok {
+		var err error
+		subject, desc, err = describeStoredReferrer(mediaType, payload)
+		if err != nil {
+			return "", err
+		}
+	}
+	if subject == "" {
 		revision, err := blobStore.Put(ctx, mediaType, payload)
 		if err != nil {
 			dcontext.GetLogger(ctx).Errorf("error putting payload into blobstore: %v", err)
@@ -66,17 +74,13 @@ func putManifest(ctx context.Context, blobStore *linkedBlobStore, references *re
 		return revision.Digest, nil
 	}
 
-	subject := referrer.Subject().Digest
-	if err := subject.Validate(); err != nil {
-		return "", err
-	}
 	revision, err := blobStore.put(ctx, mediaType, payload)
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error putting payload into blobstore: %v", err)
 		return "", err
 	}
 
-	desc := describeReferrer(referrer, revision.Digest, mediaType, len(payload))
+	desc.Digest = revision.Digest
 	if err := references.link(ctx, subject, desc); err != nil {
 		return "", err
 	}

@@ -10,7 +10,6 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -51,14 +50,6 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	var after digest.Digest
-	if last := query.Get("last"); last != "" {
-		after, err = digest.Parse(last)
-		if err != nil {
-			rh.Errors = append(rh.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(last))
-			return
-		}
-	}
 
 	manifests, err := rh.Repository.Manifests(rh)
 	if err != nil {
@@ -70,13 +61,13 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
-	descriptors, next, err := lister.Referrers(rh, rh.Repository.Tags(rh), dgst, artifactType, after, limit)
+	descriptors, next, err := lister.Referrers(rh, rh.Repository.Tags(rh), dgst, artifactType, query.Get("last"), limit)
 	if err != nil {
 		rh.addListingError(err)
 		return
 	}
 	if next != "" {
-		query.Set("last", next.String())
+		query.Set("last", next)
 		link := url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: query.Encode()}
 		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="next"`, link.String()))
 	}
@@ -100,7 +91,9 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("OCI-Filters-Applied", "artifactType")
 	}
 
-	if err := json.NewEncoder(w).Encode(index); err != nil {
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(index); err != nil {
 		rh.Errors = append(rh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 	}
 }
@@ -108,6 +101,10 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 func (rh *referrersHandler) addListingError(err error) {
 	if _, ok := errors.AsType[distribution.ErrRepositoryUnknown](err); ok {
 		rh.Errors = append(rh.Errors, errcode.ErrorCodeNameUnknown.WithDetail(rh.Repository.Named().Name()))
+	} else if errors.Is(err, distribution.ErrAccessDenied) {
+		rh.Errors = append(rh.Errors, errcode.ErrorCodeDenied)
+	} else if errors.Is(err, distribution.ErrInvalidReferrersCursor) {
+		rh.Errors = append(rh.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(err.Error()))
 	} else if errs, ok := errors.AsType[errcode.Errors](err); ok {
 		rh.Errors = append(rh.Errors, errs...)
 	} else if coded, ok := errors.AsType[errcode.Error](err); ok {

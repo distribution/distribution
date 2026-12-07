@@ -1584,9 +1584,9 @@ var routeDescriptors = []RouteDescriptor{
 							},
 							{
 								Name:        "last",
-								Type:        "digest",
-								Format:      "<digest>",
-								Description: "Continue after this referrer digest. Follow the Link header when present.",
+								Type:        "string",
+								Format:      "<cursor>",
+								Description: "Opaque cursor from the Link header when present.",
 							},
 						},
 						Successes: []ResponseDescriptor{

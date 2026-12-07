@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"mime"
 
@@ -42,11 +43,14 @@ type Referrer interface {
 	ReferrerAnnotations() map[string]string
 }
 
+// ErrInvalidReferrersCursor indicates a malformed discovery continuation.
+var ErrInvalidReferrersCursor = errors.New("invalid referrers cursor")
+
 // ReferrerLister is implemented by manifest services that support discovery.
-// after is the last digest from the previous page. A nonempty returned digest
-// identifies a continuation of the listing.
+// The cursor is opaque to callers. A nonempty returned cursor identifies a
+// continuation of the listing.
 type ReferrerLister interface {
-	Referrers(ctx context.Context, tags TagService, subject digest.Digest, artifactType string, after digest.Digest, limit int) ([]v1.Descriptor, digest.Digest, error)
+	Referrers(ctx context.Context, tags TagService, subject digest.Digest, artifactType string, cursor string, limit int) ([]v1.Descriptor, string, error)
 }
 
 // ManifestService describes operations on manifests.
@@ -88,12 +92,6 @@ func ManifestMediaTypes() (mediaTypes []string) {
 		}
 	}
 	return
-}
-
-// ManifestMediaTypeSupported returns true if the given mediaType is supported.
-func ManifestMediaTypeSupported(mediaType string) bool {
-	_, ok := mappings[mediaType]
-	return ok
 }
 
 // UnmarshalFunc implements manifest unmarshalling a given MediaType

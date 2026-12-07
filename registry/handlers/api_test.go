@@ -3776,8 +3776,7 @@ func TestManifestPutOCISubjectHeader(t *testing.T) {
 }
 
 func TestDockerManifestWithSubject(t *testing.T) {
-	// When a docker image manifest containing a "subject" field is uploaded
-	// then no referrer links are made for that invalid subject.
+	// Docker schema2 manifests do not register a subject.
 	testEnv := newTestEnv(t, true)
 	defer testEnv.Shutdown()
 
@@ -3828,12 +3827,14 @@ func TestDockerManifestWithSubject(t *testing.T) {
 	if err = json.Unmarshal(payload, &manifestFields); err != nil {
 		t.Fatalf("Failed to unmarshal base manifest: %s", err)
 	}
-	manifestFields["subject"] = distribution.Descriptor{
+	subject := distribution.Descriptor{
 		MediaType: schema2.MediaTypeManifest,
 		Digest:    "sha256:118011bef6c697f7107cc0d788664a0f8c7d0316ce8d17673634155f5ecdba39",
 		Size:      56,
 	}
-	rawManifest, _ := json.Marshal(manifestFields)
+	manifestFields["subject"] = subject
+	rawManifest, err := json.Marshal(manifestFields)
+	checkErr(t, err, "encoding Docker manifest with subject")
 	if err = manifest.UnmarshalJSON(rawManifest); err != nil {
 		t.Fatalf("Failed to re-build manifest: %s", err)
 	}
@@ -3851,14 +3852,12 @@ func TestDockerManifestWithSubject(t *testing.T) {
 	}
 	defer res.Body.Close()
 
-	// TODO(brackendawson): We should now try to get referrers for the subject
-	// (which should also eventually exist for that to work), but those APIs
-	// don't exist yet so for now just check the link was not made.
-	_, err = testEnv.app.driver.Stat(context.Background(), fmt.Sprintf("/docker/registry/v2/repositories/%s/_manifests/revisions/sha256/%s/_referrers",
-		repo.Name(), res.Header.Get("Docker-Content-Digest")))
-	var expectedErr storagedriver.InvalidPathError
-	if !errors.As(err, &expectedErr) {
-		t.Fatalf("Should have got invalid path error for referrer directory: %s", err)
+	if got := res.Header.Get("OCI-Subject"); got != "" {
+		t.Errorf("Docker manifest returned OCI-Subject %q", got)
+	}
+	endpoint := testEnv.server.URL + "/v2/" + repo.Name() + "/referrers/" + subject.Digest.String()
+	if got := getReferrersTestIndex(t, endpoint).Manifests; len(got) != 0 {
+		t.Errorf("Docker manifest registered a subject: %+v", got)
 	}
 }
 

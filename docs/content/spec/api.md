@@ -4963,7 +4963,7 @@ List referrers for a given manifest digest, per OCI Distribution Spec v1.1.
 Return an index of manifests that have the specified subject digest.
 
 ```none
-GET /v2/<name>/referrers/<digest>?artifactType=<artifact type>&n=<integer>&last=<digest>
+GET /v2/<name>/referrers/<digest>?artifactType=<artifact type>&n=<integer>&last=<cursor>
 Host: <registry host>
 Authorization: <scheme> <token>
 ```
@@ -4978,7 +4978,7 @@ The following parameters should be specified on the request:
 |`digest`|path|Digest of the subject manifest.|
 |`artifactType`|query|Return only referrers with this artifact type.|
 |`n`|query|Maximum number of descriptors on a page, from 1 to 100. Defaults to 100.|
-|`last`|query|Continue after this referrer digest. Follow the Link header when present.|
+|`last`|query|Opaque cursor from the Link header when present.|
 
 ###### On Success: OK
 

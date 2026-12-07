@@ -43,6 +43,10 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	deleteLayerSet := make(map[string][]digest.Digest)
 	manifestArr := make([]ManifestDel, 0)
 	var repos []string
+	// Revisions are retained by global blob digest. Keep the native edges
+	// of every repository that has a retained subject revision.
+	referrerMarks := make(map[digest.Digest][]func() error)
+	var markedSubjects []digest.Digest
 	err := repositoryEnumerator.Enumerate(ctx, func(repoName string) error {
 		repos = append(repos, repoName)
 		if !opts.Quiet {
@@ -89,35 +93,21 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			}
 		}
 
-		var nativeRefs map[digest.Digest][]digest.Digest
 		var reachable map[digest.Digest]struct{}
 		if opts.RemoveUntagged {
 			reachable = make(map[digest.Digest]struct{})
-			nativeRefs = make(map[digest.Digest][]digest.Digest)
-			err := walkReferrerRecords(ctx, storageDriver, repoName, func(_ string, subject, referrer digest.Digest) error {
-				_, exists := manifestSet[referrer]
-				if manifestSet == nil {
-					var err error
-					exists, err = manifestService.Exists(ctx, referrer)
-					if err != nil {
-						return err
-					}
-				}
-				if exists {
-					nativeRefs[subject] = append(nativeRefs[subject], referrer)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
 		}
 
 		mark := func(dgst digest.Digest) bool {
 			_, marked := markSet[dgst]
-			markSet[dgst] = struct{}{}
-			if !marked && !opts.Quiet {
-				emit("%s: marking blob %s", repoName, dgst)
+			if !marked {
+				markSet[dgst] = struct{}{}
+				if opts.RemoveUntagged {
+					markedSubjects = append(markedSubjects, dgst)
+				}
+				if !opts.Quiet {
+					emit("%s: marking blob %s", repoName, dgst)
+				}
 			}
 			if reachable != nil {
 				_, seen := reachable[dgst]
@@ -125,6 +115,29 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 				return seen
 			}
 			return marked
+		}
+
+		markReachable := func(dgst digest.Digest) error {
+			if mark(dgst) && opts.RemoveUntagged {
+				return nil
+			}
+			return markManifestReferences(dgst, manifestService, manifestSet, ctx, mark)
+		}
+		if opts.RemoveUntagged {
+			edges, err := collectNativeReferrerEdges(ctx, storageDriver, repoName, manifestService, manifestSet)
+			if err != nil {
+				return err
+			}
+			for subject, referrers := range edges {
+				referrerMarks[subject] = append(referrerMarks[subject], func() error {
+					for _, referrer := range referrers {
+						if err := markReachable(referrer); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
 		}
 
 		markManifest := func(dgst digest.Digest) error {
@@ -146,10 +159,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 					return nil
 				}
 			}
-			if mark(dgst) && opts.RemoveUntagged {
-				return nil
-			}
-			return markManifestReferences(dgst, manifestService, manifestSet, nativeRefs, ctx, mark)
+			return markReachable(dgst)
 		}
 		for _, dgst := range manifests {
 			if err = markManifest(dgst); err != nil {
@@ -190,6 +200,14 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	})
 	if err != nil {
 		return fmt.Errorf("failed to mark: %v", err)
+	}
+
+	for i := 0; i < len(markedSubjects); i++ {
+		for _, markReferrers := range referrerMarks[markedSubjects[i]] {
+			if err := markReferrers(); err != nil {
+				return fmt.Errorf("failed to mark referrers of %s: %w", markedSubjects[i], err)
+			}
+		}
 	}
 
 	manifestArr = unmarkReferencedManifest(manifestArr, markSet, opts.Quiet)
@@ -255,6 +273,9 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 
 	for repo, dgsts := range deleteLayerSet {
 		for _, dgst := range dgsts {
+			if _, retained := markSet[dgst]; retained {
+				continue
+			}
 			if !opts.Quiet {
 				emit("%s: layer link eligible for deletion: %s", repo, dgst)
 			}
@@ -287,7 +308,7 @@ func unmarkReferencedManifest(manifestArr []ManifestDel, markSet map[digest.Dige
 }
 
 // markManifestReferences marks the manifest references
-func markManifestReferences(dgst digest.Digest, manifestService distribution.ManifestService, manifestSet map[digest.Digest]struct{}, nativeRefs map[digest.Digest][]digest.Digest, ctx context.Context, ingester func(digest.Digest) bool) error {
+func markManifestReferences(dgst digest.Digest, manifestService distribution.ManifestService, manifestSet map[digest.Digest]struct{}, ctx context.Context, ingester func(digest.Digest) bool) error {
 	manifest, err := manifestService.Get(ctx, dgst)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve manifest for digest %v: %v", dgst, err)
@@ -308,15 +329,8 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 			isManifest, _ = manifestService.Exists(ctx, descriptor.Digest)
 		}
 		if isManifest {
-			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, nativeRefs, ctx, ingester)
+			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, ctx, ingester)
 			if err != nil {
-				return err
-			}
-		}
-	}
-	for _, referrer := range nativeRefs[dgst] {
-		if !ingester(referrer) {
-			if err := markManifestReferences(referrer, manifestService, manifestSet, nativeRefs, ctx, ingester); err != nil {
 				return err
 			}
 		}

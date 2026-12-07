@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,76 +36,191 @@ func (r *referenceHandler) link(ctx context.Context, subject digest.Digest, desc
 	if err != nil {
 		return err
 	}
-	content, err := json.Marshal(desc)
+	content, err := encodeReferrerDescriptor(desc)
 	if err != nil {
 		return err
 	}
 	return r.putContent(ctx, key, content)
 }
 
-// Referrers lists a bounded page, ordered by digest. Legacy candidates are
-// verified against their manifests since fallback index metadata can be stale.
-func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagService, subject digest.Digest, artifactType string, after digest.Digest, limit int) ([]v1.Descriptor, digest.Digest, error) {
+const (
+	nativeCursor = "native."
+	legacyCursor = "legacy."
+	// Bound verification work even if all examined candidates are stale or
+	// fail the filter. A page can therefore be empty and still have a cursor.
+	referrerPageCandidates = 100
+)
+
+// Referrers streams native records first, then reads the legacy fallback index
+// for entries that have no native record.
+func (ms *manifestStore) Referrers(ctx context.Context, tags distribution.TagService, subject digest.Digest, artifactType, cursor string, limit int) ([]v1.Descriptor, string, error) {
 	if limit < 1 {
 		return nil, "", fmt.Errorf("referrers page size must be positive")
 	}
-	links, err := ms.references.links(ctx, subject, artifactType)
+	root, err := pathFor(subjectReferrersPathSpec{name: ms.references.name, subject: subject})
 	if err != nil {
 		return nil, "", err
+	}
+	prefix := root
+	if artifactType != "" {
+		prefix = path.Join(root, artifactTypeKey(artifactType))
+	}
+
+	var nativeAfter string
+	var legacyAfter digest.Digest
+	if key, ok := strings.CutPrefix(cursor, nativeCursor); ok {
+		bucket, record, split := strings.Cut(key, "/")
+		if !split || !validReferrerBucket(bucket) || strings.Contains(record, "/") {
+			return nil, "", distribution.ErrInvalidReferrersCursor
+		}
+		if _, valid := referrerKeyDigest(record); !valid {
+			return nil, "", distribution.ErrInvalidReferrersCursor
+		}
+		nativeAfter = path.Join(root, bucket, record)
+		if !strings.HasPrefix(nativeAfter, prefix+"/") {
+			return nil, "", distribution.ErrInvalidReferrersCursor
+		}
+	} else if after, ok := strings.CutPrefix(cursor, legacyCursor); ok {
+		legacyAfter, err = digest.Parse(after)
+		if err != nil {
+			return nil, "", distribution.ErrInvalidReferrersCursor
+		}
+	} else if cursor != "" {
+		return nil, "", distribution.ErrInvalidReferrersCursor
+	}
+
+	page := referrerPage{limit: min(limit, referrerPageCandidates), previous: cursor}
+	if legacyAfter == "" {
+		err := ms.blobStore.driver.Walk(ctx, prefix, func(file driver.FileInfo) error {
+			key := file.Path()
+			if page.next != "" {
+				return driver.ErrFilledBuffer
+			}
+			if file.IsDir() || key <= nativeAfter {
+				return nil
+			}
+			relative, underRoot := strings.CutPrefix(key, root+"/")
+			bucket, record, split := strings.Cut(relative, "/")
+			if !underRoot || !split || !validReferrerBucket(bucket) || strings.Contains(record, "/") {
+				return nil
+			}
+			dgst, ok := referrerKeyDigest(record)
+			if !ok {
+				return nil
+			}
+			desc, size, err := ms.referrerDescriptor(ctx, key, subject, dgst)
+			if err != nil {
+				return fmt.Errorf("reading referrer %s: %w", dgst, err)
+			}
+			position := nativeCursor + relative
+			if !page.add(desc, size, position) {
+				return driver.ErrFilledBuffer
+			}
+			return nil
+		}, driver.WithStartAfterFile(nativeAfter))
+		if err != nil && !isMissingPath(err) {
+			return nil, "", err
+		}
+		if page.next != "" {
+			return page.descriptors, page.next, nil
+		}
 	}
 
 	legacy, err := legacyReferrers(ctx, ms, tags, subject)
 	if err != nil {
 		return nil, "", err
 	}
+	digests := make([]digest.Digest, 0, len(legacy))
 	for _, desc := range legacy {
-		if _, indexed := links[desc.Digest]; !indexed && desc.Digest.Validate() == nil {
-			links[desc.Digest] = ""
-		}
-	}
-
-	digests := make([]digest.Digest, 0, len(links))
-	for dgst := range links {
-		if dgst > after {
-			digests = append(digests, dgst)
+		if desc.Digest > legacyAfter && desc.Digest.Validate() == nil {
+			digests = append(digests, desc.Digest)
 		}
 	}
 	slices.Sort(digests)
-
-	result := make([]v1.Descriptor, 0, min(limit, len(digests)))
-	var bytes int
-	for _, dgst := range digests {
-		desc, size, err := ms.referrerDescriptor(ctx, links[dgst], subject, dgst)
+	for _, dgst := range slices.Compact(digests) {
+		desc, size, err := ms.referrerDescriptor(ctx, "", subject, dgst)
 		if err != nil {
-			return nil, "", fmt.Errorf("reading referrer %s: %w", dgst, err)
+			return nil, "", fmt.Errorf("reading legacy referrer %s: %w", dgst, err)
 		}
-		if desc.Digest == "" || (artifactType != "" && desc.ArtifactType != artifactType) {
-			continue
+		if desc.Digest != "" {
+			if artifactType != "" && desc.ArtifactType != artifactType {
+				desc = v1.Descriptor{}
+			} else {
+				key, err := pathFor(subjectReferrerLinkPathSpec{
+					name: ms.references.name, subject: subject, referrer: dgst, mediaType: desc.ArtifactType,
+				})
+				if err != nil {
+					return nil, "", err
+				}
+				if _, err := ms.blobStore.driver.Stat(ctx, key); err == nil {
+					desc = v1.Descriptor{}
+				} else if !isMissingPath(err) {
+					return nil, "", err
+				}
+			}
 		}
-		if len(result) > 0 && (len(result) == limit || bytes+size > referrerPageBytes) {
-			return result, result[len(result)-1].Digest, nil
+		if !page.add(desc, size, legacyCursor+dgst.String()) {
+			break
 		}
-		bytes += size
-		result = append(result, desc)
 	}
-	return result, "", nil
+	return page.descriptors, page.next, nil
+}
+
+type referrerPage struct {
+	descriptors []v1.Descriptor
+	previous    string
+	next        string
+	bytes       int
+	candidates  int
+	limit       int
+}
+
+func (p *referrerPage) add(desc v1.Descriptor, size int, position string) bool {
+	if p.candidates == referrerPageCandidates ||
+		(desc.Digest != "" && len(p.descriptors) > 0 && (len(p.descriptors) == p.limit || p.bytes+size > referrerPageBytes)) {
+		p.next = p.previous
+		return false
+	}
+	p.candidates++
+	p.previous = position
+	if desc.Digest != "" {
+		p.bytes += size
+		p.descriptors = append(p.descriptors, desc)
+	}
+	return true
+}
+
+func validReferrerBucket(name string) bool {
+	if len(name) != 64 || name != strings.ToLower(name) {
+		return false
+	}
+	_, err := hex.DecodeString(name)
+	return err == nil
+}
+
+func (ms *manifestStore) revisionPublished(ctx context.Context, dgst digest.Digest) (bool, error) {
+	// The subsequent manifest operation checks the revision on a cache miss.
+	// A populated cache by itself cannot protect against a removed revision.
+	if ms.repository.descriptorCache == nil && ms.repository.registry.blobDescriptorServiceFactory == nil {
+		return true, nil
+	}
+	revision, err := manifestRevisionLinkPath(ms.repository.Named().Name(), dgst)
+	if err != nil {
+		return false, err
+	}
+	_, err = ms.blobStore.driver.Stat(ctx, revision)
+	if isMissingPath(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (ms *manifestStore) referrerDescriptor(ctx context.Context, key string, subject, dgst digest.Digest) (v1.Descriptor, int, error) {
+	published, err := ms.revisionPublished(ctx, dgst)
+	if err != nil || !published {
+		return v1.Descriptor{}, 0, err
+	}
 	if key != "" {
-		// GC may remove a revision while a descriptor remains cached.
-		if ms.repository.descriptorCache != nil || ms.repository.registry.blobDescriptorServiceFactory != nil {
-			revision, err := manifestRevisionLinkPath(ms.repository.Named().Name(), dgst)
-			if err != nil {
-				return v1.Descriptor{}, 0, err
-			}
-			if _, err := ms.blobStore.driver.Stat(ctx, revision); err != nil {
-				if isMissingPath(err) {
-					return v1.Descriptor{}, 0, nil
-				}
-				return v1.Descriptor{}, 0, err
-			}
-		}
 		exists, err := ms.Exists(ctx, dgst)
 		if err != nil || !exists {
 			return v1.Descriptor{}, 0, err
@@ -141,8 +258,46 @@ func (ms *manifestStore) referrerDescriptor(ctx context.Context, key string, sub
 		return v1.Descriptor{}, 0, err
 	}
 	desc := describeReferrer(referrer, dgst, mediaType, len(payload))
-	content, err := json.Marshal(desc)
+	content, err := encodeReferrerDescriptor(desc)
 	return desc, len(content), err
+}
+
+func encodeReferrerDescriptor(desc v1.Descriptor) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	err := encoder.Encode(desc)
+	return buf.Bytes(), err
+}
+
+// describeStoredReferrer uses the bytes that determine the manifest digest.
+func describeStoredReferrer(mediaType string, payload []byte) (digest.Digest, v1.Descriptor, error) {
+	var raw struct {
+		Subject      json.RawMessage   `json:"subject"`
+		ArtifactType json.RawMessage   `json:"artifactType"`
+		Annotations  map[string]string `json:"annotations"`
+		Config       struct {
+			MediaType string `json:"mediaType"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(payload, &raw); err != nil {
+		return "", v1.Descriptor{}, err
+	}
+	var subject *v1.Descriptor
+	if err := json.Unmarshal(raw.Subject, &subject); err != nil || subject == nil {
+		return "", v1.Descriptor{}, nil
+	}
+	if err := subject.Digest.Validate(); err != nil {
+		return "", v1.Descriptor{}, err
+	}
+	var artifactType string
+	_ = json.Unmarshal(raw.ArtifactType, &artifactType)
+	if artifactType == "" && mediaType == v1.MediaTypeImageManifest {
+		artifactType = raw.Config.MediaType
+	}
+	return subject.Digest, v1.Descriptor{
+		MediaType: mediaType, Size: int64(len(payload)), ArtifactType: artifactType, Annotations: raw.Annotations,
+	}, nil
 }
 
 func describeReferrer(referrer distribution.Referrer, dgst digest.Digest, mediaType string, size int) v1.Descriptor {
@@ -152,7 +307,7 @@ func describeReferrer(referrer distribution.Referrer, dgst digest.Digest, mediaT
 	}
 }
 
-func legacyReferrers(ctx context.Context, manifests distribution.ManifestService, tags distribution.TagService, subject digest.Digest) ([]v1.Descriptor, error) {
+func legacyReferrers(ctx context.Context, manifests *manifestStore, tags distribution.TagService, subject digest.Digest) ([]v1.Descriptor, error) {
 	encoded := subject.Encoded()
 	tag := subject.Algorithm().String() + "-" + encoded[:min(len(encoded), 64)]
 	descriptor, err := tags.Get(ctx, tag)
@@ -161,6 +316,10 @@ func legacyReferrers(ctx context.Context, manifests distribution.ManifestService
 			return nil, nil
 		}
 		return nil, fmt.Errorf("looking up fallback referrers tag %s: %w", tag, err)
+	}
+	published, err := manifests.revisionPublished(ctx, descriptor.Digest)
+	if err != nil || !published {
+		return nil, err
 	}
 	manifest, err := manifests.Get(ctx, descriptor.Digest)
 	if err != nil {
@@ -174,41 +333,6 @@ func legacyReferrers(ctx context.Context, manifests distribution.ManifestService
 		return nil, nil
 	}
 	return index.Manifests, nil
-}
-
-func (r *referenceHandler) links(ctx context.Context, subject digest.Digest, artifactType string) (map[digest.Digest]string, error) {
-	root, err := pathFor(subjectReferrersPathSpec{name: r.name, subject: subject})
-	if err != nil {
-		return nil, err
-	}
-	buckets := []string{path.Join(root, artifactTypeKey(artifactType))}
-	if artifactType == "" {
-		buckets, err = listReferrers(ctx, r.driver, root)
-		if err != nil {
-			return nil, err
-		}
-	}
-	links := make(map[digest.Digest]string)
-	for _, bucket := range buckets {
-		keys, err := listReferrers(ctx, r.driver, bucket)
-		if err != nil {
-			return nil, err
-		}
-		for _, key := range keys {
-			if dgst, ok := referrerKeyDigest(key); ok {
-				links[dgst] = key
-			}
-		}
-	}
-	return links, nil
-}
-
-func listReferrers(ctx context.Context, d driver.StorageDriver, prefix string) ([]string, error) {
-	keys, err := d.List(ctx, prefix)
-	if isMissingPath(err) {
-		return nil, nil
-	}
-	return keys, err
 }
 
 func referrerKeyDigest(key string) (digest.Digest, bool) {
@@ -248,4 +372,55 @@ func walkReferrerRecords(ctx context.Context, d driver.StorageDriver, name strin
 		return nil
 	}
 	return err
+}
+
+func collectNativeReferrerEdges(ctx context.Context, d driver.StorageDriver, name string, manifests distribution.ManifestService, revisions map[digest.Digest]struct{}) (map[digest.Digest][]digest.Digest, error) {
+	edges := make(map[digest.Digest][]digest.Digest)
+	aliases := make(map[digest.Digest]digest.Digest)
+	err := walkReferrerRecords(ctx, d, name, func(_ string, subject, referrer digest.Digest) error {
+		if _, exists := revisions[referrer]; !exists {
+			if revisions != nil {
+				return nil
+			}
+			exists, err := manifests.Exists(ctx, referrer)
+			if err != nil || !exists {
+				return err
+			}
+		}
+		if subject.Algorithm() != digest.Canonical {
+			canonical, found := aliases[subject]
+			if !found {
+				manifest, err := manifests.Get(ctx, subject)
+				if _, missing := errors.AsType[distribution.ErrManifestUnknownRevision](err); missing {
+					aliases[subject] = ""
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				_, payload, err := manifest.Payload()
+				if err != nil {
+					return err
+				}
+				canonical = digest.FromBytes(payload)
+				aliases[subject] = canonical
+			}
+			subject = canonical
+		}
+		if subject == "" {
+			return nil
+		}
+		if _, exists := revisions[subject]; !exists {
+			if revisions != nil {
+				return nil
+			}
+			exists, err := manifests.Exists(ctx, subject)
+			if err != nil || !exists {
+				return err
+			}
+		}
+		edges[subject] = append(edges[subject], referrer)
+		return nil
+	})
+	return edges, err
 }
