@@ -1,12 +1,15 @@
 package token
 
 import (
+	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -360,5 +363,101 @@ func TestJWKSRefreshKeepsOldKeysOnError(t *testing.T) {
 
 	if !hasOriginal {
 		t.Fatalf("expected original key to be preserved after failed refresh, got: %v", ac2.trustedKeys)
+	}
+}
+
+func TestCheckOptionsJWKSRefreshIntervalInvalid(t *testing.T) {
+	base := func(v any) map[string]any {
+		return map[string]any{
+			"realm":               "https://auth.example.com/token/",
+			"issuer":              "test-issuer.example.com",
+			"service":             "test-service.example.com",
+			"jwks":                "/some/jwks.json",
+			"jwksrefreshinterval": v,
+		}
+	}
+	for name, v := range map[string]any{
+		"non-string": 3600,
+		"bad":        "soon",
+		"negative":   "-1m",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := checkOptions(base(v)); err == nil {
+				t.Fatalf("expected error for jwksrefreshinterval %v", v)
+			}
+		})
+	}
+}
+
+// Keys derived from rootcertbundle must survive a JWKS refresh, while keys
+// removed from the JWKS must be dropped.
+func TestJWKSRefreshKeepsRootKeys(t *testing.T) {
+	old := jwkFetcher
+	t.Cleanup(func() { jwkFetcher = old })
+
+	var jwks jose.JSONWebKeySet
+	jwkFetcher = func(string) (*jose.JSONWebKeySet, error) { return &jwks, nil }
+	jwks.Keys = []jose.JSONWebKey{{Key: []byte("secret"), KeyID: "old-key"}}
+
+	rootKey := crypto.PublicKey("root-key-material")
+	ac := &accessController{
+		jwksSource:         "x",
+		rootKeys:           map[string]crypto.PublicKey{"root-thumbprint": rootKey},
+		trustedKeys:        map[string]crypto.PublicKey{"root-thumbprint": rootKey, "old-key": nil},
+		minRefreshInterval: time.Minute,
+	}
+
+	jwks.Keys = []jose.JSONWebKey{{Key: []byte("secret"), KeyID: "new-key"}}
+	if err := ac.refreshKeys(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ac.trustedKeys["root-thumbprint"]; !ok {
+		t.Fatal("root cert key was dropped by refresh")
+	}
+	if _, ok := ac.trustedKeys["new-key"]; !ok {
+		t.Fatal("new JWKS key missing after refresh")
+	}
+	if _, ok := ac.trustedKeys["old-key"]; ok {
+		t.Fatal("key removed from JWKS is still trusted")
+	}
+}
+
+// Unknown key IDs must not trigger more than one fetch per minRefreshInterval,
+// and concurrent callers must share a single fetch.
+func TestOnDemandRefreshRateLimited(t *testing.T) {
+	old := jwkFetcher
+	t.Cleanup(func() { jwkFetcher = old })
+
+	var calls atomic.Int32
+	jwkFetcher = func(string) (*jose.JSONWebKeySet, error) {
+		calls.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		return &jose.JSONWebKeySet{}, nil
+	}
+
+	ac := &accessController{
+		jwksSource:         "x",
+		trustedKeys:        map[string]crypto.PublicKey{},
+		minRefreshInterval: time.Hour,
+	}
+	// Last fetch was long ago: the first burst may refresh once.
+	ac.lastRefresh = time.Now().Add(-2 * time.Hour)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); ac.refreshOnUnknownKey() }()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected 1 fetch for concurrent burst, got %d", got)
+	}
+
+	// A subsequent unknown key ID within the interval must not fetch again.
+	if ac.refreshOnUnknownKey() {
+		t.Fatal("expected refresh to be rate limited")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected still 1 fetch, got %d", got)
 	}
 }
