@@ -18,7 +18,7 @@ type manifestListHandler struct {
 	blobStore            *linkedBlobStore
 	ctx                  context.Context
 	validateImageIndexes validateImageIndexes
-	references           ReferenceService
+	references           *referenceHandler
 }
 
 var _ ManifestHandler = &manifestListHandler{}

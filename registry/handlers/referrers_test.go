@@ -81,10 +81,11 @@ func TestReferrersAPI(t *testing.T) {
 func TestReferrersRepositoryMiddleware(t *testing.T) {
 	checkErr(t, registerReferrersReadMiddleware(), "registering repository middleware")
 	reads := 0
+	denyTagLookup := false
 	app := NewApp(t.Context(), &configuration.Configuration{
 		Storage: configuration.Storage{"inmemory": nil},
 		Middleware: map[string][]configuration.Middleware{
-			"repository": {{Name: referrersReadMiddlewareName, Options: configuration.Parameters{"reads": &reads}}},
+			"repository": {{Name: referrersReadMiddlewareName, Options: configuration.Parameters{"reads": &reads, "denyTagLookup": &denyTagLookup}}},
 		},
 	})
 	defer app.Shutdown()
@@ -131,24 +132,54 @@ func TestReferrersRepositoryMiddleware(t *testing.T) {
 	if event := (<-sink.C).(notifications.Event); event.Action != notifications.EventActionPull {
 		t.Errorf("manifest notification action = %q, want pull", event.Action)
 	}
+
+	put := httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/v2/"+name.Name()+"/manifests/"+referrer.String(), bytes.NewReader(payload))
+	req.Header.Set("Content-Type", v1.MediaTypeImageIndex)
+	app.ServeHTTP(put, req)
+	if put.Code != http.StatusCreated || put.Header().Get("OCI-Subject") != subject.String() {
+		t.Errorf("manifest push = %d, OCI-Subject = %q, want 201 and %s", put.Code, put.Header().Get("OCI-Subject"), subject)
+	}
+
+	denyTagLookup = true
+	denied := httptest.NewRecorder()
+	app.ServeHTTP(denied, httptest.NewRequest(http.MethodGet, "/v2/"+name.Name()+"/referrers/"+subject.String(), nil))
+	if denied.Code != http.StatusForbidden {
+		t.Errorf("listing with denied fallback lookup = %d, want %d", denied.Code, http.StatusForbidden)
+	}
 }
 
 const referrersReadMiddlewareName = "referrersreadtest"
 
 var registerReferrersReadMiddleware = sync.OnceValue(func() error {
 	return repositorymiddleware.Register(referrersReadMiddlewareName, func(_ context.Context, repo distribution.Repository, options map[string]any) (distribution.Repository, error) {
-		return referrersReadMiddleware{Repository: repo, reads: options["reads"].(*int)}, nil
+		return referrersReadMiddleware{Repository: repo, reads: options["reads"].(*int), denyTagLookup: options["denyTagLookup"].(*bool)}, nil
 	})
 })
 
 type referrersReadMiddleware struct {
 	distribution.Repository
-	reads *int
+	reads         *int
+	denyTagLookup *bool
 }
 
 func (r referrersReadMiddleware) Manifests(ctx context.Context, options ...distribution.ManifestServiceOption) (distribution.ManifestService, error) {
 	(*r.reads)++
 	return r.Repository.Manifests(ctx, options...)
+}
+
+func (r referrersReadMiddleware) Tags(ctx context.Context) distribution.TagService {
+	tags := r.Repository.Tags(ctx)
+	if *r.denyTagLookup {
+		return deniedReferrersTags{TagService: tags}
+	}
+	return tags
+}
+
+type deniedReferrersTags struct{ distribution.TagService }
+
+func (deniedReferrersTags) Get(context.Context, string) (v1.Descriptor, error) {
+	return v1.Descriptor{}, errcode.ErrorCodeDenied.WithDetail("tag lookup denied by repository middleware")
 }
 
 func TestReferrersConcurrentPushes(t *testing.T) {
@@ -365,9 +396,8 @@ func TestFailedReferrerLinkLeavesManifestUnreachable(t *testing.T) {
 				t.Fatalf("putting manifest: %v", err)
 			}
 			defer response.Body.Close()
-			if response.StatusCode == http.StatusCreated {
-				t.Fatal("failed referrer link returned 201 Created")
-			}
+			checkResponse(t, "publishing with a failed reverse write", response, http.StatusInternalServerError)
+			checkBodyHasErrorCodes(t, "publishing with a failed reverse write", response, errcode.ErrorCodeUnknown)
 
 			req, err = http.NewRequest(http.MethodGet, manifestURL, nil)
 			if err != nil {
@@ -521,15 +551,20 @@ func TestReferrersLegacyTagUpgrade(t *testing.T) {
 				dgst, mediaType, body := referrerArtifactPayload(t, subject, artifactType, annotation)
 				return putReferrersTestManifest(t, prefix, dgst.String(), mediaType, json.RawMessage(body))
 			}
-			legacy := push(subject, legacyType, "legacy")
+			// Seed a manifest with a fallback tag but no native reverse record.
+			repository, err := env.app.registry.Repository(t.Context(), repo)
+			checkErr(t, err, "opening legacy repository")
+			manifests, err := repository.Manifests(t.Context(), storage.SkipReferrerIndexing())
+			checkErr(t, err, "opening legacy manifest store")
+			legacy, mediaType, body := referrerArtifactPayload(t, subject, legacyType, "legacy")
+			manifest, _, err := distribution.UnmarshalManifest(mediaType, body)
+			checkErr(t, err, "decoding legacy manifest")
+			_, err = manifests.Put(t.Context(), manifest)
+			checkErr(t, err, "seeding legacy manifest")
 			native := push(subject, nativeType, "native")
 			wrongSubject := push(digest.FromString("other subject"), legacyType, "wrong subject")
 			deleted := push(subject, legacyType, "later deleted")
 
-			// Older registries stored the manifest and the client-maintained tag without a reverse link.
-			link := fmt.Sprintf("/docker/registry/v2/repositories/%s/_manifests/revisions/%s/%s/_referrers/_%s/sha256/%s/link",
-				repo.Name(), subject.Algorithm(), subject.Encoded(), url.QueryEscape(legacyType), legacy.Encoded())
-			checkErr(t, env.app.driver.Delete(t.Context(), link), "removing native link from legacy fixture")
 			index := ocischema.ImageIndex{
 				Versioned: specs.Versioned{SchemaVersion: 2},
 				MediaType: v1.MediaTypeImageIndex,
@@ -716,4 +751,81 @@ func newReferrerLinkFailureTestEnv(t *testing.T) *testEnv {
 	config.HTTP.Headers = headerConfig
 
 	return newTestEnvWithConfig(t, &config)
+}
+
+func TestReferrersFilesystemKeysAndPagination(t *testing.T) {
+	env := newFilesystemTestEnv(t, true)
+	t.Cleanup(env.Shutdown)
+	repo, err := reference.WithName("test/referrer-pages")
+	checkErr(t, err, "creating repository name")
+	pushScratch(t, env, repo)
+
+	subject := digest.FromString("subject")
+	repoURL := env.server.URL + "/v2/" + repo.Name()
+	endpoint := repoURL + "/referrers/" + subject.String()
+	types := []string{"application/vnd.Example", "application/vnd.example", "application/vnd.example." + strings.Repeat("!", 90)}
+	expected := make(map[digest.Digest]bool, len(types))
+	for _, artifactType := range types {
+		dgst, mediaType, payload := referrerArtifactPayload(t, subject, artifactType, "artifact")
+		putReferrersTestManifest(t, repoURL, dgst.String(), mediaType, json.RawMessage(payload))
+		expected[dgst] = true
+	}
+	for _, artifactType := range types {
+		page := getReferrersTestIndex(t, endpoint+"?artifactType="+url.QueryEscape(artifactType))
+		if len(page.Manifests) != 1 || page.Manifests[0].ArtifactType != artifactType {
+			t.Fatalf("filter %q returned %+v", artifactType, page.Manifests)
+		}
+	}
+
+	next := endpoint + "?n=1"
+	for range types {
+		resp, err := http.Get(next)
+		checkErr(t, err, "fetching referrers page")
+		checkResponse(t, "fetching referrers page", resp, http.StatusOK)
+		var page v1.Index
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		checkErr(t, err, "decoding referrers page")
+		if len(page.Manifests) != 1 || !expected[page.Manifests[0].Digest] {
+			t.Fatalf("unexpected page contents: %+v", page.Manifests)
+		}
+		delete(expected, page.Manifests[0].Digest)
+		link := resp.Header.Get("Link")
+		if len(expected) == 0 {
+			if link != "" {
+				t.Fatalf("last page returned Link %q", link)
+			}
+			break
+		}
+		ref, ok := strings.CutSuffix(strings.TrimPrefix(link, "<"), `>; rel="next"`)
+		if !ok || !strings.HasPrefix(ref, "/v2/") {
+			t.Fatalf("invalid continuation link %q", link)
+		}
+		next = env.server.URL + ref
+	}
+}
+
+func TestInvalidSubjectDigestOnUpload(t *testing.T) {
+	env := newTestEnv(t, false)
+	t.Cleanup(env.Shutdown)
+	repo, err := reference.WithName("test/invalid-subject")
+	checkErr(t, err, "creating repository name")
+	pushScratch(t, env, repo)
+	subject := &v1.Descriptor{MediaType: v1.MediaTypeImageManifest, Digest: "sha256:abcd"}
+	for mediaType, manifest := range map[string]any{
+		v1.MediaTypeImageManifest: ocischema.Manifest{
+			Versioned: specs.Versioned{SchemaVersion: 2}, Config: emptyJSONDescriptor,
+			ArtifactType: "application/vnd.example.artifact", Subject: subject,
+		},
+		v1.MediaTypeImageIndex: ocischema.ImageIndex{
+			Versioned: specs.Versioned{SchemaVersion: 2}, Manifests: []v1.Descriptor{}, Subject: subject,
+		},
+	} {
+		t.Run(mediaType, func(t *testing.T) {
+			reply := putManifest(t, "uploading invalid subject", env.server.URL+"/v2/"+repo.Name()+"/manifests/invalid", mediaType, manifest)
+			defer reply.Body.Close()
+			checkResponse(t, "uploading invalid subject", reply, http.StatusBadRequest)
+			checkBodyHasErrorCodes(t, "uploading invalid subject", reply, errcode.ErrorCodeManifestInvalid)
+		})
+	}
 }

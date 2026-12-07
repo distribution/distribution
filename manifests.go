@@ -37,6 +37,16 @@ type Referrer interface {
 	// Type returns the type of the referrer if there is one, otherwise it
 	// returns empty string
 	Type() string
+
+	// ReferrerAnnotations returns the manifest annotations for its descriptor.
+	ReferrerAnnotations() map[string]string
+}
+
+// ReferrerLister is implemented by manifest services that support discovery.
+// after is the last digest from the previous page. A nonempty returned digest
+// identifies a continuation of the listing.
+type ReferrerLister interface {
+	Referrers(ctx context.Context, tags TagService, subject digest.Digest, artifactType string, after digest.Digest, limit int) ([]v1.Descriptor, digest.Digest, error)
 }
 
 // ManifestService describes operations on manifests.

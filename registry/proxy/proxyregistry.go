@@ -183,7 +183,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 	if err != nil {
 		return nil, err
 	}
-	localManifests, err := localRepo.Manifests(ctx, storage.SkipLayerVerification())
+	localManifests, err := localRepo.Manifests(ctx, storage.SkipLayerVerification(), storage.SkipReferrerIndexing())
 	if err != nil {
 		return nil, err
 	}

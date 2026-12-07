@@ -2,7 +2,6 @@ package storage
 
 import (
 	"fmt"
-	"net/url"
 	"path"
 	"strings"
 
@@ -118,7 +117,7 @@ const (
 //
 //	Artifacts:
 //
-//	subjectReferrerPathSpec         <root>/v2/repositories/<name>/_manifests/revisions/<algorithm>/<subject hex digest>/_referrers/_<artifactType>/<algorithm>/<referrer hex digest>/link
+//	subjectReferrerPathSpec         <root>/v2/repositories/<name>/_manifests/_referrers/<subject algorithm>/<subject hex digest>/<artifact type hash>/<referrer algorithm>_<referrer hex digest>
 //
 // For more information on the semantic meaning of each path and their
 // contents, please see the path spec documentation.
@@ -256,19 +255,28 @@ func pathFor(spec pathSpec) (string, error) {
 		return path.Join(append(repoPrefix, v.name, "_uploads", v.id, "hashstates", string(v.alg), offset)...), nil
 	case repositoriesRootPathSpec:
 		return path.Join(repoPrefix...), nil
-	case subjectReferrerLinkPathSpec:
-		manifestPath, err := pathFor(manifestRevisionPathSpec{name: v.name, revision: v.subject})
+	case referrersRootPathSpec:
+		return path.Join(append(repoPrefix, v.name, "_manifests", referrersDirectory)...), nil
+	case subjectReferrersPathSpec:
+		root, err := pathFor(referrersRootPathSpec{name: v.name})
 		if err != nil {
 			return "", err
 		}
-
-		artifactType := "_" + url.QueryEscape(v.mediaType)
+		components, err := digestPathComponents(v.subject, false)
+		if err != nil {
+			return "", err
+		}
+		return path.Join(root, path.Join(components...)), nil
+	case subjectReferrerLinkPathSpec:
+		root, err := pathFor(subjectReferrersPathSpec{name: v.name, subject: v.subject})
+		if err != nil {
+			return "", err
+		}
 		components, err := digestPathComponents(v.referrer, false)
 		if err != nil {
 			return "", err
 		}
-
-		return path.Join(manifestPath, referrersDirectory, artifactType, path.Join(components...), "link"), nil
+		return path.Join(root, artifactTypeKey(v.mediaType), strings.Join(components, "_")), nil
 	default:
 		// TODO(sday): This is an internal error. Ensure it doesn't escape (panic?).
 		return "", fmt.Errorf("unknown path spec: %#v", v)
@@ -469,8 +477,18 @@ type repositoriesRootPathSpec struct{}
 
 func (repositoriesRootPathSpec) pathSpec() {}
 
-// subjectReferrerLinkPathSpec returns the describes the link of a subject to
-// its referrers
+type referrersRootPathSpec struct{ name string }
+
+func (referrersRootPathSpec) pathSpec() {}
+
+type subjectReferrersPathSpec struct {
+	name    string
+	subject digest.Digest
+}
+
+func (subjectReferrersPathSpec) pathSpec() {}
+
+// subjectReferrerLinkPathSpec identifies an immutable referrer descriptor.
 type subjectReferrerLinkPathSpec struct {
 	name      string
 	referrer  digest.Digest

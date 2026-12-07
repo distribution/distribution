@@ -2,11 +2,15 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
-	"github.com/distribution/distribution/v3/registry/storage"
+	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -37,22 +41,44 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Get the artifact type filter if provided.
-	artifactType := r.URL.Query().Get("artifactType")
-
-	refService := storage.NewReferenceEnumerator(rh.App.driver, rh.Repository)
-
-	descriptors, err := refService.Referrers(rh, dgst, artifactType)
-	if err != nil {
-		switch err := err.(type) {
-		case distribution.ErrRepositoryUnknown:
-			rh.Errors = append(rh.Errors, errcode.ErrorCodeNameUnknown.WithDetail(map[string]string{"name": rh.Repository.Named().Name()}))
-		case errcode.Error:
-			rh.Errors = append(rh.Errors, err)
-		default:
-			rh.Errors = append(rh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+	query := r.URL.Query()
+	artifactType := query.Get("artifactType")
+	limit := 100
+	if n := query.Get("n"); n != "" {
+		limit, err = strconv.Atoi(n)
+		if err != nil || limit < 1 || limit > 100 {
+			rh.Errors = append(rh.Errors, errcode.ErrorCodePaginationNumberInvalid.WithDetail(n))
+			return
 		}
+	}
+	var after digest.Digest
+	if last := query.Get("last"); last != "" {
+		after, err = digest.Parse(last)
+		if err != nil {
+			rh.Errors = append(rh.Errors, errcode.ErrorCodeDigestInvalid.WithDetail(last))
+			return
+		}
+	}
+
+	manifests, err := rh.Repository.Manifests(rh)
+	if err != nil {
+		rh.addListingError(err)
 		return
+	}
+	lister, ok := manifests.(distribution.ReferrerLister)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	descriptors, next, err := lister.Referrers(rh, rh.Repository.Tags(rh), dgst, artifactType, after, limit)
+	if err != nil {
+		rh.addListingError(err)
+		return
+	}
+	if next != "" {
+		query.Set("last", next.String())
+		link := url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: query.Encode()}
+		w.Header().Set("Link", fmt.Sprintf(`<%s>; rel="next"`, link.String()))
 	}
 
 	// Ensure we return an empty array, not null.
@@ -76,5 +102,17 @@ func (rh *referrersHandler) GetReferrers(w http.ResponseWriter, r *http.Request)
 
 	if err := json.NewEncoder(w).Encode(index); err != nil {
 		rh.Errors = append(rh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+	}
+}
+
+func (rh *referrersHandler) addListingError(err error) {
+	if _, ok := errors.AsType[distribution.ErrRepositoryUnknown](err); ok {
+		rh.Errors = append(rh.Errors, errcode.ErrorCodeNameUnknown.WithDetail(rh.Repository.Named().Name()))
+	} else if errs, ok := errors.AsType[errcode.Errors](err); ok {
+		rh.Errors = append(rh.Errors, errs...)
+	} else if coded, ok := errors.AsType[errcode.Error](err); ok {
+		rh.Errors = append(rh.Errors, coded)
+	} else {
+		rh.Errors = append(rh.Errors, errcode.ErrorCodeUnknown.WithDetail(err.Error()))
 	}
 }

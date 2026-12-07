@@ -290,8 +290,8 @@ func (repo *repository) Manifests(ctx context.Context, options ...distribution.M
 	}
 
 	references := &referenceHandler{
-		blobStore:  repo.blobStore,
-		repository: repo,
+		blobStore: repo.blobStore,
+		name:      repo.Named().Name(),
 	}
 
 	manifestListHandler := &manifestListHandler{
@@ -303,6 +303,7 @@ func (repo *repository) Manifests(ctx context.Context, options ...distribution.M
 	}
 
 	ms := &manifestStore{
+		references: references,
 		ctx:        ctx,
 		repository: repo,
 		blobStore:  blobStore,

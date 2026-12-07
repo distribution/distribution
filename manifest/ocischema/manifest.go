@@ -114,7 +114,12 @@ func (m *DeserializedManifest) UnmarshalJSON(b []byte) error {
 
 	// Unmarshal canonical JSON into Manifest object
 	var mfst Manifest
-	if err := json.Unmarshal(m.canonical, &mfst); err != nil {
+	doc := struct {
+		*Manifest
+		ArtifactType json.RawMessage `json:"artifactType"`
+		Subject      json.RawMessage `json:"subject"`
+	}{Manifest: &mfst}
+	if err := json.Unmarshal(m.canonical, &doc); err != nil {
 		return err
 	}
 
@@ -123,6 +128,7 @@ func (m *DeserializedManifest) UnmarshalJSON(b []byte) error {
 			v1.MediaTypeImageManifest, mfst.MediaType)
 	}
 
+	mfst.ArtifactType, mfst.Subject = (referrerFields{ArtifactType: doc.ArtifactType, Subject: doc.Subject}).decode()
 	m.Manifest = mfst
 
 	return nil
@@ -171,4 +177,9 @@ func validateManifest(b []byte) error {
 		return errors.New("ocimanifest: expected manifest but found index")
 	}
 	return nil
+}
+
+// ReferrerAnnotations returns the annotations for the referrers descriptor.
+func (m *DeserializedManifest) ReferrerAnnotations() map[string]string {
+	return m.Annotations
 }

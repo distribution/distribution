@@ -123,7 +123,12 @@ blob eligible for deletion: sha256:b549a9959a664038fc35c155a95742cf12297672ca0ae
 blob eligible for deletion: sha256:f251d679a7c61455f06d793e43c06786d7766c88b8c24edf242b2c08e3c3f599
 ```
 
-The `--delete-untagged` option can be used to delete manifests that are not currently referenced by a tag.
+The `--delete-untagged` option removes manifests that are unreachable from a tag.
+A retained subject also retains its native OCI referrers and their dependencies.
+An untagged referrer with no retained subject follows the same rules as other
+untagged manifests. Garbage collection prunes reverse records for referrers
+whose repository revision has been removed. Use a garbage collector from the
+same release as the registry so native referrer retention rules are applied.
 
 The `--quiet` option suppresses any output from being printed.
 

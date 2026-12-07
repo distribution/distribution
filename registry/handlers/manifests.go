@@ -274,18 +274,16 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(err))
 		return
 	}
-	if image, ok := manifest.(*ocischema.DeserializedManifest); ok {
-		// Validate new uploads here so previously stored manifests remain readable.
-		if subject := image.Subject(); subject != nil && !distribution.ManifestMediaTypeSupported(subject.MediaType) {
-			detail := fmt.Sprintf("unsupported subject.mediaType %q: expected a manifest media type", subject.MediaType)
-			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
+	if _, ok := manifest.(distribution.Referrer); ok {
+		if err := ocischema.ValidateReferrerMetadata(jsonBuf.Bytes()); err != nil {
+			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(err.Error()))
 			return
 		}
-		if image.Config.MediaType == v1.MediaTypeEmptyJSON && image.ArtifactType == "" {
-			detail := fmt.Sprintf("if config.mediaType is '%s' then artifactType must be set", v1.MediaTypeEmptyJSON)
-			imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
-			return
-		}
+	}
+	if image, ok := manifest.(*ocischema.DeserializedManifest); ok && image.Config.MediaType == v1.MediaTypeEmptyJSON && image.ArtifactType == "" {
+		detail := fmt.Sprintf("if config.mediaType is '%s' then artifactType must be set", v1.MediaTypeEmptyJSON)
+		imh.Errors = append(imh.Errors, errcode.ErrorCodeManifestInvalid.WithDetail(detail))
+		return
 	}
 
 	if imh.Digest != "" {
@@ -386,8 +384,10 @@ func (imh *manifestHandler) PutManifest(w http.ResponseWriter, r *http.Request) 
 
 	w.Header().Set("Location", location)
 	w.Header().Set("Docker-Content-Digest", imh.Digest.String())
-	if referrer, ok := manifest.(distribution.Referrer); ok && referrer.Subject() != nil {
-		w.Header().Set("OCI-Subject", referrer.Subject().Digest.String())
+	if _, supportsReferrers := manifests.(distribution.ReferrerLister); supportsReferrers {
+		if referrer, ok := manifest.(distribution.Referrer); ok && referrer.Subject() != nil {
+			w.Header().Set("OCI-Subject", referrer.Subject().Digest.String())
+		}
 	}
 	w.WriteHeader(http.StatusCreated)
 

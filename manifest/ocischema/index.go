@@ -124,10 +124,16 @@ func (m *DeserializedImageIndex) UnmarshalJSON(b []byte) error {
 
 	// Unmarshal canonical JSON into ManifestList object
 	var manifestList ImageIndex
-	if err := json.Unmarshal(m.canonical, &manifestList); err != nil {
+	doc := struct {
+		*ImageIndex
+		ArtifactType json.RawMessage `json:"artifactType"`
+		Subject      json.RawMessage `json:"subject"`
+	}{ImageIndex: &manifestList}
+	if err := json.Unmarshal(m.canonical, &doc); err != nil {
 		return err
 	}
 
+	manifestList.ArtifactType, manifestList.Subject = (referrerFields{ArtifactType: doc.ArtifactType, Subject: doc.Subject}).decode()
 	m.ImageIndex = manifestList
 
 	return nil
@@ -179,4 +185,9 @@ func (m *DeserializedImageIndex) Subject() *distribution.Descriptor {
 // Type returns the artifactType of the index.
 func (m *DeserializedImageIndex) Type() string {
 	return m.ArtifactType
+}
+
+// ReferrerAnnotations returns the annotations for the referrers descriptor.
+func (m *DeserializedImageIndex) ReferrerAnnotations() map[string]string {
+	return m.Annotations
 }

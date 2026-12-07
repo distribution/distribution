@@ -30,6 +30,7 @@ import (
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
+	"github.com/distribution/distribution/v3/registry/storage"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
@@ -3329,17 +3330,12 @@ func TestLegacyOCIManifestsRemainReadable(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		artifactType string
-		subject      *v1.Descriptor
+		field        string
+		value        json.RawMessage
 	}{
 		{name: "missing artifact type"},
-		{
-			name:         "unknown subject media type",
-			artifactType: "application/vnd.example.artifact",
-			subject: &v1.Descriptor{
-				MediaType: "application/vnd.example.legacy-manifest",
-				Digest:    digest.FromString("subject"),
-			},
-		},
+		{name: "malformed subject", artifactType: "application/vnd.example.artifact", field: "subject", value: json.RawMessage(`"legacy extension"`)},
+		{name: "malformed artifact type", field: "artifactType", value: json.RawMessage(`{"legacy":true}`)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			env := newTestEnv(t, false)
@@ -3354,11 +3350,17 @@ func TestLegacyOCIManifestsRemainReadable(t *testing.T) {
 				ArtifactType: test.artifactType,
 				Config:       emptyJSONDescriptor,
 				Layers:       []distribution.Descriptor{emptyJSONDescriptor},
-				Subject:      test.subject,
 			})
 			checkErr(t, err, "building legacy manifest")
 			contentType, payload, err := manifest.Payload()
 			checkErr(t, err, "reading manifest payload")
+			if test.field != "" {
+				var raw map[string]json.RawMessage
+				checkErr(t, json.Unmarshal(payload, &raw), "decoding legacy manifest fixture")
+				raw[test.field] = test.value
+				payload, err = json.Marshal(raw)
+				checkErr(t, err, "encoding legacy manifest fixture")
+			}
 			ref, err := reference.WithDigest(name, digest.FromBytes(payload))
 			checkErr(t, err, "creating manifest reference")
 			manifestURL, err := env.builder.BuildManifestURL(ref)
@@ -3372,9 +3374,11 @@ func TestLegacyOCIManifestsRemainReadable(t *testing.T) {
 			// Seed storage as if the manifest was uploaded before validation.
 			repo, err := env.app.registry.Repository(env.ctx, name)
 			checkErr(t, err, "opening the repository")
-			manifests, err := repo.Manifests(env.ctx)
+			manifests, err := repo.Manifests(env.ctx, storage.SkipReferrerIndexing())
 			checkErr(t, err, "opening the manifest store")
-			_, err = manifests.Put(env.ctx, manifest)
+			stored, _, err := distribution.UnmarshalManifest(contentType, payload)
+			checkErr(t, err, "decoding legacy bytes for storage")
+			_, err = manifests.Put(env.ctx, stored)
 			checkErr(t, err, "seeding the legacy manifest")
 
 			req, err := http.NewRequestWithContext(env.ctx, http.MethodGet, manifestURL, nil)
@@ -3525,21 +3529,16 @@ func TestArtifactManifest(t *testing.T) {
 				t.Errorf("Incorrect Docker-Content-Digest header: %q, expected %q", res.Header.Get("Docker-Content-Digest"), ref.Digest().String())
 			}
 
-			// TODO(brackendawson): We should now try to get referrers for the subject
-			// (which should also eventually exist for that to work), but those APIs
-			// don't exist yet so for now just check the link was made.
-			referrer, ok := manifest.(distribution.Referrer)
-			if !ok {
-				t.Fatalf("Manifest should implement distribution.Referrer: %T", manifest)
+			referrer := manifest.(distribution.Referrer)
+			endpoint := testEnv.server.URL + "/v2/" + repo.Name() + "/referrers/" + referrer.Subject().Digest.String()
+			assertReferrer := func() {
+				t.Helper()
+				index := getReferrersTestIndex(t, endpoint)
+				if len(index.Manifests) != 1 || index.Manifests[0].Digest != ref.Digest() {
+					t.Fatalf("referrers = %+v, want %s", index.Manifests, ref.Digest())
+				}
 			}
-			link, err := testEnv.app.driver.GetContent(context.Background(), fmt.Sprintf("/docker/registry/v2/repositories/%s/_manifests/revisions/sha256/%s/_referrers/_%s/sha256/%s/link",
-				repo.Name(), referrer.Subject().Digest.Hex(), url.QueryEscape(referrer.Type()), ref.Digest().Hex()))
-			if err != nil {
-				t.Fatalf("Failed to get expected referrers link from subject with error: %s", err)
-			}
-			if string(link) != ref.Digest().String() {
-				t.Errorf("Subject's referrers link has incorrect content:\n%s\nexpected:\n%s", string(link), ref.Digest().String())
-			}
+			assertReferrer()
 
 			location := res.Header.Get("Location")
 			expectedStatus := http.StatusNotFound
@@ -3604,17 +3603,7 @@ func TestArtifactManifest(t *testing.T) {
 					t.Fatalf("Incorrect status code for subject DELETE: %s", err)
 				}
 
-				// TODO(brackendawson): We should now try to get referrers for the subject
-				// (which should also eventually exist for that to work), but those APIs
-				// don't exist yet so for now just check the link still exists.
-				link, err := testEnv.app.driver.GetContent(context.Background(), fmt.Sprintf("/docker/registry/v2/repositories/%s/_manifests/revisions/sha256/%s/_referrers/_%s/sha256/%s/link",
-					repo.Name(), referrer.Subject().Digest.Hex(), url.QueryEscape(referrer.Type()), ref.Digest().Hex()))
-				if err != nil {
-					t.Fatalf("Failed to get expected referrers link from subject with error: %s", err)
-				}
-				if string(link) != ref.Digest().String() {
-					t.Errorf("Subject's referrers link has incorrect content:\n%s\nexpected:\n%s", string(link), ref.Digest().String())
-				}
+				assertReferrer()
 			}
 
 			// When an artifact manifest is DELETEd then it will not be found if you GET

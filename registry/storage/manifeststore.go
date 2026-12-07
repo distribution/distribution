@@ -40,7 +40,23 @@ func (o skipLayerOption) Apply(m distribution.ManifestService) error {
 	return fmt.Errorf("skip layer verification only valid for manifestStore")
 }
 
+// SkipReferrerIndexing disables native reverse records for replicated manifests.
+func SkipReferrerIndexing() distribution.ManifestServiceOption { return skipReferrerIndexOption{} }
+
+type skipReferrerIndexOption struct{}
+
+func (skipReferrerIndexOption) Apply(m distribution.ManifestService) error {
+	ms, ok := m.(*manifestStore)
+	if !ok {
+		return fmt.Errorf("skip referrer indexing only valid for manifestStore")
+	}
+	ms.manifestListHandler.references = nil
+	ms.ocischemaHandler.references = nil
+	return nil
+}
+
 type manifestStore struct {
+	references *referenceHandler
 	repository *repository
 	blobStore  *linkedBlobStore
 	ctx        context.Context
@@ -48,8 +64,8 @@ type manifestStore struct {
 	skipDependencyVerification bool
 
 	schema2Handler        ManifestHandler
-	manifestListHandler   ManifestHandler
-	ocischemaHandler      ManifestHandler
+	manifestListHandler   *manifestListHandler
+	ocischemaHandler      *ocischemaManifestHandler
 	ocischemaIndexHandler ManifestHandler
 }
 

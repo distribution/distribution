@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -92,7 +93,7 @@ func (bs *blobStore) Put(ctx context.Context, mediaType string, p []byte) (v1.De
 		Size:      int64(len(p)),
 		MediaType: "application/octet-stream",
 		Digest:    dgst,
-	}, bs.driver.PutContent(ctx, bp, p)
+	}, bs.putContent(ctx, bp, p)
 }
 
 func (bs *blobStore) Enumerate(ctx context.Context, ingester func(dgst digest.Digest) error) error {
@@ -139,24 +140,33 @@ func (bs *blobStore) path(dgst digest.Digest) (string, error) {
 // link links the path to the provided digest by writing the digest into the
 // target file. Caller must ensure that the blob actually exists.
 func (bs *blobStore) link(ctx context.Context, path string, dgst digest.Digest) error {
-	err := bs.driver.PutContent(ctx, path, []byte(dgst))
+	err := bs.putContent(ctx, path, []byte(dgst))
+	if err != nil {
+		dcontext.GetLogger(ctx).Warnf("failed to link blob %s at path %s: %v", dgst, path, err)
+	}
+	return err
+}
+
+// putContent accepts a conflicting replacement of immutable content when the
+// destination already has the requested bytes.
+func (bs *blobStore) putContent(ctx context.Context, path string, content []byte) error {
+	err := bs.driver.PutContent(ctx, path, content)
 	if err == nil {
 		return nil
 	}
-
-	// Windows can deny renaming over a link that another request just wrote.
-	// The write is satisfied if the destination already points to this digest.
 	cause := err
 	if driverErr, ok := err.(driver.Error); ok {
 		cause = driverErr.Detail
 	}
+	// A failed temporary-file cleanup is a separate error.
+	if joined, ok := cause.(interface{ Unwrap() []error }); ok && len(joined.Unwrap()) > 1 {
+		return err
+	}
 	if renameErr, ok := errors.AsType[*os.LinkError](cause); ok && renameErr.Op == "rename" && errors.Is(renameErr.Err, os.ErrPermission) {
-		if linked, readErr := bs.readlink(ctx, path); readErr == nil && linked == dgst {
+		if existing, readErr := bs.driver.GetContent(ctx, path); readErr == nil && bytes.Equal(existing, content) {
 			return nil
 		}
 	}
-
-	dcontext.GetLogger(ctx).Warnf("failed to link blob %s at path %s: %v", dgst, path, err)
 	return err
 }
 

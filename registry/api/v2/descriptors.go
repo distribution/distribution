@@ -605,6 +605,12 @@ var routeDescriptors = []RouteDescriptor{
 									},
 									contentLengthZeroHeader,
 									digestHeader,
+									{
+										Name:        "OCI-Subject",
+										Type:        "digest",
+										Format:      "<subject digest>",
+										Description: "Present for uploads that register a manifest as a referrer.",
+									},
 								},
 							},
 						},
@@ -1547,7 +1553,7 @@ var routeDescriptors = []RouteDescriptor{
 				Description: "Return an index of manifests that have the specified subject digest.",
 				Requests: []RequestDescriptor{
 					{
-						Description: "Return the OCI image index of manifests that reference the specified subject. Results can be filtered by artifact type.",
+						Description: "Return the OCI image index of manifests that reference the specified subject. Results can be filtered by artifact type. Pull-through caches return 404 so clients can use an upstream fallback tag when available.",
 						Headers: []ParameterDescriptor{
 							hostHeader,
 							authHeader,
@@ -1570,12 +1576,25 @@ var routeDescriptors = []RouteDescriptor{
 								Format:      "<artifact type>",
 								Description: "Return only referrers with this artifact type.",
 							},
+							{
+								Name:        "n",
+								Type:        "integer",
+								Format:      "<integer>",
+								Description: "Maximum number of descriptors on a page, from 1 to 100. Defaults to 100.",
+							},
+							{
+								Name:        "last",
+								Type:        "digest",
+								Format:      "<digest>",
+								Description: "Continue after this referrer digest. Follow the Link header when present.",
+							},
 						},
 						Successes: []ResponseDescriptor{
 							{
 								StatusCode:  http.StatusOK,
-								Description: "An OCI image index containing the matching referrer descriptors. When `artifactType` is specified, the `OCI-Filters-Applied` header is returned.",
+								Description: "An OCI image index containing a page of matching descriptors, or an empty list when there are none. Follow the Link header for additional pages.",
 								Headers: []ParameterDescriptor{
+									linkHeader,
 									{
 										Name:        "OCI-Filters-Applied",
 										Type:        "string",
@@ -1602,7 +1621,22 @@ var routeDescriptors = []RouteDescriptor{
 						},
 						Failures: []ResponseDescriptor{
 							unauthorizedResponseDescriptor,
-							repositoryNotFoundResponseDescriptor,
+							invalidPaginationResponseDescriptor,
+							{
+								Name:        "Invalid Digest",
+								StatusCode:  http.StatusBadRequest,
+								Description: "The subject digest or pagination cursor is invalid.",
+								Body: BodyDescriptor{
+									ContentType: "application/json",
+									Format:      errorsBody,
+								},
+								ErrorCodes: []errcode.ErrorCode{errcode.ErrorCodeDigestInvalid},
+							},
+							{
+								Name:        "Referrers API Unavailable",
+								StatusCode:  http.StatusNotFound,
+								Description: "The registry does not provide referrers discovery for this repository, such as in pull-through cache mode. Clients can try the upstream fallback tag.",
+							},
 							deniedResponseDescriptor,
 							tooManyRequestsDescriptor,
 							{

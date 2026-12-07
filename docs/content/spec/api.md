@@ -1917,6 +1917,7 @@ The following parameters should be specified on the request:
 Location: <url>
 Content-Length: 0
 Docker-Content-Digest: <digest>
+OCI-Subject: <subject digest>
 ```
 
 The manifest has been accepted by the registry and is stored under the specified `name` and `tag`.
@@ -1928,6 +1929,7 @@ The following headers will be returned with the response:
 |`Location`|The canonical location url of the uploaded manifest.|
 |`Content-Length`|The `Content-Length` header must be zero and the body must be empty.|
 |`Docker-Content-Digest`|Digest of the targeted content for the request.|
+|`OCI-Subject`|Present for uploads that register a manifest as a referrer.|
 
 
 ###### On Failure: Invalid Manifest
@@ -4961,11 +4963,11 @@ List referrers for a given manifest digest, per OCI Distribution Spec v1.1.
 Return an index of manifests that have the specified subject digest.
 
 ```none
-GET /v2/<name>/referrers/<digest>?artifactType=<artifact type>
+GET /v2/<name>/referrers/<digest>?artifactType=<artifact type>&n=<integer>&last=<digest>
 Host: <registry host>
 Authorization: <scheme> <token>
 ```
-Return the OCI image index of manifests that reference the specified subject. Results can be filtered by artifact type.
+Return the OCI image index of manifests that reference the specified subject. Results can be filtered by artifact type. Pull-through caches return 404 so clients can use an upstream fallback tag when available.
 The following parameters should be specified on the request:
 
 |Name|Kind|Description|
@@ -4975,11 +4977,14 @@ The following parameters should be specified on the request:
 |`name`|path|Name of the target repository.|
 |`digest`|path|Digest of the subject manifest.|
 |`artifactType`|query|Return only referrers with this artifact type.|
+|`n`|query|Maximum number of descriptors on a page, from 1 to 100. Defaults to 100.|
+|`last`|query|Continue after this referrer digest. Follow the Link header when present.|
 
 ###### On Success: OK
 
 ```none
 200 OK
+Link: <<url>?n=<last n value>&last=<last entry from response>>; rel="next"
 OCI-Filters-Applied: artifactType
 Content-Type: application/vnd.oci.image.index.v1+json
 
@@ -4997,12 +5002,13 @@ Content-Type: application/vnd.oci.image.index.v1+json
 }
 ```
 
-An OCI image index containing the matching referrer descriptors. When `artifactType` is specified, the `OCI-Filters-Applied` header is returned.
+An OCI image index containing a page of matching descriptors, or an empty list when there are none. Follow the Link header for additional pages.
 
 The following headers will be returned with the response:
 
 |Name|Description|
 |----|-----------|
+|`Link`|RFC5988 compliant rel='next' with URL to next result set, if available|
 |`OCI-Filters-Applied`|Present when the `artifactType` query parameter was applied.|
 
 
@@ -5042,11 +5048,10 @@ The error codes that may be included in the response body are enumerated below:
 | `UNAUTHORIZED` | authentication required | The access controller was unable to authenticate the client. Often this will be accompanied by a Www-Authenticate HTTP response header indicating how to authenticate. |
 
 
-###### On Failure: No Such Repository Error
+###### On Failure: Invalid pagination number
 
 ```none
-404 Not Found
-Content-Length: <length>
+400 Bad Request
 Content-Type: application/json
 
 {
@@ -5061,20 +5066,49 @@ Content-Type: application/json
 }
 ```
 
-The repository is not known to the registry.
-
-The following headers will be returned on the response:
-
-|Name|Description|
-|----|-----------|
-|`Content-Length`|Length of the JSON response body.|
+The received parameter n was invalid in some way, as described by the error code. The client should resolve the issue and retry the request.
 
 The error codes that may be included in the response body are enumerated below:
 
 |Code|Message|Description|
 |----|-------|-----------|
-| `NAME_UNKNOWN` | repository name not known to registry | This is returned if the name used during an operation is unknown to the registry. |
+| `PAGINATION_NUMBER_INVALID` | invalid number of results requested | Returned when the "n" parameter (number of results to return) is not an integer, "n" is negative or "n" is bigger than the maximum allowed. |
 
+
+###### On Failure: Invalid Digest
+
+```none
+400 Bad Request
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The subject digest or pagination cursor is invalid.
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `DIGEST_INVALID` | provided digest did not match uploaded content | When a blob is uploaded, the registry will check that the content matches the digest provided by the client. The error may include a detail structure with the key "digest", including the invalid digest string. This error may also be returned when a manifest includes an invalid layer digest. |
+
+
+###### On Failure: Referrers API Unavailable
+
+```none
+404 Not Found
+```
+
+The registry does not provide referrers discovery for this repository, such as in pull-through cache mode. Clients can try the upstream fallback tag.
 
 ###### On Failure: Access Denied
 
