@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -16,11 +17,14 @@ import (
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
+	"github.com/distribution/distribution/v3/notifications"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
+	repositorymiddleware "github.com/distribution/distribution/v3/registry/middleware/repository"
 	"github.com/distribution/distribution/v3/registry/storage"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
 	"github.com/distribution/reference"
+	events "github.com/docker/go-events"
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
@@ -72,6 +76,79 @@ func TestReferrersAPI(t *testing.T) {
 	if got := getReferrersTestIndex(t, endpoint); len(got.Manifests) != 0 {
 		t.Errorf("deleted referrer still listed: %+v", got.Manifests)
 	}
+}
+
+func TestReferrersRepositoryMiddleware(t *testing.T) {
+	checkErr(t, registerReferrersReadMiddleware(), "registering repository middleware")
+	reads := 0
+	app := NewApp(t.Context(), &configuration.Configuration{
+		Storage: configuration.Storage{"inmemory": nil},
+		Middleware: map[string][]configuration.Middleware{
+			"repository": {{Name: referrersReadMiddlewareName, Options: configuration.Parameters{"reads": &reads}}},
+		},
+	})
+	defer app.Shutdown()
+	sink := events.NewChannel(4)
+	defer sink.Close()
+	app.events.sink = sink
+
+	name, err := reference.WithName("test/referrers-middleware")
+	checkErr(t, err, "creating repository name")
+	repo, err := app.registry.Repository(t.Context(), name)
+	checkErr(t, err, "opening repository")
+	manifests, err := repo.Manifests(t.Context())
+	checkErr(t, err, "opening manifest store")
+	subject := digest.FromString("subject")
+	payload, err := json.Marshal(ocischema.ImageIndex{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		Manifests: []v1.Descriptor{},
+		Subject:   &v1.Descriptor{MediaType: v1.MediaTypeImageManifest, Digest: subject},
+	})
+	checkErr(t, err, "building referrer index")
+	manifest, _, err := distribution.UnmarshalManifest(v1.MediaTypeImageIndex, payload)
+	checkErr(t, err, "parsing referrer index")
+	referrer, err := manifests.Put(t.Context(), manifest)
+	checkErr(t, err, "storing referrer index")
+
+	list := httptest.NewRecorder()
+	app.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/v2/"+name.Name()+"/referrers/"+subject.String(), nil))
+	if list.Code != http.StatusOK || reads != 1 || len(sink.C) != 0 {
+		t.Errorf("referrers response = %d, middleware reads = %d, notifications = %d, want 200, 1, 0", list.Code, reads, len(sink.C))
+	}
+	var index v1.Index
+	checkErr(t, json.NewDecoder(list.Body).Decode(&index), "decoding referrers response")
+	if len(index.Manifests) != 1 || index.Manifests[0].Digest != referrer {
+		t.Errorf("referrers = %+v, want %s", index.Manifests, referrer)
+	}
+
+	pull := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v2/"+name.Name()+"/manifests/"+referrer.String(), nil)
+	req.Header.Set("Accept", v1.MediaTypeImageIndex)
+	app.ServeHTTP(pull, req)
+	if pull.Code != http.StatusOK || reads != 2 || len(sink.C) != 1 {
+		t.Fatalf("manifest response = %d, middleware reads = %d, notifications = %d, want 200, 2, 1", pull.Code, reads, len(sink.C))
+	}
+	if event := (<-sink.C).(notifications.Event); event.Action != notifications.EventActionPull {
+		t.Errorf("manifest notification action = %q, want pull", event.Action)
+	}
+}
+
+const referrersReadMiddlewareName = "referrersreadtest"
+
+var registerReferrersReadMiddleware = sync.OnceValue(func() error {
+	return repositorymiddleware.Register(referrersReadMiddlewareName, func(_ context.Context, repo distribution.Repository, options map[string]any) (distribution.Repository, error) {
+		return referrersReadMiddleware{Repository: repo, reads: options["reads"].(*int)}, nil
+	})
+})
+
+type referrersReadMiddleware struct {
+	distribution.Repository
+	reads *int
+}
+
+func (r referrersReadMiddleware) Manifests(ctx context.Context, options ...distribution.ManifestServiceOption) (distribution.ManifestService, error) {
+	(*r.reads)++
+	return r.Repository.Manifests(ctx, options...)
 }
 
 func TestReferrersConcurrentPushes(t *testing.T) {
