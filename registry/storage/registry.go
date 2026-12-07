@@ -292,7 +292,6 @@ func (repo *repository) Manifests(ctx context.Context, options ...distribution.M
 	references := &referenceHandler{
 		blobStore:  repo.blobStore,
 		repository: repo,
-		pathFn:     subjectReferrerLinkPath,
 	}
 
 	manifestListHandler := &manifestListHandler{

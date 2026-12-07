@@ -94,20 +94,15 @@ type DeserializedImageIndex struct {
 // and its JSON representation. If annotations is nil or empty then the
 // annotations property will be omitted from the JSON representation.
 func FromDescriptors(descriptors []v1.Descriptor, annotations map[string]string) (*DeserializedImageIndex, error) {
-	return fromDescriptorsWithMediaType(descriptors, nil, annotations, v1.MediaTypeImageIndex)
+	return fromDescriptorsWithMediaType(descriptors, annotations, v1.MediaTypeImageIndex)
 }
 
 // fromDescriptorsWithMediaType is for testing purposes, it's useful to be able to specify the media type explicitly
-func fromDescriptorsWithMediaType(descriptors []v1.Descriptor, subject *v1.Descriptor, annotations map[string]string, mediaType string) (_ *DeserializedImageIndex, err error) {
+func fromDescriptorsWithMediaType(descriptors []v1.Descriptor, annotations map[string]string, mediaType string) (_ *DeserializedImageIndex, err error) {
 	m := ImageIndex{
 		Versioned:   specs.Versioned{SchemaVersion: 2},
 		MediaType:   mediaType,
-		Subject:     subject,
 		Annotations: annotations,
-	}
-
-	if subject != nil {
-		m.ArtifactType = "application/text"
 	}
 
 	m.Manifests = make([]v1.Descriptor, len(descriptors))

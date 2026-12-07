@@ -16,12 +16,6 @@ import (
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// ReferrerResult represents a single referrer linked to a subject.
-type ReferrerResult struct {
-	Digest       digest.Digest
-	ArtifactType string
-}
-
 // ReferenceService is a service to manage internal links from subjects back to
 // their referrers.
 type ReferenceService interface {
@@ -37,16 +31,20 @@ type ReferenceService interface {
 type referenceHandler struct {
 	*blobStore
 	repository distribution.Repository
-	pathFn     func(name, artifactType string, referrer, subject digest.Digest) (string, error)
 }
 
 func (r *referenceHandler) Link(ctx context.Context, artifactType string, referrer, subject digest.Digest) error {
-	path, err := r.pathFn(r.repository.Named().Name(), artifactType, referrer, subject)
+	linkPath, err := pathFor(subjectReferrerLinkPathSpec{
+		name:      r.repository.Named().Name(),
+		mediaType: artifactType,
+		referrer:  referrer,
+		subject:   subject,
+	})
 	if err != nil {
 		return err
 	}
 
-	return r.blobStore.link(ctx, path, referrer)
+	return r.blobStore.link(ctx, linkPath, referrer)
 }
 
 // Referrers returns descriptors for manifests available in this repository.
@@ -249,11 +247,5 @@ func NewReferenceEnumerator(d driver.StorageDriver, repo distribution.Repository
 	return &referenceHandler{
 		blobStore:  &blobStore{driver: d},
 		repository: repo,
-		pathFn:     subjectReferrerLinkPath,
 	}
-}
-
-// subjectReferrerLinkPath provides the path to the subject's referrer link
-func subjectReferrerLinkPath(name, mediaType string, referrer, subject digest.Digest) (string, error) {
-	return pathFor(subjectReferrerLinkPathSpec{name: name, mediaType: mediaType, referrer: referrer, subject: subject})
 }
