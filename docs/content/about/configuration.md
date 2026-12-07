@@ -318,6 +318,8 @@ proxy:
   exec:
     command: docker-credential-helper
     lifetime: 1h
+  trustedrealms:
+    - https://auth.example.com
   ttl: 168h
 validation:
   manifests:
@@ -1300,14 +1302,16 @@ The token service must use the same hostname and effective port as the upstream,
 including for anonymous pulls. Docker Hub's `registry-1.docker.io` uses
 `auth.docker.io` on HTTPS port 443 as an explicit exception. If your registry
 uses a separate token service, expose that service under the registry's HTTPS
-authority and update its Bearer challenge to advertise that URL. Token requests
-can follow redirects within the token service's HTTPS authority.
+authority and update its Bearer challenge to advertise that URL, or list the
+token service's origin in `trustedrealms`. Token requests can follow redirects
+within the token service's HTTPS authority.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `remoteurl`| yes     | The URL for the repository on Docker Hub.             |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
+| `trustedrealms` | no | Additional HTTPS origins that the upstream may advertise as its Bearer token realm. See [`trustedrealms`](#trustedrealms). |
 
 Set `proxy.rangepassthrough: true` or
 `REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
@@ -1347,6 +1351,41 @@ to retrieve the credentials to authenticate with the upstream registry.
 
 > **Note**: These private repositories are stored in the proxy cache's storage.
 > Take appropriate measures to protect access to the proxy cache.
+
+### `trustedrealms`
+
+Some registries issue tokens from a different host than the registry itself.
+For example, `registry.gitlab.com` advertises the realm
+`https://gitlab.com/jwt/auth`. By default, the proxy only trusts a Bearer realm
+on the same origin as `remoteurl` (plus Docker Hub's `auth.docker.io`), and it
+sends neither the configured credentials nor token requests to any other realm.
+List the token service's origin in `trustedrealms` to trust it as well:
+
+```yaml
+proxy:
+  remoteurl: https://registry.gitlab.com
+  username: [username]
+  password: [password]
+  trustedrealms:
+    - https://gitlab.com
+```
+
+Each entry must be an HTTPS origin: a scheme, a host and an optional port,
+without userinfo, path, query or fragment. A trailing `/` is accepted. Hosts are
+compared case-insensitively and port 443 is equivalent to no port. A realm is
+trusted only if its origin matches an entry exactly; there is no wildcard or
+subdomain matching, so `https://gitlab.com` does not trust
+`https://sub.gitlab.com` or `https://gitlab.com:8443`. Entries only apply when
+`remoteurl` uses HTTPS. Invalid entries are rejected when the configuration is
+loaded.
+
+The list can also be set through the environment, as a YAML list:
+`REGISTRY_PROXY_TRUSTEDREALMS='["https://gitlab.com"]'`.
+
+> **Warning**: The registry sends the upstream credentials (from `username` and
+> `password` or `exec`) to every token realm it trusts. Only list origins that
+> belong to the same operator as the upstream registry and that you would
+> trust with these credentials.
 
 ## `validation`
 

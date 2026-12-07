@@ -44,6 +44,11 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
+	trustedRealms, err := trustedRealmOrigins(config.TrustedRealms)
+	if err != nil {
+		return nil, err
+	}
+
 	v := storage.NewVacuum(ctx, driver)
 
 	var s *scheduler.TTLExpirationScheduler
@@ -129,7 +134,7 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 			cs, err := configureExecAuth(*config.Exec)
 			return cs, cs, err
 		default:
-			return configureAuth(http.DefaultTransport, config.Username, config.Password, remoteURL)
+			return configureAuth(http.DefaultTransport, config.Username, config.Password, remoteURL, trustedRealms)
 		}
 	}()
 	if err != nil {
@@ -144,9 +149,10 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
 		authChallenger: &remoteAuthChallenger{
-			remoteURL: *remoteURL,
-			cm:        challenge.NewSimpleManager(),
-			cs:        cs,
+			remoteURL:     *remoteURL,
+			trustedRealms: trustedRealms,
+			cm:            challenge.NewSimpleManager(),
+			cs:            cs,
 		},
 		basicAuth: b,
 	}, nil
@@ -256,6 +262,8 @@ type authChallenger interface {
 
 type remoteAuthChallenger struct {
 	remoteURL url.URL
+	// trustedRealms holds the canonical origins of additional trusted token realms.
+	trustedRealms []string
 	sync.Mutex
 	cm challenge.Manager
 	cs auth.CredentialStore
@@ -267,7 +275,7 @@ func (r *remoteAuthChallenger) credentialStore() auth.CredentialStore {
 
 func (r *remoteAuthChallenger) challengeManager() challenge.Manager {
 	return challenge.NewFilteringManager(r.cm, func(c challenge.Challenge) bool {
-		return !strings.EqualFold(c.Scheme, "bearer") || trustedRealm(&r.remoteURL, c.Parameters["realm"]) != nil
+		return !strings.EqualFold(c.Scheme, "bearer") || trustedRealm(&r.remoteURL, r.trustedRealms, c.Parameters["realm"]) != nil
 	})
 }
 

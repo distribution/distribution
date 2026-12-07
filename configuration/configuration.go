@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strings"
 	"time"
@@ -717,6 +718,12 @@ type Proxy struct {
 	// If set, Username and Password are ignored.
 	Exec *ExecConfig `yaml:"exec,omitempty"`
 
+	// TrustedRealms lists additional HTTPS origins (scheme, host and optional
+	// port) that may serve as the Bearer token realm of the upstream. The
+	// upstream credentials are sent to these origins. By default, only a realm
+	// on the same origin as RemoteURL is trusted.
+	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
+
 	// TTL is the expiry time of the content and will be cleaned up when it expires
 	// if not set, defaults to 7 * 24 hours
 	// If set to zero, will never expire cache
@@ -727,6 +734,28 @@ type Proxy struct {
 	// that cache writes don't hang indefinitely if the storage backend is slow.
 	// If not set, defaults to 5 minutes.
 	CacheWriteTimeout *time.Duration `yaml:"cachewritetimeout,omitempty"`
+}
+
+// validateTrustedRealms checks that every trusted realm is an absolute HTTPS
+// origin without userinfo, path, query or fragment.
+func validateTrustedRealms(realms []string) error {
+	for _, realm := range realms {
+		u, err := url.Parse(realm)
+		if err != nil {
+			return fmt.Errorf("proxy.trustedrealms: invalid URL %q: %w", realm, err)
+		}
+		switch {
+		case u.Scheme != "https":
+			return fmt.Errorf("proxy.trustedrealms: %q must use the https scheme", realm)
+		case u.Opaque != "" || u.Hostname() == "":
+			return fmt.Errorf("proxy.trustedrealms: %q must include a host", realm)
+		case u.User != nil:
+			return fmt.Errorf("proxy.trustedrealms: %q must not include userinfo", realm)
+		case (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+			return fmt.Errorf("proxy.trustedrealms: %q must be an origin without path, query or fragment", realm)
+		}
+	}
+	return nil
 }
 
 // ExecConfig defines the configuration for executing a command as a credential helper.
@@ -856,6 +885,10 @@ func Parse(rd io.Reader) (*Configuration, error) {
 
 					if v0_1.Storage.Type() == "" {
 						return nil, errors.New("no storage configuration provided")
+					}
+
+					if err := validateTrustedRealms(v0_1.Proxy.TrustedRealms); err != nil {
+						return nil, err
 					}
 					return (*Configuration)(v0_1), nil
 				}

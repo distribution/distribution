@@ -107,6 +107,12 @@ proxy:
 > made available on your mirror. **You must secure your mirror** by
 > implementing authentication if you expect these resources to stay private!
 
+If the upstream registry issues tokens from a different host, such as
+`registry.gitlab.com` with its token service on `gitlab.com`, list that
+token service's origin in
+[`proxy.trustedrealms`](../about/configuration.md#trustedrealms).
+The registry sends the configured credentials to these origins.
+
 > **Warning**: For the scheduler to clean up old entries, `delete` must
 > be enabled in the registry configuration. See
 > [Registry Configuration](../about/configuration.md) for more details.

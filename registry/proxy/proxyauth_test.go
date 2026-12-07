@@ -29,7 +29,7 @@ func TestConfigureAuthStoresOnlyTrustedRealmCredentials(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	creds, _, err := configureAuth(upstream.Client().Transport, "user", "pass", parseTestURL(t, upstream.URL))
+	creds, _, err := configureAuth(upstream.Client().Transport, "user", "pass", parseTestURL(t, upstream.URL), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,10 +70,167 @@ func TestRealmAllowed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := trustedRealm(parseTestURL(t, tc.remote), tc.realm) != nil; got != tc.want {
+			if got := trustedRealm(parseTestURL(t, tc.remote), nil, tc.realm) != nil; got != tc.want {
 				t.Errorf("trust for %s from %s = %t, want %t", tc.realm, tc.remote, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestConfigureAuthStoresConfiguredTrustedRealmCredentials(t *testing.T) {
+	t.Parallel()
+
+	tokenServer := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tokenServer.Close)
+	unlisted := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(unlisted.Close)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		for _, realm := range []string{tokenServer.URL + "/jwt/auth", unlisted.URL + "/token"} {
+			w.Header().Add("WWW-Authenticate", fmt.Sprintf(`Bearer realm=%q`, realm))
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(upstream.Close)
+
+	trusted, err := trustedRealmOrigins([]string{tokenServer.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds, _, err := configureAuth(upstream.Client().Transport, "user", "pass", parseTestURL(t, upstream.URL), trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user, pass := creds.Basic(parseTestURL(t, tokenServer.URL+"/jwt/auth")); user != "user" || pass != "pass" {
+		t.Fatal("missing credentials for the configured trusted realm")
+	}
+	if user, pass := creds.Basic(parseTestURL(t, unlisted.URL+"/token")); user != "" || pass != "" {
+		t.Fatal("unexpected credentials for an unlisted realm")
+	}
+}
+
+func TestTrustedRealmOrigins(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		realm string
+		want  string
+	}{
+		{"host", "https://gitlab.com", "https://gitlab.com"},
+		{"trailing slash", "https://gitlab.com/", "https://gitlab.com"},
+		{"uppercase", "HTTPS://GitLab.COM", "https://gitlab.com"},
+		{"default port", "https://gitlab.com:443", "https://gitlab.com"},
+		{"custom port", "https://auth.example.com:5443", "https://auth.example.com:5443"},
+		{"internationalized host", "https://bücher.example", "https://xn--bcher-kva.example"},
+		{"IPv6", "https://[0:0:0:0:0:0:0:1]", "https://[::1]"},
+		{"HTTP", "http://gitlab.com", ""},
+		{"no scheme", "gitlab.com", ""},
+		{"no host", "https://", ""},
+		{"opaque", "https:gitlab.com", ""},
+		{"path", "https://gitlab.com/jwt/auth", ""},
+		{"query", "https://gitlab.com?x=y", ""},
+		{"empty query", "https://gitlab.com?", ""},
+		{"fragment", "https://gitlab.com#x", ""},
+		{"userinfo", "https://user@gitlab.com", ""},
+		{"malformed port", "https://gitlab.com:bad", ""},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := trustedRealmOrigins([]string{tc.realm})
+			if tc.want == "" {
+				if err == nil {
+					t.Fatalf("trusted realm %q accepted as %v", tc.realm, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("trusted realm %q = %v, want %s", tc.realm, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrustedRealmConfigured(t *testing.T) {
+	t.Parallel()
+
+	trusted, err := trustedRealmOrigins([]string{"https://gitlab.com", "https://auth.example.com:5443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, remote, realm string
+		trusted             []string
+		want                bool
+	}{
+		{"listed origin", "https://registry.gitlab.com", "https://gitlab.com/jwt/auth", trusted, true},
+		{"listed origin case and default port", "https://registry.gitlab.com", "https://GITLAB.com:443/jwt/auth", trusted, true},
+		{"listed origin with port", "https://registry.example.com", "https://auth.example.com:5443/token", trusted, true},
+		{"same origin still trusted", "https://registry.gitlab.com", "https://registry.gitlab.com/token", trusted, true},
+		{"Docker Hub still trusted", "https://registry-1.docker.io", "https://auth.docker.io/token", trusted, true},
+		{"empty list is strict", "https://registry.gitlab.com", "https://gitlab.com/jwt/auth", nil, false},
+		{"unlisted origin", "https://registry.gitlab.com", "https://evil.example.net/jwt/auth", trusted, false},
+		{"subdomain of listed origin", "https://registry.gitlab.com", "https://sub.gitlab.com/jwt/auth", trusted, false},
+		{"listed host with other port", "https://registry.gitlab.com", "https://gitlab.com:8443/jwt/auth", trusted, false},
+		{"listed host without its port", "https://registry.example.com", "https://auth.example.com/token", trusted, false},
+		{"HTTP realm", "https://registry.gitlab.com", "http://gitlab.com/jwt/auth", trusted, false},
+		{"userinfo", "https://registry.gitlab.com", "https://user@gitlab.com/jwt/auth", trusted, false},
+		{"HTTP upstream", "http://registry.gitlab.com", "https://gitlab.com/jwt/auth", trusted, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := trustedRealm(parseTestURL(t, tc.remote), tc.trusted, tc.realm) != nil; got != tc.want {
+				t.Errorf("trust for %s from %s = %t, want %t", tc.realm, tc.remote, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProxyBearerAuthorizationTrustedRealm(t *testing.T) {
+	t.Parallel()
+
+	trusted, err := trustedRealmOrigins([]string{"https://gitlab.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://registry.gitlab.com/v2/", nil)
+	challenger := &remoteAuthChallenger{
+		remoteURL:     *req.URL,
+		trustedRealms: trusted,
+		cm:            challenge.NewSimpleManager(),
+		cs:            userpass{username: "user", password: "pass"},
+	}
+	resp := &http.Response{Request: req, StatusCode: http.StatusUnauthorized, Header: make(http.Header)}
+	// Offer the unlisted realm first so the transport catches a missing challenge filter.
+	resp.Header.Add("WWW-Authenticate", `Bearer realm="https://evil.example.net/jwt/auth"`)
+	resp.Header.Add("WWW-Authenticate", `Bearer realm="https://gitlab.com/jwt/auth"`)
+	if err := challenger.cm.AddResponse(resp); err != nil {
+		t.Fatal(err)
+	}
+	proxy := &proxyingRegistry{authChallenger: challenger}
+
+	calls := 0
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Scheme != "https" || r.URL.Host != "gitlab.com" || r.URL.Path != "/jwt/auth" {
+			t.Fatalf("unexpected token request to %s", r.URL.Redacted())
+		}
+		if user, pass, ok := r.BasicAuth(); !ok || user != "user" || pass != "pass" {
+			t.Fatal("expected configured credentials at the trusted realm")
+		}
+		w := httptest.NewRecorder()
+		fmt.Fprint(w, `{"token":"ok"}`)
+		return w.Result(), nil
+	})
+	pull := req.Clone(t.Context())
+	if err := proxy.upstreamAuthorizer(t.Context(), "group/project", transport).ModifyRequest(pull); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || pull.Header.Get("Authorization") != "Bearer ok" {
+		t.Fatalf("got %d token requests and Authorization %q", calls, pull.Header.Get("Authorization"))
 	}
 }
 
@@ -101,7 +258,7 @@ func TestDiscoveryRedirects(t *testing.T) {
 			t.Cleanup(upstream.Close)
 
 			remote := parseTestURL(t, upstream.URL)
-			_, _, err := configureAuth(http.DefaultTransport, "", "", remote)
+			_, _, err := configureAuth(http.DefaultTransport, "", "", remote, nil)
 			if (err != nil) != tc.wantErr {
 				t.Errorf("startup discovery error = %v, want error %t", err, tc.wantErr)
 			}

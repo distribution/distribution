@@ -2,6 +2,7 @@ package configuration
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
 	"net/http"
 	"reflect"
@@ -375,6 +376,57 @@ func (suite *ConfigSuite) TestParseInvalidLoglevel() {
 
 	_, err = Parse(bytes.NewReader([]byte(configYamlV0_1)))
 	suite.Require().Error(err)
+}
+
+// TestParseProxyTrustedRealms validates that proxy.trustedrealms can be set
+// in yaml or through an environment variable.
+func (suite *ConfigSuite) TestParseProxyTrustedRealms() {
+	trustedRealmsYaml := `version: 0.1
+storage: inmemory
+proxy:
+  remoteurl: https://registry.gitlab.com
+  trustedrealms:
+    - https://gitlab.com
+    - https://auth.example.com:5443/
+`
+	config, err := Parse(bytes.NewReader([]byte(trustedRealmsYaml)))
+	suite.Require().NoError(err)
+	suite.Require().Equal([]string{"https://gitlab.com", "https://auth.example.com:5443/"}, config.Proxy.TrustedRealms)
+
+	suite.expectedConfig.Proxy.TrustedRealms = []string{"https://gitlab.com"}
+	suite.T().Setenv("REGISTRY_PROXY_TRUSTEDREALMS", `["https://gitlab.com"]`)
+
+	config, err = Parse(bytes.NewReader([]byte(configYamlV0_1)))
+	suite.Require().NoError(err)
+	suite.Require().Equal(suite.expectedConfig, config)
+}
+
+// TestParseInvalidProxyTrustedRealms validates that the parser rejects
+// trusted realms that are not plain HTTPS origins.
+func (suite *ConfigSuite) TestParseInvalidProxyTrustedRealms() {
+	for _, realm := range []string{
+		"",
+		"gitlab.com",
+		"http://gitlab.com",
+		"https://",
+		"https:gitlab.com",
+		"https://user@gitlab.com",
+		"https://gitlab.com/jwt/auth",
+		"https://gitlab.com?x=y",
+		"https://gitlab.com?",
+		"https://gitlab.com#x",
+		"https://gitlab.com:bad",
+	} {
+		suite.Run(realm, func() {
+			invalidConfigYaml := fmt.Sprintf("version: 0.1\nstorage: inmemory\nproxy:\n  trustedrealms: [%q]\n", realm)
+			_, err := Parse(bytes.NewReader([]byte(invalidConfigYaml)))
+			suite.Require().ErrorContains(err, "proxy.trustedrealms")
+		})
+	}
+
+	suite.T().Setenv("REGISTRY_PROXY_TRUSTEDREALMS", `["http://gitlab.com"]`)
+	_, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
+	suite.Require().ErrorContains(err, "proxy.trustedrealms")
 }
 
 // TestParseInvalidVersion validates that the parser will fail to parse a newer configuration
