@@ -33,6 +33,7 @@ type proxyingRegistry struct {
 	cacheWriteTimeout time.Duration
 	rangePassthrough  bool
 	remoteURL         url.URL
+	upstream          *upstreamTransport
 	authChallenger    authChallenger
 	basicAuth         auth.CredentialStore
 	transport         http.RoundTripper
@@ -156,6 +157,7 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
+		upstream:          newUpstreamTransport(remoteURL, tr),
 		authChallenger:    challenger,
 		basicAuth:         basicAuth,
 		transport:         tr,
@@ -188,7 +190,7 @@ func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository s
 }
 
 func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
-	tr := transport.NewTransport(pr.transport, pr.upstreamAuthorizer(ctx, name.Name(), pr.transport))
+	tr := transport.NewTransport(pr.upstream, pr.upstreamAuthorizer(ctx, name.Name(), pr.transport))
 	localRepo, err := pr.embedded.Repository(ctx, name)
 	if err != nil {
 		return nil, err
@@ -251,6 +253,9 @@ type Closer interface {
 }
 
 func (pr *proxyingRegistry) Close() error {
+	if pr.upstream != nil {
+		pr.upstream.CloseIdleConnections()
+	}
 	if pr.scheduler == nil {
 		return nil
 	}

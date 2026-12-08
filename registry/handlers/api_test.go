@@ -3171,6 +3171,71 @@ func TestRegistryAsCacheMutationAPIs(t *testing.T) {
 	checkResponse(t, "deleting blob from cache", resp, errcode.ErrorCodeUnsupported.Descriptor().HTTPStatusCode)
 }
 
+func TestProxyBlobRedirects(t *testing.T) {
+	const blob = "registry blob"
+	const canary = "unexpected destination content"
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("off-origin server received %s %s", r.Method, r.URL.Path)
+		io.WriteString(w, canary)
+	}))
+	defer other.Close()
+
+	blobPath := "/v2/test/blobs/" + digest.FromString(blob).String()
+	for _, tc := range []struct{ name, blockedMethod string }{
+		{"same origin", ""},
+		{"off-origin stat", http.MethodHead},
+		{"off-origin stream", http.MethodGet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v2/{$}", func(http.ResponseWriter, *http.Request) {})
+			mux.HandleFunc(blobPath, func(w http.ResponseWriter, r *http.Request) {
+				target := "/data"
+				if r.Method == tc.blockedMethod {
+					target = other.URL
+				}
+				http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			})
+			mux.HandleFunc("/data", func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "layer", time.Time{}, strings.NewReader(blob))
+			})
+			origin := httptest.NewServer(mux)
+			defer origin.Close()
+
+			config := &configuration.Configuration{
+				Storage: configuration.Storage{
+					"inmemory":    {},
+					"maintenance": {"uploadpurging": map[any]any{"enabled": false}},
+				},
+				Proxy: configuration.Proxy{RemoteURL: origin.URL, TTL: new(time.Duration)},
+			}
+			config.HTTP.Headers = headerConfig
+			env := newTestEnvWithConfig(t, config)
+			defer env.app.Shutdown()
+			defer env.Shutdown()
+
+			resp, err := env.server.Client().Get(env.server.URL + blobPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if tc.blockedMethod != "" {
+				checkResponse(t, tc.name, resp, http.StatusInternalServerError)
+				_, body, _ := checkBodyHasErrorCodes(t, tc.name, resp, errcode.ErrorCodeUnknown)
+				if bytes.Contains(body, []byte(canary)) {
+					t.Errorf("error response contains off-origin blob data: %s", body)
+				}
+				return
+			}
+			checkResponse(t, tc.name, resp, http.StatusOK)
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != blob {
+				t.Fatalf("reading blob returned %q, %v", body, err)
+			}
+		})
+	}
+}
+
 func TestProxyBlobReadError(t *testing.T) {
 	for _, tc := range []struct {
 		name string
