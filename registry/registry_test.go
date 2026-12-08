@@ -166,6 +166,21 @@ func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
 	}
 }
 
+func TestRegistryReadHeaderTimeout(t *testing.T) {
+	registry, err := setupRegistry(nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.Shutdown(t.Context())
+
+	if got := registry.server.ReadHeaderTimeout; got != 5*time.Second {
+		t.Errorf("ReadHeaderTimeout = %v, want 5s", got)
+	}
+	if got := registry.server.ReadTimeout; got != 0 {
+		t.Errorf("ReadTimeout = %v, want 0 for blob uploads", got)
+	}
+}
+
 func TestGracefulShutdown(t *testing.T) {
 	addr := freeTCPAddr(t)
 	registry, err := setupRegistry(nil, addr)
