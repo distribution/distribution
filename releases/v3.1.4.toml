@@ -1,0 +1,120 @@
+# commit to be tagged for new release
+commit = "HEAD"
+
+project_name = "registry"
+github_repo = "distribution/distribution"
+
+# previous release
+previous = "v3.1.3"
+
+pre_release = false
+
+preface = """\
+registry 3.1.4
+
+Welcome to the v3.1.4 release of registry!
+
+*This is a stable release*
+
+This patch release fixes two security issues, adds support for separate token services in pull-through caches, and reduces the work the registry does per request.
+
+### Security Fixes
+
+* The registry now gives clients five seconds to send HTTP request headers. This limits the resources held by slow connections. Large blob uploads can continue after the headers arrive. [GHSA-25cg-9hf8-v4m6](https://github.com/distribution/distribution/security/advisories/GHSA-25cg-9hf8-v4m6)
+* Pull-through caches now check the destination of upstream redirects. The configured upstream can still use a private address. If a redirect changes the scheme, host, or port, the cache resolves the destination locally and connects only to public IP addresses. [GHSA-pww6-g7jw-m9xp](https://github.com/distribution/distribution/security/advisories/GHSA-pww6-g7jw-m9xp)
+
+**Before upgrading a cache behind a forward proxy**, check that the cache can resolve redirected hostnames locally, including when using `socks5h`. HTTP and HTTPS proxies must allow `CONNECT` to the numeric destination IP and port, including port 80 for plain HTTP redirects.
+
+### Notable Changes
+
+* If your upstream registry issues pull tokens from a separate host, add its exact HTTPS origin to `proxy.trustedrealms`. Only list services you trust with the upstream credentials. The default trust rules still apply when the list is empty. (#5144)
+* The registry avoids repeated setup when routing requests and skips notification and tracing work when those features are inactive. (#5127, #5130, #5132, #5133, #5135)
+* Blob downloads avoid a duplicate storage lookup and reuse read buffers. The registry also avoids hashing the same content twice when storing blobs. (#5128, #5129, #5131)
+
+### Build and Dependency Updates
+
+* The registry and tooling images use Go 1.26.12 and Alpine 3.25. (#5147, #5148)
+* Each release binary now comes with a software bill of materials (SBOM) listing its components. (#5011)
+* Updated OpenTelemetry to v1.48.0, `golang.org/x/net` to v0.63.0, and `github.com/klauspost/compress` to v1.20.5. (#5137, #5139)
+
+Please try out the release binaries and report any issues at
+https://github.com/distribution/distribution/issues.
+
+### Contributors
+
+* Milos Gajdos
+* Jeff Carter
+* CrazyMax
+* Hamid Zare
+* Jesse Morgan
+
+### Changes
+<details><summary>43 commits</summary>
+<p>
+
+  * [`bd5debc5`](https://github.com/distribution/distribution/commit/bd5debc5dc131fbacb548615d5baf95a86ba5abf) Merge commit from fork
+  * [`50821929`](https://github.com/distribution/distribution/commit/508219299e0ff144eb7f0e239e3aa3bc81b4c3ca) fix(proxy): restrict cross-origin redirects to public IP addresses
+  * [`c5935344`](https://github.com/distribution/distribution/commit/c5935344d0c33392d8f69b715c16e5370b9c332c) Merge commit from fork
+  * [`0b41097d`](https://github.com/distribution/distribution/commit/0b41097d8a1025391a28976a00e30a00fd9b8b57) fix(registry): bound request header read time
+  * [`73553da4`](https://github.com/distribution/distribution/commit/73553da44c8eac1ff6e730b7bee8129b1c6c5744) chore(ci): bump Alpine image version to 3.25 (#5148)
+  * [`10ead3e3`](https://github.com/distribution/distribution/commit/10ead3e39b69f4d651b46a4d899d73f8f2f787ec) chore(ci): bump Alpine image version to 3.25
+  * [`6dc69cf5`](https://github.com/distribution/distribution/commit/6dc69cf5e933c848125e6554e3946aade2c722b6) build: bump Go to 1.26.12 (#5147)
+  * [`d17d7212`](https://github.com/distribution/distribution/commit/d17d7212e0d083061cb9622f0db6f94ce51ccad0) build: bump Go to 1.26.12
+  * [`798e139d`](https://github.com/distribution/distribution/commit/798e139d5c2d321deaa89020bfe69b07a509ae51) feat(proxy): add proxy.trustedrealms for separate token services (#5144)
+  * [`1d0be69c`](https://github.com/distribution/distribution/commit/1d0be69c7791b63fa31f39d9378e647eb5dff398) feat(proxy): add proxy.trustedrealms for separate token services
+  * [`f9d5e5bf`](https://github.com/distribution/distribution/commit/f9d5e5bfa769949ee0ad8a7b758b575aa1ec4a39) fix(htpasswd): check type assertion for overrideDummyHash option (#5143)
+  * [`40fc3aa4`](https://github.com/distribution/distribution/commit/40fc3aa445a24e8611fc6186bcfeb11074970bcf) fix(htpasswd): check type assertion for overrideDummyHash option
+  * [`d69a59d7`](https://github.com/distribution/distribution/commit/d69a59d7fcc8f587da7d8a6500c9d0d68d684f07) chore(deps): Bump otel deps (#5139)
+  * [`fa1aebb3`](https://github.com/distribution/distribution/commit/fa1aebb35fe7981d7ac47550f97f91bad56015b9) chore(deps): Bump otel deps
+  * [`b3e70755`](https://github.com/distribution/distribution/commit/b3e7075593eb47ddd7259839ba1d2053f43c01fc) Add Jeff Carter as a reviewer (#5138)
+  * [`0b99936d`](https://github.com/distribution/distribution/commit/0b99936d1a9ca078fb1ba01560f016ae780318c9) Add Jeff Carter as a reviewer
+  * [`f381afc4`](https://github.com/distribution/distribution/commit/f381afc4175be08b229a8bee98fc96f01b96adae) fix(security): bump dependencies (#5137)
+  * [`7fe0cfc6`](https://github.com/distribution/distribution/commit/7fe0cfc6ae7156d0bedd7afa7b03cb231c21dad4) fix(security): bump dependencies
+  * [`9f1c8db5`](https://github.com/distribution/distribution/commit/9f1c8db5eaadd88bb0dd96a25208ef7471e4cb66) ci: use docker/github-builder for binary and image builds (#5011)
+  * [`7f22471d`](https://github.com/distribution/distribution/commit/7f22471dc06769f425a9997fa0d108a2f538786d) build: preserve git metadata through shared bake config
+  * [`9602548d`](https://github.com/distribution/distribution/commit/9602548df8dabd169db79734b589fb2c4726ed4b) build: enable sbom scan for artifacts
+  * [`8238c345`](https://github.com/distribution/distribution/commit/8238c34517bbebdd3181bde858ef9847386c667f) build: fetch full git history and tags for version detection
+  * [`7e12231c`](https://github.com/distribution/distribution/commit/7e12231cb734447221deee7ac58975a0ebd58cc0) ci: use docker/github-builder for binary and image builds
+  * [`d4e4039d`](https://github.com/distribution/distribution/commit/d4e4039de91cfec522e87fe218d8cab3cb28ee2c) docs: fix typo in documentation (#5134)
+  * [`c74b8323`](https://github.com/distribution/distribution/commit/c74b83234e07ee4678142f9ddf3ade39d3d1119b) docs: fix typo in documentation
+  * [`82423513`](https://github.com/distribution/distribution/commit/82423513050a9a72fdfc8d0c76649ccfb9e672dd) perf(handlers): call dispatchers directly without per-request http.Handler factories (#5135)
+  * [`288555a5`](https://github.com/distribution/distribution/commit/288555a5c18c565198cd80b462c03d50c52652a1) perf(handlers): call dispatchers directly without per-request http.Handler factories
+  * [`78f5b406`](https://github.com/distribution/distribution/commit/78f5b406061dd56ce67ee92fc2f11ccc5a9c7f24) perf(handlers): lazily initialize v2.URLBuilder on demand (#5133)
+  * [`0f22a321`](https://github.com/distribution/distribution/commit/0f22a3218428a266016e48022859c2220cf778f5) perf(handlers): lazily initialize v2.URLBuilder on demand
+  * [`1965a8fe`](https://github.com/distribution/distribution/commit/1965a8feed975b68e8d9c74b82b8038893423ac9) perf(handlers): replace per-request gorilla MethodHandler maps with method switches (#5132)
+  * [`3be34db1`](https://github.com/distribution/distribution/commit/3be34db181555c09f9542f63930f51a8f83bb485) perf(handlers): replace per-request gorilla MethodHandler maps with method switches
+  * [`3cfb12c1`](https://github.com/distribution/distribution/commit/3cfb12c19dd2d004b034e9bde0a1169546c3e195) perf(storage/driver/base): guard OTel span attributes with IsRecording (#5127)
+  * [`c5bf861a`](https://github.com/distribution/distribution/commit/c5bf861a5a9377a7ff99b68e55c203d8b0c1f7f8) perf(storage/driver/base): guard OTel span attributes with IsRecording
+  * [`ba04324d`](https://github.com/distribution/distribution/commit/ba04324d0fc19b961ff6f36852d2276f526c1bbc) perf(storage): pool bufio.Reader buffers in fileReader (#5131)
+  * [`e7b43a26`](https://github.com/distribution/distribution/commit/e7b43a26587c4d2da1148b3a29b33a2742606fd9) perf(storage): pool bufio.Reader buffers in fileReader
+  * [`b486bc3d`](https://github.com/distribution/distribution/commit/b486bc3d09a553f91aca6aba5aad475bb82e95c8) perf(storage): avoid duplicate Stat in linkedBlobStore (#5128)
+  * [`e81ce663`](https://github.com/distribution/distribution/commit/e81ce66316ccb1f98b1eb09679eb56c076fdd4a7) perf(storage): avoid duplicate Stat in linkedBlobStore.ServeBlob
+  * [`374f56db`](https://github.com/distribution/distribution/commit/374f56dbb2f21a66de34a41c517064a23d343dd5) perf(handlers): skip noop notifications.Listen when no sinks exist (#5130)
+  * [`0c2198c4`](https://github.com/distribution/distribution/commit/0c2198c47774c70b6a1fd1dc6b68383efd68b747) perf(handlers): skip noop notifications.Listen when no sinks are configured
+  * [`e579d5ee`](https://github.com/distribution/distribution/commit/e579d5eebf227214ae90feeb5d3f145075ca3baf) perf(storage): avoid duplicate SHA-256 hash in linkedBlobStore.Put (#5129)
+  * [`a49c1b25`](https://github.com/distribution/distribution/commit/a49c1b256f02ae76b3ed32e8e597142f3d7f65f5) perf(storage): avoid duplicate SHA-256 hash in linkedBlobStore.Put
+  * [`8590e1e9`](https://github.com/distribution/distribution/commit/8590e1e954b4ba171c2f9a359229d06dc146608a) test: add local OCI 1.1 conformance test runner (#5126)
+  * [`8bd968f6`](https://github.com/distribution/distribution/commit/8bd968f6b96e48907736c7683ed80a2735c8e16f) test: add local OCI 1.1 conformance test runner
+</p>
+</details>
+
+### Dependency Changes
+
+* **github.com/klauspost/compress**                                  v1.18.7 -> v1.20.5
+* **go.opentelemetry.io/auto/sdk**                                   v1.2.1 -> v1.2.2
+* **go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp**  ec3c636e3541 -> v0.73.0
+* **go.opentelemetry.io/otel**                                       v1.47.0 -> v1.48.0
+* **go.opentelemetry.io/otel/log**                                   v1.47.0 -> v1.48.0
+* **go.opentelemetry.io/otel/metric**                                v1.47.0 -> v1.48.0
+* **go.opentelemetry.io/otel/sdk**                                   v1.47.0 -> v1.48.0
+* **go.opentelemetry.io/otel/sdk/metric**                            v1.47.0 -> v1.48.0
+* **go.opentelemetry.io/otel/trace**                                 v1.47.0 -> v1.48.0
+* **go.yaml.in/yaml/v3**                                             v3.0.5 -> v3.0.6
+* **golang.org/x/crypto**                                            v0.57.0 -> v0.59.0
+* **golang.org/x/net**                                               v0.59.0 -> v0.63.0
+* **golang.org/x/sync**                                              v0.23.0 -> v0.25.0
+* **golang.org/x/sys**                                               v0.49.0 -> v0.50.0
+* **golang.org/x/text**                                              v0.42.0 -> v0.44.0
+
+Previous release can be found at [v3.1.3](https://github.com/distribution/distribution/releases/tag/v3.1.3)
+"""
