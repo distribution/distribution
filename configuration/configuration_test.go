@@ -570,3 +570,15 @@ func copyConfig(config Configuration) *Configuration {
 
 	return configCopy
 }
+
+func TestParseProxyTrustedRealms(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedrealms: [https://issuer.example]\n"
+	t.Setenv("REGISTRY_PROXY_TRUSTEDREALMS", `["https://other.example"]`)
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Proxy.TrustedRealms, []string{"https://other.example"}) {
+		t.Fatalf("unexpected trusted realms after environment override: %v", cfg.Proxy.TrustedRealms)
+	}
+}

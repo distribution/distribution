@@ -703,6 +703,9 @@ type Proxy struct {
 	// RemoteURL is the URL of the remote registry
 	RemoteURL string `yaml:"remoteurl"`
 
+	// TrustedRealms are additional HTTPS origins trusted to issue upstream Bearer tokens.
+	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
+
 	// RangePassthrough forwards GET Range requests to the remote registry on a
 	// cache miss without populating the blob cache. Defaults to false.
 	RangePassthrough bool `yaml:"rangepassthrough,omitempty"`
@@ -738,11 +741,8 @@ type ExecConfig struct {
 	// Command is the command to execute.
 	Command string `yaml:"command"`
 
-	// Lifetime is the expiry period of the credentials. The credentials
-	// returned by the command is reused through the configured lifetime, then
-	// the command will be re-executed to retrieve new credentials.
-	// If set to zero, the command will be executed for every request.
-	// If not set, the command will only be executed once.
+	// Lifetime is how long to cache credentials for each origin.
+	// Zero runs the helper on every lookup. If omitted, successful lookups never expire.
 	Lifetime *time.Duration `yaml:"lifetime,omitempty"`
 }
 

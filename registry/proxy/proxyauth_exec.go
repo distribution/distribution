@@ -11,36 +11,48 @@ import (
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/internal/client/auth"
+	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 )
 
 type execCredentials struct {
 	m        sync.Mutex
 	helper   client.ProgramFunc
 	lifetime *time.Duration
-	creds    *credspkg.Credentials
-	expiry   time.Time
+	cache    map[string]cachedCredentials
 }
 
-func (c *execCredentials) Basic(url *url.URL) (string, string) {
+type cachedCredentials struct {
+	creds  *credspkg.Credentials
+	expiry time.Time
+}
+
+func (c *execCredentials) Basic(u *url.URL) (string, string) {
 	c.m.Lock()
 	defer c.m.Unlock()
 
 	now := time.Now()
-	if c.creds != nil && (c.lifetime == nil || now.Before(c.expiry)) {
-		return c.creds.Username, c.creds.Secret
+	origin := challenge.CanonicalOrigin(u)
+	if entry, ok := c.cache[origin]; ok && (c.lifetime == nil || now.Before(entry.expiry)) {
+		return entry.creds.Username, entry.creds.Secret
 	}
 
-	creds, err := client.Get(c.helper, url.Host)
+	creds, err := client.Get(c.helper, u.Host)
 	if err != nil {
 		logrus.Errorf("failed to run command: %v", err)
 		return "", ""
 	}
-	c.creds = creds
-	if c.lifetime != nil && *c.lifetime > 0 {
-		c.expiry = now.Add(*c.lifetime)
+	if origin != "" && (c.lifetime == nil || *c.lifetime > 0) {
+		entry := cachedCredentials{creds: creds}
+		if c.lifetime != nil {
+			entry.expiry = now.Add(*c.lifetime)
+		}
+		if c.cache == nil {
+			c.cache = make(map[string]cachedCredentials)
+		}
+		c.cache[origin] = entry
 	}
 
-	return c.creds.Username, c.creds.Secret
+	return creds.Username, creds.Secret
 }
 
 func (c *execCredentials) RefreshToken(_ *url.URL, _ string) string {
