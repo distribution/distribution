@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/distribution/distribution/v3"
@@ -21,7 +23,9 @@ import (
 	_ "github.com/distribution/distribution/v3/registry/auth/silly"
 	"github.com/distribution/distribution/v3/registry/storage"
 	memorycache "github.com/distribution/distribution/v3/registry/storage/cache/memory"
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
+	storagemiddleware "github.com/distribution/distribution/v3/registry/storage/driver/middleware"
 )
 
 // TestAppDispatcher builds an application with a test dispatcher and ensures
@@ -268,6 +272,49 @@ func (m *testProxyCloser) Close() error {
 		m.ctxCancelledOnClose = false
 	}
 	return nil
+}
+
+type uploadPurgeWalkRecorder struct {
+	storagedriver.StorageDriver
+	walks chan<- string
+}
+
+func (d *uploadPurgeWalkRecorder) Walk(ctx context.Context, path string, fn storagedriver.WalkFn, options ...func(*storagedriver.WalkOptions)) error {
+	d.walks <- path
+	return d.StorageDriver.Walk(ctx, path, fn, options...)
+}
+
+const uploadPurgeWalkRecorderName = "test-upload-purge-walk-recorder"
+
+var uploadPurgeWalkRecorderRegistration = storagemiddleware.Register(uploadPurgeWalkRecorderName, func(_ context.Context, driver storagedriver.StorageDriver, options map[string]any) (storagedriver.StorageDriver, error) {
+	return &uploadPurgeWalkRecorder{StorageDriver: driver, walks: options["walks"].(chan string)}, nil
+})
+
+func TestUploadPurgerUsesStorageMiddleware(t *testing.T) {
+	if err := uploadPurgeWalkRecorderRegistration; err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		walks := make(chan string, 1)
+		config := configuration.Configuration{
+			Storage: configuration.Storage{"inmemory": nil},
+			Middleware: map[string][]configuration.Middleware{
+				"storage": {{Name: uploadPurgeWalkRecorderName, Options: configuration.Parameters{"walks": walks}}},
+			},
+		}
+		app := NewApp(dcontext.Background(), &config)
+		defer app.Shutdown()
+
+		select {
+		case path := <-walks:
+			if path != "/docker/registry/v2/repositories" {
+				t.Errorf("unexpected upload purge walk path: %q", path)
+			}
+		case <-time.After(time.Hour):
+			t.Fatal("upload purger did not walk through storage middleware")
+		}
+	})
 }
 
 func TestAppShutdownStopsUploadPurger(t *testing.T) {
