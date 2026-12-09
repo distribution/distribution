@@ -26,6 +26,9 @@ var (
 // Router builds a gorilla router with named routes for the various API
 // methods. This can be used directly by both server implementations and
 // clients.
+//
+// Deprecated: Router returns a *mux.Router from the archived github.com/gorilla/mux
+// package and is no longer used internally. It will be removed in a future major release.
 func Router() *mux.Router {
 	createBaseRouterOnce.Do(func() {
 		baseRouter = RouterWithPrefix("")
@@ -35,6 +38,10 @@ func Router() *mux.Router {
 
 // RouterWithPrefix builds a gorilla router with a configured prefix
 // on all routes.
+//
+// Deprecated: RouterWithPrefix returns a *mux.Router from the archived
+// github.com/gorilla/mux package and is no longer used internally. It will be
+// removed in a future major release.
 func RouterWithPrefix(prefix string) *mux.Router {
 	rootRouter := mux.NewRouter()
 	router := rootRouter

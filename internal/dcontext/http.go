@@ -5,13 +5,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/distribution/distribution/v3/internal/requestutil"
 	"github.com/distribution/distribution/v3/internal/uuid"
-	"github.com/gorilla/mux"
 )
 
 // Common errors used with this package.
@@ -69,22 +67,6 @@ func GetResponseWriter(ctx context.Context) (http.ResponseWriter, error) {
 	}
 
 	return rw, nil
-}
-
-// getVarsFromRequest let's us change request vars implementation for testing
-// and maybe future changes.
-var getVarsFromRequest = mux.Vars
-
-// WithVars extracts gorilla/mux vars and makes them available on the returned
-// context. Variables are available at keys with the prefix "vars.". For
-// example, if looking for the variable "name", it can be accessed as
-// "vars.name". Implementations that are accessing values need not know that
-// the underlying context is implemented with gorilla/mux vars.
-func WithVars(ctx context.Context, r *http.Request) context.Context {
-	return &muxVarsContext{
-		Context: ctx,
-		vars:    getVarsFromRequest(r),
-	}
 }
 
 // GetRequestLogger returns a logger that contains fields from the request in
@@ -163,26 +145,6 @@ func (ctx *httpRequestContext) Value(key any) any {
 			}
 		default:
 			// no match; fall back to standard behavior below
-		}
-	}
-
-	return ctx.Context.Value(key)
-}
-
-type muxVarsContext struct {
-	context.Context
-	vars map[string]string
-}
-
-func (ctx *muxVarsContext) Value(key any) any {
-	if keyStr, ok := key.(string); ok {
-		if keyStr == "vars" {
-			return ctx.vars
-		}
-		// TODO(thaJeztah): this considers "vars.FOO" and "FOO" to be equal.
-		// We need to check if that's intentional (could be a bug).
-		if v, ok := ctx.vars[strings.TrimPrefix(keyStr, "vars.")]; ok {
-			return v
 		}
 	}
 
