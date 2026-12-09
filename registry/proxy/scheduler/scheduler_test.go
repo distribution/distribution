@@ -2,8 +2,11 @@ package scheduler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +68,9 @@ func TestSchedule(t *testing.T) {
 	var mu sync.Mutex
 	s := New(dcontext.Background(), inmemory.New(), "/ttl")
 	deleteFunc := func(repoName reference.Reference) error {
+		// Callbacks for different digests can run at the same time.
+		mu.Lock()
+		defer mu.Unlock()
 		if len(remainingRepos) == 0 {
 			t.Fatal("Incorrect expiry count")
 		}
@@ -73,9 +79,7 @@ func TestSchedule(t *testing.T) {
 			t.Fatalf("Trying to remove nonexistent repo: %s", repoName)
 		}
 		t.Log("removing", repoName)
-		mu.Lock()
 		delete(remainingRepos, repoName.String())
-		mu.Unlock()
 
 		return nil
 	}
@@ -231,5 +235,142 @@ func TestDoubleStart(t *testing.T) {
 	err = s.Start()
 	if err == nil {
 		t.Fatal("Scheduler started twice without error")
+	}
+}
+
+// sharedRef returns a reference to the same digest in the repository repo.
+func sharedRef(t *testing.T, repo string) reference.Canonical {
+	t.Helper()
+	ref, err := reference.Parse(repo + "@sha256:" + strings.Repeat("d", 64))
+	if err != nil {
+		t.Fatalf("could not parse reference: %v", err)
+	}
+	return ref.(reference.Canonical)
+}
+
+// startScheduler returns a started scheduler. onExpire can be nil.
+func startScheduler(t *testing.T, onExpire expiryFunc, onReconcile Reconciler) *TTLExpirationScheduler {
+	t.Helper()
+	s := New(dcontext.Background(), inmemory.New(), "/ttl")
+	s.reconcileRetry = time.Millisecond
+	if onExpire == nil {
+		onExpire = func(reference.Reference) error { return nil }
+	}
+	s.OnBlobExpire(onExpire)
+	s.OnReconcile(onReconcile)
+	if err := s.Start(); err != nil {
+		t.Fatalf("Error starting ttlExpirationScheduler: %s", err)
+	}
+	t.Cleanup(func() { _ = s.Stop() })
+	return s
+}
+
+func TestAddBlobIfAbsent(t *testing.T) {
+	s := startScheduler(t, nil, nil)
+	ref := sharedRef(t, "repo")
+
+	if added, err := s.AddBlobIfAbsent(ref, time.Hour); err != nil || !added {
+		t.Fatalf("first call: added=%v err=%v, want true and no error", added, err)
+	}
+	first := s.entries[ref.String()]
+
+	if added, err := s.AddBlobIfAbsent(ref, time.Hour); err != nil || added {
+		t.Fatalf("second call: added=%v err=%v, want false and no error", added, err)
+	}
+	if s.entries[ref.String()] != first {
+		t.Fatal("AddBlobIfAbsent replaced an existing entry")
+	}
+}
+
+func TestShared(t *testing.T) {
+	s := startScheduler(t, nil, nil)
+	refA, refB := sharedRef(t, "repo-a"), sharedRef(t, "repo-b")
+
+	if s.Shared(refA) {
+		t.Fatal("no entry has the digest, but Shared reports true")
+	}
+	_ = s.AddBlob(refA, time.Hour)
+	if s.Shared(refA) {
+		t.Fatal("only refA has the digest, but Shared(refA) reports true")
+	}
+	if !s.Shared(refB) {
+		t.Fatal("refA has the digest, but Shared(refB) reports false")
+	}
+
+	// refB expires. After that, refA is again the only entry.
+	_ = s.AddBlob(refB, time.Millisecond)
+	for deadline := time.Now().Add(5 * time.Second); s.Shared(refA); {
+		if time.Now().After(deadline) {
+			t.Fatal("refB expired, but Shared(refA) still reports true")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A refresh must win against a timer that fired but did not expire the
+// entry yet.
+func TestRefreshAfterTimerFired(t *testing.T) {
+	expired := make(chan struct{}, 1)
+	s := startScheduler(t, func(reference.Reference) error {
+		expired <- struct{}{}
+		return nil
+	}, nil)
+	ref := sharedRef(t, "repo")
+
+	// The timer fires, then it waits for the digest lock.
+	unlock := s.LockDigest(ref.Digest())
+	_ = s.AddBlob(ref, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	_ = s.AddBlob(ref, time.Hour)
+	unlock()
+
+	select {
+	case <-expired:
+		t.Fatal("the entry expired after a refresh")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !s.Shared(sharedRef(t, "other")) {
+		t.Fatal("the refreshed entry is not in the scheduler")
+	}
+}
+
+// Expiry must stay paused while the reconciler fails, and start when the
+// reconciler succeeds.
+func TestExpiryWaitsForReconcile(t *testing.T) {
+	expired := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var attempts atomic.Int32
+	found := sharedRef(t, "found")
+
+	s := startScheduler(t, func(reference.Reference) error {
+		expired <- struct{}{}
+		return nil
+	}, func(s *TTLExpirationScheduler) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("storage failure")
+		}
+		<-release
+		_, err := s.AddBlobIfAbsent(found, time.Millisecond)
+		return err
+	})
+	_ = s.AddBlob(sharedRef(t, "repo"), time.Millisecond)
+
+	select {
+	case <-expired:
+		t.Fatal("an entry expired before the reconciler succeeded")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The entry of the test and the entry of the reconciler expire.
+	close(release)
+	for range 2 {
+		select {
+		case <-expired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("expiry did not start after the reconciler succeeded")
+		}
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("the reconciler ran %d times, want 2", got)
 	}
 }

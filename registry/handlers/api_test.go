@@ -3363,3 +3363,83 @@ func TestProxyManifestGetByTag(t *testing.T) {
 		"Docker-Content-Digest": []string{newDigest.String()},
 	})
 }
+
+// TestProxySharedBlobExpiry checks that a layer in two repositories of a pull
+// through cache stays until its TTL expires in the last repository.
+func TestProxySharedBlobExpiry(t *testing.T) {
+	truthEnv := newTestEnv(t, false)
+	defer truthEnv.Shutdown()
+
+	layer := []byte("a layer that two repositories share")
+	layerDigest := digest.FromBytes(layer)
+	repoA, _ := reference.WithName("foo/a")
+	repoB, _ := reference.WithName("foo/b")
+	for _, name := range []reference.Named{repoA, repoB} {
+		uploadURLBase, _ := startPushLayer(t, truthEnv, name)
+		pushLayer(t, truthEnv.builder, name, layerDigest, uploadURLBase, bytes.NewReader(layer))
+	}
+
+	ttl := time.Second
+	proxyEnv := newTestEnvWithConfig(t, &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": configuration.Parameters{},
+			"delete":   configuration.Parameters{"enabled": true},
+			"cache":    configuration.Parameters{"blobdescriptor": "inmemory"},
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+				"enabled": false,
+			}},
+		},
+		Proxy: configuration.Proxy{RemoteURL: truthEnv.server.URL, TTL: &ttl},
+	})
+	defer proxyEnv.Shutdown()
+
+	// pull gets the layer from the proxy. It returns the response status
+	// and reports whether the body is the complete layer.
+	pull := func(name reference.Named) (int, bool) {
+		ref, _ := reference.WithDigest(name, layerDigest)
+		blobURL, err := proxyEnv.builder.BuildBlobURL(ref)
+		checkErr(t, err, "building blob url")
+		resp, err := http.Get(blobURL)
+		checkErr(t, err, "fetching blob from proxy")
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, bytes.Equal(body, layer)
+	}
+	mustPull := func(name reference.Named, msg string) {
+		if status, complete := pull(name); status != http.StatusOK || !complete {
+			t.Fatalf("%s: status %d, complete layer: %v", msg, status, complete)
+		}
+	}
+	waitUntil := func(msg string, cond func() bool) {
+		for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(msg)
+			}
+		}
+	}
+
+	mustPull(repoA, "pulling foo/a through the proxy")
+	mustPull(repoB, "pulling foo/b through the proxy")
+	// From now on, the proxy can serve the layer from its cache only.
+	truthEnv.Shutdown()
+
+	// foo/a expires, while the pulls start the TTL of foo/b again.
+	waitUntil("foo/a did not expire", func() bool {
+		mustPull(repoB, "pulling foo/b from the cache")
+		repo, err := proxyEnv.app.registry.Repository(proxyEnv.ctx, repoA)
+		checkErr(t, err, "getting repository")
+		_, err = repo.Blobs(proxyEnv.ctx).Stat(proxyEnv.ctx, layerDigest)
+		return err != nil
+	})
+	time.Sleep(100 * time.Millisecond)
+	mustPull(repoB, "pulling foo/b after the expiry of foo/a")
+
+	// foo/b expires too. The cache removes the layer data and stops serving it.
+	waitUntil("the layer data stayed after the last repository expired", func() bool {
+		_, err := proxyEnv.app.registry.BlobStatter().Stat(proxyEnv.ctx, layerDigest)
+		return err != nil
+	})
+	if status, _ := pull(repoB); status == http.StatusOK {
+		t.Fatal("the cache served a layer after it removed the layer data")
+	}
+}

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/opencontainers/go-digest"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
@@ -109,8 +111,18 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 
 			// Clear the repository reference and descriptor caches
 			err = blobs.Delete(ctx, r.Digest())
-			if err != nil {
+			if err != nil && !errors.Is(err, distribution.ErrBlobUnknown) {
+				// The link stays and still uses the blob data: keep its entry.
+				// If deletion is disabled, no expiry removes the data.
+				if !errors.Is(err, distribution.ErrUnsupported) {
+					_ = s.AddBlob(r, *ttl)
+				}
 				return err
+			}
+
+			// Keep the blob data while another repository references it.
+			if s.Shared(r) {
+				return nil
 			}
 
 			err = v.RemoveBlob(r.Digest().String())
@@ -143,6 +155,8 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 			}
 			return nil
 		})
+
+		s.OnReconcile(reconcileBlobLinks(ctx, driver, *ttl))
 
 		err = s.Start()
 		if err != nil {
@@ -352,4 +366,50 @@ func (pr *proxiedRepository) Named() reference.Named {
 
 func (pr *proxiedRepository) Tags(ctx context.Context) distribution.TagService {
 	return pr.tags
+}
+
+// reconcileBlobLinks returns a reconciler that schedules each repository
+// blob link in storage that has no scheduler entry.
+func reconcileBlobLinks(ctx context.Context, drv driver.StorageDriver, ttl time.Duration) scheduler.Reconciler {
+	return func(s *scheduler.TTLExpirationScheduler) error {
+		root := storage.RepositoriesRootPath()
+		added := 0
+		err := drv.Walk(ctx, root, func(info driver.FileInfo) error {
+			ref, ok := blobLinkRef(root, info.Path())
+			if !ok {
+				return nil
+			}
+			isNew, err := s.AddBlobIfAbsent(ref, ttl)
+			if isNew {
+				added++
+			}
+			return err
+		})
+		// The repositories directory does not exist before the first pull.
+		if err != nil && !errors.As(err, &driver.PathNotFoundError{}) {
+			return err
+		}
+		dcontext.GetLogger(ctx).Infof("Scheduled %d blob links that had no expiry", added)
+		return nil
+	}
+}
+
+// blobLinkRef parses the path of a repository blob link,
+// "<root>/<repository>/_layers/<algorithm>/<hex>/link".
+func blobLinkRef(root, p string) (reference.Canonical, bool) {
+	repo, link, ok := strings.Cut(strings.TrimPrefix(p, root+"/"), "/_layers/")
+	if !ok {
+		return nil, false
+	}
+	alg, rest, _ := strings.Cut(link, "/")
+	hex, ok := strings.CutSuffix(rest, "/link")
+	if !ok {
+		return nil, false
+	}
+	named, err := reference.WithName(repo)
+	if err != nil {
+		return nil, false
+	}
+	ref, err := reference.WithDigest(named, digest.NewDigestFromEncoded(digest.Algorithm(alg), hex))
+	return ref, err == nil
 }

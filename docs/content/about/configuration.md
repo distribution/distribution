@@ -1328,6 +1328,18 @@ to the numeric destination IP and port, including port 80 for plain HTTP.
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
 
+The TTL of a cached blob starts again each time the cache sends the blob to a
+client. A blob that clients pull frequently does not expire. The TTL of a
+cached manifest starts when the cache stores the manifest.
+
+More than one repository can use the same blob data. When the TTL of a blob
+expires in a repository, the cache removes the blob from that repository
+only. The cache removes the blob data when no repository uses the blob.
+
+At startup, the cache examines the storage. It gives the TTL from the
+configuration to each blob that has no expiry time. Expiry starts only after
+this step.
+
 Set `proxy.rangepassthrough: true` or
 `REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
 Omitting the setting or setting it to `false` preserves the existing cache-miss
