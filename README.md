@@ -1,5 +1,9 @@
 # Distribution
 
+> [!IMPORTANT]
+> The `release/2.8` branch is no longer maintained. For the current version of
+> Distribution, see the [latest release](https://github.com/distribution/distribution/releases/latest).
+
 The Docker toolset to pack, ship, store, and deliver content.
 
 This repository provides the Docker Registry 2.0 implementation
