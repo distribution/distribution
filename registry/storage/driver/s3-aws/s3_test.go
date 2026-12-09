@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -1446,5 +1448,112 @@ func compareWalked(t *testing.T, expected, walked []string) {
 		if walked[i] != expected[i] {
 			t.Fatalf("walked in unexpected order: expected %s; walked %s", expected, walked)
 		}
+	}
+}
+
+// newPartServer returns a client for a fake S3 endpoint that stores uploaded
+// parts, fails the part number failPart, and records what happened in the
+// returned stats.
+func newPartServer(t *testing.T, failPart int) (*s3.S3, *partStats) {
+	t.Helper()
+
+	stats := &partStats{parts: map[int][]byte{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		number, _ := strconv.Atoi(r.URL.Query().Get("partNumber"))
+
+		switch {
+		case r.Method == http.MethodDelete:
+			stats.aborted.Store(true)
+		case r.Method == http.MethodPost:
+			stats.completed.Store(true)
+			fmt.Fprint(w, `<CompleteMultipartUploadResult/>`)
+		case number == failPart:
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			stats.mu.Lock()
+			stats.inFlight++
+			stats.maxInFlight = max(stats.maxInFlight, stats.inFlight)
+			stats.mu.Unlock()
+
+			// Keep the part in flight long enough for the next ones to start.
+			time.Sleep(20 * time.Millisecond)
+
+			stats.mu.Lock()
+			stats.inFlight--
+			stats.parts[number] = body
+			stats.mu.Unlock()
+			w.Header().Set("ETag", strconv.Itoa(number))
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	return s3.New(session.Must(session.NewSession(&aws.Config{
+		Credentials:      credentials.NewStaticCredentials("key", "secret", ""),
+		Endpoint:         aws.String(server.URL),
+		Region:           aws.String("us-east-1"),
+		S3ForcePathStyle: aws.Bool(true),
+		MaxRetries:       aws.Int(0),
+	}))), stats
+}
+
+type partStats struct {
+	mu                    sync.Mutex
+	parts                 map[int][]byte
+	inFlight, maxInFlight int
+	aborted, completed    atomic.Bool
+}
+
+func TestWriterConcurrentPartUploads(t *testing.T) {
+	const chunkSize, concurrency = 8, 4
+
+	client, stats := newPartServer(t, 0)
+	d := &driver{S3: client, Bucket: "bucket", ChunkSize: chunkSize, MultipartUploadConcurrency: concurrency, pool: newBufferPool()}
+	w := d.newWriter(t.Context(), "key", "upload-id", nil)
+
+	payload := make([]byte, 10*chunkSize+5)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatalf("Write() error: %v", err)
+	}
+	if err := w.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit() error: %v", err)
+	}
+
+	if w.Size() != int64(len(payload)) {
+		t.Errorf("Size() = %d, want %d", w.Size(), len(payload))
+	}
+	var got []byte
+	for n := 1; n <= len(stats.parts); n++ {
+		got = append(got, stats.parts[n]...)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Error("stored parts differ from the payload")
+	}
+	if !stats.completed.Load() {
+		t.Error("multipart upload was not completed")
+	}
+	if stats.maxInFlight < 2 || stats.maxInFlight > concurrency {
+		t.Errorf("parts in flight at once = %d, want between 2 and %d", stats.maxInFlight, concurrency)
+	}
+}
+
+func TestWriterConcurrentPartFailure(t *testing.T) {
+	const chunkSize = 8
+
+	client, stats := newPartServer(t, 2)
+	d := &driver{S3: client, Bucket: "bucket", ChunkSize: chunkSize, MultipartUploadConcurrency: 4, pool: newBufferPool()}
+	w := d.newWriter(t.Context(), "key", "upload-id", nil)
+
+	if _, err := w.Write(make([]byte, 3*chunkSize)); err != nil {
+		t.Fatalf("Write() error: %v", err)
+	}
+	if err := w.Commit(t.Context()); err == nil {
+		t.Fatal("Commit() succeeded, want the error of the failed part")
+	}
+	if !stats.aborted.Load() || stats.completed.Load() {
+		t.Errorf("aborted = %t, completed = %t, want the upload aborted", stats.aborted.Load(), stats.completed.Load())
 	}
 }

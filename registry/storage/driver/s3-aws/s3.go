@@ -36,6 +36,7 @@ import (
 	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
@@ -60,6 +61,10 @@ const (
 	// defaultMultipartCopyMaxConcurrency defines the default maximum number
 	// of concurrent Upload Part - Copy operations for a multipart copy.
 	defaultMultipartCopyMaxConcurrency = 100
+
+	// defaultMultipartUploadConcurrency defines the default number of parts
+	// of one upload sent to S3 at the same time.
+	defaultMultipartUploadConcurrency = 1
 
 	// defaultMultipartCopyThresholdSize defines the default object size
 	// above which multipart copy will be used. (PUT Object - Copy is used
@@ -109,6 +114,7 @@ type DriverParameters struct {
 	MultipartCopyChunkSize      int64
 	MultipartCopyMaxConcurrency int64
 	MultipartCopyThresholdSize  int64
+	MultipartUploadConcurrency  int
 	RootDirectory               string
 	StorageClass                string
 	UserAgent                   string
@@ -164,6 +170,7 @@ type driver struct {
 	MultipartCopyChunkSize      int64
 	MultipartCopyMaxConcurrency int64
 	MultipartCopyThresholdSize  int64
+	MultipartUploadConcurrency  int
 	RootDirectory               string
 	StorageClass                string
 	ObjectACL                   string
@@ -274,6 +281,11 @@ func FromParameters(ctx context.Context, parameters map[string]any) (*Driver, er
 		return nil, err
 	}
 
+	multipartUploadConcurrency, err := getParameterAsInteger(parameters, "multipartuploadconcurrency", defaultMultipartUploadConcurrency, 1, math.MaxInt32)
+	if err != nil {
+		return nil, err
+	}
+
 	rootDirectory := parameters["rootdirectory"]
 	if rootDirectory == nil {
 		rootDirectory = ""
@@ -359,6 +371,7 @@ func FromParameters(ctx context.Context, parameters map[string]any) (*Driver, er
 		MultipartCopyChunkSize:      multipartCopyChunkSize,
 		MultipartCopyMaxConcurrency: multipartCopyMaxConcurrency,
 		MultipartCopyThresholdSize:  multipartCopyThresholdSize,
+		MultipartUploadConcurrency:  multipartUploadConcurrency,
 		RootDirectory:               fmt.Sprint(rootDirectory),
 		StorageClass:                storageClass,
 		UserAgent:                   fmt.Sprint(userAgent),
@@ -544,6 +557,7 @@ func New(ctx context.Context, params DriverParameters) (*Driver, error) {
 		MultipartCopyChunkSize:      params.MultipartCopyChunkSize,
 		MultipartCopyMaxConcurrency: params.MultipartCopyMaxConcurrency,
 		MultipartCopyThresholdSize:  params.MultipartCopyThresholdSize,
+		MultipartUploadConcurrency:  max(params.MultipartUploadConcurrency, 1),
 		RootDirectory:               params.RootDirectory,
 		StorageClass:                params.StorageClass,
 		ObjectACL:                   params.ObjectACL,
@@ -1336,6 +1350,10 @@ type writer struct {
 	closed    bool
 	committed bool
 	cancelled bool
+
+	// uploads runs the parts uploaded in the background when
+	// [driver.MultipartUploadConcurrency] is above 1.
+	uploads errgroup.Group
 }
 
 func (d *driver) newWriter(ctx context.Context, key, uploadID string, parts []*s3.Part) storagedriver.FileWriter {
@@ -1343,7 +1361,7 @@ func (d *driver) newWriter(ctx context.Context, key, uploadID string, parts []*s
 	for _, part := range parts {
 		size += *part.Size
 	}
-	return &writer{
+	w := &writer{
 		ctx:      ctx,
 		driver:   d,
 		key:      key,
@@ -1352,6 +1370,8 @@ func (d *driver) newWriter(ctx context.Context, key, uploadID string, parts []*s
 		size:     size,
 		buf:      d.pool.Get().(*bytes.Buffer),
 	}
+	w.uploads.SetLimit(d.MultipartUploadConcurrency)
+	return w
 }
 
 type completedParts []*s3.CompletedPart
@@ -1530,7 +1550,7 @@ func (w *writer) Close() error {
 
 	defer w.releaseBuffer()
 
-	return w.flush()
+	return w.finish()
 }
 
 func (w *writer) reset() {
@@ -1552,6 +1572,7 @@ func (w *writer) Cancel(ctx context.Context) error {
 	}
 
 	w.cancelled = true
+	_ = w.uploads.Wait()
 	_, err := w.driver.S3.AbortMultipartUploadWithContext(ctx, &s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(w.driver.Bucket),
 		Key:      aws.String(w.key),
@@ -1567,7 +1588,7 @@ func (w *writer) Commit(ctx context.Context) error {
 		return err
 	}
 
-	if err := w.flush(); err != nil {
+	if err := w.finish(); err != nil {
 		return err
 	}
 
@@ -1636,6 +1657,11 @@ func (w *writer) flush() error {
 		return nil
 	}
 
+	if w.driver.MultipartUploadConcurrency > 1 {
+		w.flushAsync()
+		return nil
+	}
+
 	r := bytes.NewReader(w.buf.Next(w.driver.ChunkSize))
 
 	partSize := r.Len()
@@ -1661,6 +1687,57 @@ func (w *writer) flush() error {
 	w.size += int64(partSize)
 
 	return nil
+}
+
+// flushAsync uploads the buffer as the next part in the background and
+// continues with a new buffer. It blocks while
+// [driver.MultipartUploadConcurrency] parts are already uploading.
+func (w *writer) flushAsync() {
+	buf := w.buf
+	w.buf = w.driver.pool.Get().(*bytes.Buffer)
+
+	part := &s3.Part{
+		PartNumber: aws.Int64(int64(len(w.parts)) + 1),
+		Size:       aws.Int64(int64(buf.Len())),
+	}
+	w.parts = append(w.parts, part)
+	w.size += *part.Size
+
+	w.uploads.Go(func() error {
+		defer func() {
+			buf.Reset()
+			w.driver.pool.Put(buf)
+		}()
+
+		resp, err := w.driver.S3.UploadPartWithContext(w.ctx, &s3.UploadPartInput{
+			Bucket:     aws.String(w.driver.Bucket),
+			Key:        aws.String(w.key),
+			PartNumber: part.PartNumber,
+			UploadId:   aws.String(w.uploadID),
+			Body:       bytes.NewReader(buf.Bytes()),
+		})
+		if err != nil {
+			return fmt.Errorf("upload part: %w", err)
+		}
+		part.ETag = resp.ETag
+		return nil
+	})
+}
+
+// finish flushes the buffer and waits for the parts uploading in the
+// background. If one of them failed the upload is aborted: later parts may
+// have been stored, and a resumed writer could not fill the gap.
+func (w *writer) finish() error {
+	flushErr := w.flush()
+	if err := w.uploads.Wait(); err != nil {
+		_, aErr := w.driver.S3.AbortMultipartUploadWithContext(w.ctx, &s3.AbortMultipartUploadInput{
+			Bucket:   aws.String(w.driver.Bucket),
+			Key:      aws.String(w.key),
+			UploadId: aws.String(w.uploadID),
+		})
+		return errors.Join(err, aErr)
+	}
+	return flushErr
 }
 
 // done returns an error if the writer is in an invalid state.
