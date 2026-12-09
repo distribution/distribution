@@ -159,12 +159,12 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 
-	app.purgerDone = startUploadPurger(app, app.driver, dcontext.GetLogger(app), purgeConfig)
-
 	app.driver, err = applyStorageMiddleware(app, app.driver, config.Middleware["storage"])
 	if err != nil {
 		panic(err)
 	}
+
+	app.purgerDone = startUploadPurger(app, app.driver, dcontext.GetLogger(app), purgeConfig)
 
 	// Do not configure HTTP secret for a proxy registry as HTTP secret
 	// is only used for blob uploads and a proxy registry does not support blob uploads.
