@@ -113,6 +113,11 @@ func (ms *manifestListHandler) platformMustExist(descriptor v1.Descriptor) bool 
 
 	imagePlatform := descriptor.Platform
 
+	// The platform is optional in an OCI index (e.g. for artifacts). Without one it can't be in the configured list.
+	if imagePlatform == nil {
+		return false
+	}
+
 	// If the platform matches a platform that is configured to validate, we must check the existence.
 	for _, platform := range ms.validateImageIndexes.imagePlatforms {
 		if imagePlatform.Architecture == platform.architecture &&
