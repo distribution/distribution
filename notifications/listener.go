@@ -53,10 +53,11 @@ type removerListener struct {
 
 // Listen dispatches events on the repository to the listener.
 func Listen(repo distribution.Repository, remover distribution.RepositoryRemover, listener Listener) (distribution.Repository, distribution.RepositoryRemover) {
-	return &repositoryListener{
+	wrappedRepo := &repositoryListener{
 		Repository: repo,
 		listener:   listener,
-	}, &removerListener{
+	}
+	return wrappedRepo, &removerListener{
 		RepositoryRemover: remover,
 		listener:          listener,
 	}
