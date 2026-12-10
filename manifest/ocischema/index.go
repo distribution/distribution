@@ -59,8 +59,15 @@ type ImageIndex struct {
 	// MediaType is the media type of this schema.
 	MediaType string `json:"mediaType,omitempty"`
 
+	// ArtifactType is the type of an artifact when the manifest is used for an
+	// artifact.
+	ArtifactType string `json:"artifactType,omitempty"`
+
 	// Manifests references a list of manifests
 	Manifests []v1.Descriptor `json:"manifests"`
+
+	// Subject is the descriptor of a manifest referred to by this manifest.
+	Subject *v1.Descriptor `json:"subject,omitempty"`
 
 	// Annotations is an optional field that contains arbitrary metadata for the
 	// image index
@@ -117,10 +124,16 @@ func (m *DeserializedImageIndex) UnmarshalJSON(b []byte) error {
 
 	// Unmarshal canonical JSON into ManifestList object
 	var manifestList ImageIndex
-	if err := json.Unmarshal(m.canonical, &manifestList); err != nil {
+	doc := struct {
+		*ImageIndex
+		ArtifactType json.RawMessage `json:"artifactType"`
+		Subject      json.RawMessage `json:"subject"`
+	}{ImageIndex: &manifestList}
+	if err := json.Unmarshal(m.canonical, &doc); err != nil {
 		return err
 	}
 
+	manifestList.ArtifactType, manifestList.Subject = (referrerFields{ArtifactType: doc.ArtifactType, Subject: doc.Subject}).decode()
 	m.ImageIndex = manifestList
 
 	return nil
@@ -161,4 +174,20 @@ func validateIndex(b []byte) error {
 		return errors.New("index: expected index but found manifest")
 	}
 	return nil
+}
+
+// Subject returns a pointer to the subject of this manifest or nil if there is
+// none
+func (m *DeserializedImageIndex) Subject() *distribution.Descriptor {
+	return m.ImageIndex.Subject
+}
+
+// Type returns the artifactType of the index.
+func (m *DeserializedImageIndex) Type() string {
+	return m.ArtifactType
+}
+
+// ReferrerAnnotations returns the annotations for the referrers descriptor.
+func (m *DeserializedImageIndex) ReferrerAnnotations() map[string]string {
+	return m.Annotations
 }

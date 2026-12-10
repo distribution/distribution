@@ -115,6 +115,10 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	app.register(v2.RouteNameManifest, manifestDispatcher)
 	app.register(v2.RouteNameCatalog, catalogDispatcher)
 	app.register(v2.RouteNameTags, tagsDispatcher)
+	if !app.isCache {
+		// Clients can still use the upstream fallback tag through a cache.
+		app.register(v2.RouteNameReferrers, referrersDispatcher)
+	}
 	app.register(v2.RouteNameBlob, blobDispatcher)
 	app.register(v2.RouteNameBlobUpload, blobUploadDispatcher)
 	app.register(v2.RouteNameBlobUploadChunk, blobUploadDispatcher)
@@ -472,7 +476,7 @@ func (app *App) Shutdown() error {
 // passed through the application filters and context will be constructed at
 // request time.
 func (app *App) register(routeName string, dispatch dispatchFunc) {
-	handler := app.dispatcher(dispatch)
+	handler := app.dispatcher(routeName, dispatch)
 
 	// Chain the handler with prometheus instrumented handler
 	if app.Config.HTTP.Debug.Prometheus.Enabled {
@@ -716,7 +720,7 @@ type dispatchFunc func(ctx *Context, r *http.Request, w http.ResponseWriter)
 
 // dispatcher returns a handler that constructs a request specific context and
 // handler, using the dispatch factory function.
-func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
+func (app *App) dispatcher(routeName string, dispatch dispatchFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for headerName, headerValues := range app.Config.HTTP.Headers {
 			for _, value := range headerValues {
@@ -782,7 +786,8 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 				return
 			}
 
-			if app.events.sink != nil {
+			// Referrers reads manifest metadata without serving the manifest itself.
+			if app.events.sink != nil && routeName != v2.RouteNameReferrers {
 				// assign and decorate the authorized repository with an event bridge.
 				context.Repository, context.RepositoryRemover = notifications.Listen(
 					repository,

@@ -58,9 +58,16 @@ type Manifest struct {
 	// Config references the image configuration as a blob.
 	Config v1.Descriptor `json:"config"`
 
+	// ArtifactType is the type of an artifact when the manifest is used for an
+	// artifact.
+	ArtifactType string `json:"artifactType,omitempty"`
+
 	// Layers lists descriptors for the layers referenced by the
 	// configuration.
 	Layers []v1.Descriptor `json:"layers"`
+
+	// Subject is the descriptor of a manifest referred to by this manifest.
+	Subject *v1.Descriptor `json:"subject,omitempty"`
 
 	// Annotations contains arbitrary metadata for the image manifest.
 	Annotations map[string]string `json:"annotations,omitempty"`
@@ -107,7 +114,12 @@ func (m *DeserializedManifest) UnmarshalJSON(b []byte) error {
 
 	// Unmarshal canonical JSON into Manifest object
 	var mfst Manifest
-	if err := json.Unmarshal(m.canonical, &mfst); err != nil {
+	doc := struct {
+		*Manifest
+		ArtifactType json.RawMessage `json:"artifactType"`
+		Subject      json.RawMessage `json:"subject"`
+	}{Manifest: &mfst}
+	if err := json.Unmarshal(m.canonical, &doc); err != nil {
 		return err
 	}
 
@@ -116,6 +128,7 @@ func (m *DeserializedManifest) UnmarshalJSON(b []byte) error {
 			v1.MediaTypeImageManifest, mfst.MediaType)
 	}
 
+	mfst.ArtifactType, mfst.Subject = (referrerFields{ArtifactType: doc.ArtifactType, Subject: doc.Subject}).decode()
 	m.Manifest = mfst
 
 	return nil
@@ -137,6 +150,20 @@ func (m *DeserializedManifest) Payload() (string, []byte, error) {
 	return v1.MediaTypeImageManifest, m.canonical, nil
 }
 
+// Subject returns a pointer to the subject of this manifest or nil if there is
+// none
+func (m *DeserializedManifest) Subject() *distribution.Descriptor {
+	return m.Manifest.Subject
+}
+
+// Type returns the artifactType of the manifest
+func (m *DeserializedManifest) Type() string {
+	if m.ArtifactType == "" {
+		return m.Config.MediaType
+	}
+	return m.ArtifactType
+}
+
 // validateManifest returns an error if the byte slice is invalid JSON or if it
 // contains fields that belong to a index
 func validateManifest(b []byte) error {
@@ -150,4 +177,9 @@ func validateManifest(b []byte) error {
 		return errors.New("ocimanifest: expected manifest but found index")
 	}
 	return nil
+}
+
+// ReferrerAnnotations returns the annotations for the referrers descriptor.
+func (m *DeserializedManifest) ReferrerAnnotations() map[string]string {
+	return m.Annotations
 }

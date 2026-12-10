@@ -22,12 +22,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/distribution/distribution/v3/manifest/ocischema"
+
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
+	"github.com/distribution/distribution/v3/registry/storage"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
@@ -41,9 +44,16 @@ import (
 	hookstest "github.com/sirupsen/logrus/hooks/test"
 )
 
-var headerConfig = http.Header{
-	"X-Content-Type-Options": []string{"nosniff"},
-}
+var (
+	headerConfig = http.Header{
+		"X-Content-Type-Options": []string{"nosniff"},
+	}
+	emptyJSONDescriptor = distribution.Descriptor{
+		MediaType: v1.DescriptorEmptyJSON.MediaType,
+		Size:      v1.DescriptorEmptyJSON.Size,
+		Digest:    v1.DescriptorEmptyJSON.Digest,
+	}
+)
 
 const (
 	// digestSha256EmptyTar is the canonical sha256 digest of empty data
@@ -2635,6 +2645,21 @@ func newTestEnv(t *testing.T, deleteEnabled bool) *testEnv {
 	return newTestEnvWithConfig(t, &config)
 }
 
+func newFilesystemTestEnv(t *testing.T, deleteEnabled bool) *testEnv {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"filesystem": configuration.Parameters{"rootdirectory": t.TempDir()},
+			"delete":     configuration.Parameters{"enabled": deleteEnabled},
+			"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+				"enabled": false,
+			}},
+		},
+	}
+	config.HTTP.Headers = headerConfig
+
+	return newTestEnvWithConfig(t, &config)
+}
+
 func newTestEnvWithConfig(t *testing.T, config *configuration.Configuration) *testEnv {
 	ctx := context.Background()
 
@@ -2663,6 +2688,8 @@ func putManifest(t *testing.T, msg, url, contentType string, v any) *http.Respon
 	var body []byte
 
 	switch m := v.(type) {
+	case json.RawMessage:
+		body = m
 	case *manifestlist.DeserializedManifestList:
 		_, pl, err := m.Payload()
 		if err != nil {
@@ -3362,4 +3389,556 @@ func TestProxyManifestGetByTag(t *testing.T) {
 	checkHeaders(t, resp, http.Header{
 		"Docker-Content-Digest": []string{newDigest.String()},
 	})
+}
+
+func TestLegacyOCIManifestsRemainReadable(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		artifactType string
+		field        string
+		value        json.RawMessage
+	}{
+		{name: "missing artifact type"},
+		{name: "malformed subject", artifactType: "application/vnd.example.artifact", field: "subject", value: json.RawMessage(`"legacy extension"`)},
+		{name: "malformed artifact type", field: "artifactType", value: json.RawMessage(`{"legacy":true}`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env := newTestEnv(t, false)
+			t.Cleanup(env.Shutdown)
+
+			name, err := reference.WithName("test/legacy-artifact")
+			checkErr(t, err, "creating repository name")
+			pushScratch(t, env, name)
+			manifest, err := ocischema.FromStruct(ocischema.Manifest{
+				Versioned:    specs.Versioned{SchemaVersion: 2},
+				MediaType:    v1.MediaTypeImageManifest,
+				ArtifactType: test.artifactType,
+				Config:       emptyJSONDescriptor,
+				Layers:       []distribution.Descriptor{emptyJSONDescriptor},
+			})
+			checkErr(t, err, "building legacy manifest")
+			contentType, payload, err := manifest.Payload()
+			checkErr(t, err, "reading manifest payload")
+			if test.field != "" {
+				var raw map[string]json.RawMessage
+				checkErr(t, json.Unmarshal(payload, &raw), "decoding legacy manifest fixture")
+				raw[test.field] = test.value
+				payload, err = json.Marshal(raw)
+				checkErr(t, err, "encoding legacy manifest fixture")
+			}
+			ref, err := reference.WithDigest(name, digest.FromBytes(payload))
+			checkErr(t, err, "creating manifest reference")
+			manifestURL, err := env.builder.BuildManifestURL(ref)
+			checkErr(t, err, "building manifest URL")
+
+			rejected := putManifest(t, "uploading the legacy manifest", manifestURL, contentType, json.RawMessage(payload))
+			defer rejected.Body.Close()
+			checkResponse(t, "uploading the legacy manifest", rejected, http.StatusBadRequest)
+			checkBodyHasErrorCodes(t, "uploading the legacy manifest", rejected, errcode.ErrorCodeManifestInvalid)
+
+			// Seed storage as if the manifest was uploaded before validation.
+			repo, err := env.app.registry.Repository(env.ctx, name)
+			checkErr(t, err, "opening the repository")
+			manifests, err := repo.Manifests(env.ctx, storage.SkipReferrerIndexing())
+			checkErr(t, err, "opening the manifest store")
+			stored, _, err := distribution.UnmarshalManifest(contentType, payload)
+			checkErr(t, err, "decoding legacy bytes for storage")
+			_, err = manifests.Put(env.ctx, stored)
+			checkErr(t, err, "seeding the legacy manifest")
+
+			req, err := http.NewRequestWithContext(env.ctx, http.MethodGet, manifestURL, nil)
+			checkErr(t, err, "building the manifest GET request")
+			req.Header.Set("Accept", contentType)
+			resp, err := env.server.Client().Do(req)
+			checkErr(t, err, "fetching the legacy manifest")
+			defer resp.Body.Close()
+			checkResponse(t, "fetching the legacy manifest", resp, http.StatusOK)
+			checkHeaders(t, resp, http.Header{
+				"Content-Type":          {contentType},
+				"Docker-Content-Digest": {ref.Digest().String()},
+			})
+			body, err := io.ReadAll(resp.Body)
+			checkErr(t, err, "reading the manifest response")
+			if !bytes.Equal(body, payload) {
+				t.Errorf("GET body = %q, want stored manifest %q", body, payload)
+			}
+		})
+	}
+}
+
+func TestArtifactManifest(t *testing.T) {
+	for name, test := range map[string]struct {
+		manifest      func(*testing.T, *testEnv, reference.Named) distribution.Manifest
+		deleteSubject bool
+	}{
+		// The link is made when the subject already exists and is kept if the
+		// subject is deleted
+		"subject_exists": {
+			manifest: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Manifest {
+				subject := pushReferrersTestSubject(t, testEnv, repo)
+
+				manifest, err := ocischema.FromStruct(ocischema.Manifest{
+					Versioned:    specs.Versioned{SchemaVersion: 2},
+					ArtifactType: "application/vnd.example.sbom.v1",
+					Config:       emptyJSONDescriptor,
+					Subject:      &subject,
+				})
+				if err != nil {
+					t.Fatalf("Failed to create manifest: %s", err)
+				}
+				return manifest
+			},
+			deleteSubject: true,
+		},
+		// When an OCI Image Manifest with a subject field is PUT before its
+		// subject, the subject's referrers link will be made in advance.
+		"image_manifest_with_subject": {
+			manifest: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Manifest {
+				config, configDigest, err := testutil.CreateRandomTarFile()
+				if err != nil {
+					t.Fatalf("Failed to create test blob: %s", err)
+				}
+				url, _ := startPushLayer(t, testEnv, repo)
+				pushLayer(t, testEnv.builder, repo, configDigest, url, config)
+				manifest, err := ocischema.FromStruct(ocischema.Manifest{
+					Versioned: specs.Versioned{SchemaVersion: 2},
+					Config: distribution.Descriptor{
+						MediaType: v1.MediaTypeImageConfig,
+						Digest:    configDigest,
+					},
+					Subject: &distribution.Descriptor{
+						MediaType: v1.MediaTypeImageManifest,
+						Digest:    "sha256:ebe054f08821294feee7bc442014fdd38b4836d83781d8ba99d38eb50d0c9d85",
+						Size:      99,
+					},
+				})
+				if err != nil {
+					t.Fatalf("Failed to create manifest: %s", err)
+				}
+				return manifest
+			},
+		},
+		"image_index_with_subject": {
+			manifest: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Manifest {
+				index := &ocischema.DeserializedImageIndex{}
+				payload, err := json.Marshal(ocischema.ImageIndex{
+					Versioned:    specs.Versioned{SchemaVersion: 2},
+					MediaType:    v1.MediaTypeImageIndex,
+					ArtifactType: "application/vnd.example.sbom.v1",
+					Subject: &v1.Descriptor{
+						MediaType: v1.MediaTypeImageManifest,
+						Digest:    "sha256:ebe054f08821294feee7bc442014fdd38b4836d83781d8ba99d38eb50d0c9d85",
+						Size:      99,
+					},
+				})
+				if err != nil {
+					t.Fatalf("Failed to create image index payload: %s", err)
+				}
+				if err := index.UnmarshalJSON(payload); err != nil {
+					t.Fatalf("Failed to create image index: %s", err)
+				}
+				return index
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testEnv := newTestEnv(t, true)
+			defer testEnv.Shutdown()
+
+			repo, err := reference.WithName("myrepo/myimage")
+			if err != nil {
+				t.Fatalf("failed to make repo: %s", err)
+			}
+
+			manifest := test.manifest(t, testEnv, repo)
+
+			contentType, payload, err := manifest.Payload()
+			if err != nil {
+				t.Fatalf("Failed to get raw manifest: %s", err)
+			}
+			ref, err := reference.WithDigest(repo, digest.FromBytes(payload))
+			if err != nil {
+				t.Fatalf("failed to make reference: %s", err)
+			}
+
+			manifestURL, err := testEnv.builder.BuildManifestURL(ref)
+			if err != nil {
+				t.Fatalf("Failed to build manifest URL: %s", err)
+			}
+
+			req, err := http.NewRequest(http.MethodPut, manifestURL, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatalf("Failed to create artifact PUT request: %s", err)
+			}
+			req.Header.Set("Content-Type", contentType)
+
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Failed to PUT manifest: %s", err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusCreated {
+				t.Fatalf("Incorrect status code for manifest PUT: %d, expected: %d", res.StatusCode, http.StatusCreated)
+			}
+			if res.Header.Get("Docker-Content-Digest") != ref.Digest().String() {
+				t.Errorf("Incorrect Docker-Content-Digest header: %q, expected %q", res.Header.Get("Docker-Content-Digest"), ref.Digest().String())
+			}
+
+			referrer := manifest.(distribution.Referrer)
+			endpoint := testEnv.server.URL + "/v2/" + repo.Name() + "/referrers/" + referrer.Subject().Digest.String()
+			assertReferrer := func() {
+				t.Helper()
+				index := getReferrersTestIndex(t, endpoint)
+				if len(index.Manifests) != 1 || index.Manifests[0].Digest != ref.Digest() {
+					t.Fatalf("referrers = %+v, want %s", index.Manifests, ref.Digest())
+				}
+			}
+			assertReferrer()
+
+			location := res.Header.Get("Location")
+			expectedStatus := http.StatusNotFound
+			if contentType == v1.MediaTypeImageIndex {
+				expectedStatus = http.StatusOK
+			}
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				req, err := http.NewRequest(method, location, nil)
+				checkErr(t, err, "building a manifest request without Accept")
+				resp, err := http.DefaultClient.Do(req)
+				checkErr(t, err, "requesting a manifest without Accept")
+				defer resp.Body.Close()
+				checkResponse(t, method+" without Accept", resp, expectedStatus)
+				if method == http.MethodGet && expectedStatus == http.StatusNotFound {
+					checkBodyHasErrorCodes(t, "getting a manifest without Accept", resp, errcode.ErrorCodeManifestUnknown)
+				}
+			}
+
+			req, err = http.NewRequest(http.MethodGet, location, nil)
+			checkErr(t, err, "building a manifest request with Accept")
+			req.Header.Set("Accept", contentType)
+			res, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Failed to GET manifest: %s", err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("Incorrect status code for manifest GET: %d, expected: %d", res.StatusCode, http.StatusOK)
+			}
+			if res.Header.Get("Content-Type") != contentType {
+				t.Errorf("Incorrect mediaType for manifest GET: %q, expected: %q", res.Header.Get("Content-Type"), contentType)
+			}
+			gotManifest, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatalf("Failed to read manifest GET body: %s", err)
+			}
+			if !reflect.DeepEqual(gotManifest, payload) {
+				t.Errorf("Pulled manifest does not match pushed manifest, got:\n%s\nexpected:\n%s", string(gotManifest), string(payload))
+			}
+
+			if test.deleteSubject {
+				// When a subject is deleted, it's referrers link remains
+				subjectRef, err := reference.WithDigest(repo, referrer.Subject().Digest)
+				if err != nil {
+					t.Fatalf("Failed to build subject reference: %s", err)
+				}
+				subjectURL, err := testEnv.builder.BuildManifestURL(subjectRef)
+				if err != nil {
+					t.Errorf("Failed to build subject URL: %s", err)
+				}
+
+				req, err := http.NewRequest(http.MethodDelete, subjectURL, nil)
+				if err != nil {
+					t.Fatalf("Failed to create subject DELETE request: %s", err)
+				}
+				res, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("Failed to DELETE subject: %s", err)
+				}
+				defer res.Body.Close()
+				if res.StatusCode != http.StatusAccepted {
+					t.Fatalf("Incorrect status code for subject DELETE: %s", err)
+				}
+
+				assertReferrer()
+			}
+
+			// When an artifact manifest is DELETEd then it will not be found if you GET
+			// it. Its subject's referrer link will be left dangling.
+			req, err = http.NewRequest(http.MethodDelete, location, nil)
+			if err != nil {
+				t.Fatalf("Failed to create artifact DELETE request: %s", err)
+			}
+
+			res, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Failed to DELETE manifest: %s", err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusAccepted {
+				t.Fatalf("Incorrect status code for manifest DELETE: %d, expected: %d", res.StatusCode, http.StatusAccepted)
+			}
+
+			req, err = http.NewRequest(http.MethodGet, location, nil)
+			if err != nil {
+				t.Fatalf("Failed to create artifact GET request: %s", err)
+			}
+			req.Header.Set("Accept", v1.MediaTypeImageManifest)
+			res, err = http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Failed to GET manifest: %s", err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusNotFound {
+				t.Fatalf("Incorrect status code for manifest GET: %d, expected: %d", res.StatusCode, http.StatusNotFound)
+			}
+		})
+	}
+}
+
+func TestManifestPutOCISubjectHeader(t *testing.T) {
+	subject := v1.Descriptor{
+		MediaType: v1.MediaTypeImageManifest,
+		Digest:    v1.DescriptorEmptyJSON.Digest,
+		Size:      v1.DescriptorEmptyJSON.Size,
+	}
+	const artifactType = "application/vnd.example.artifact"
+
+	for name, test := range map[string]struct {
+		mediaType    string
+		artifactType string
+		byDigest     bool
+		subject      *v1.Descriptor
+	}{
+		"image_manifest_by_tag_with_subject":       {mediaType: v1.MediaTypeImageManifest, artifactType: artifactType, subject: &subject},
+		"image_manifest_by_digest_without_subject": {mediaType: v1.MediaTypeImageManifest, artifactType: artifactType, byDigest: true},
+		"image_index_by_tag_without_subject":       {mediaType: v1.MediaTypeImageIndex},
+		"image_index_by_digest_with_subject":       {mediaType: v1.MediaTypeImageIndex, byDigest: true, subject: &subject},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t, true)
+			defer env.Shutdown()
+
+			repo, err := reference.WithName("test/oci-subject")
+			checkErr(t, err, "creating repository name")
+			pushScratch(t, env, repo)
+
+			payload := referrerTestPayload(t, test.mediaType, test.artifactType, test.subject)
+			ref := "latest"
+			if test.byDigest {
+				ref = digest.FromBytes(payload).String()
+			}
+			manifestURL := env.server.URL + "/v2/" + repo.Name() + "/manifests/" + ref
+			res := putManifest(t, "pushing manifest for OCI-Subject check", manifestURL, test.mediaType, payload)
+			defer res.Body.Close()
+			checkResponse(t, "pushing manifest for OCI-Subject check", res, http.StatusCreated)
+
+			wantSubject := ""
+			if test.subject != nil {
+				wantSubject = test.subject.Digest.String()
+			}
+			if gotSubject := res.Header.Get("OCI-Subject"); gotSubject != wantSubject {
+				t.Errorf("OCI-Subject = %q, want %q", gotSubject, wantSubject)
+			}
+		})
+	}
+}
+
+func TestDockerManifestWithSubject(t *testing.T) {
+	// Docker schema2 manifests do not register a subject.
+	testEnv := newTestEnv(t, true)
+	defer testEnv.Shutdown()
+
+	repo, err := reference.WithName("test/repo")
+	if err != nil {
+		t.Fatalf("Failed to build repo: %s", err)
+	}
+
+	config, configDigest, err := testutil.CreateRandomTarFile()
+	if err != nil {
+		t.Fatalf("Failed to make config blob: %s", err)
+	}
+	url, _ := startPushLayer(t, testEnv, repo)
+	pushLayer(t, testEnv.builder, repo, configDigest, url, config)
+	layer, layerDigest, err := testutil.CreateRandomTarFile()
+	if err != nil {
+		t.Fatalf("Failed to make layer blob: %s", err)
+	}
+	url, _ = startPushLayer(t, testEnv, repo)
+	pushLayer(t, testEnv.builder, repo, layerDigest, url, layer)
+
+	manifest, err := schema2.FromStruct(schema2.Manifest{
+		Versioned: specs.Versioned{
+			SchemaVersion: 2,
+		},
+		MediaType: schema2.MediaTypeManifest,
+		Config: distribution.Descriptor{
+			MediaType: schema2.MediaTypeImageConfig,
+			Digest:    configDigest,
+			Size:      testutil.MustSeekerLen(config),
+		},
+		Layers: []distribution.Descriptor{
+			{
+				MediaType: schema2.MediaTypeLayer,
+				Digest:    layerDigest,
+				Size:      testutil.MustSeekerLen(layer),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed to make base manifest: %s", err)
+	}
+	var manifestFields map[string]interface{}
+	_, payload, err := manifest.Payload()
+	if err != nil {
+		t.Fatalf("Failed to get base manifest payload: %s", err)
+	}
+	if err = json.Unmarshal(payload, &manifestFields); err != nil {
+		t.Fatalf("Failed to unmarshal base manifest: %s", err)
+	}
+	subject := distribution.Descriptor{
+		MediaType: schema2.MediaTypeManifest,
+		Digest:    "sha256:118011bef6c697f7107cc0d788664a0f8c7d0316ce8d17673634155f5ecdba39",
+		Size:      56,
+	}
+	manifestFields["subject"] = subject
+	rawManifest, err := json.Marshal(manifestFields)
+	checkErr(t, err, "encoding Docker manifest with subject")
+	if err = manifest.UnmarshalJSON(rawManifest); err != nil {
+		t.Fatalf("Failed to re-build manifest: %s", err)
+	}
+
+	ref, err := reference.WithTag(repo, "latest")
+	if err != nil {
+		t.Fatalf("Failed to build reference: %s", err)
+	}
+	if url, err = testEnv.builder.BuildManifestURL(ref); err != nil {
+		t.Fatalf("Failed to build manifest url: %s", err)
+	}
+	res := putManifest(t, "putting manifest", url, schema2.MediaTypeManifest, manifest)
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("Incorrect status code from manifest PUT: %d, expected: %d", res.StatusCode, http.StatusCreated)
+	}
+	defer res.Body.Close()
+
+	if got := res.Header.Get("OCI-Subject"); got != "" {
+		t.Errorf("Docker manifest returned OCI-Subject %q", got)
+	}
+	endpoint := testEnv.server.URL + "/v2/" + repo.Name() + "/referrers/" + subject.Digest.String()
+	if got := getReferrersTestIndex(t, endpoint).Manifests; len(got) != 0 {
+		t.Errorf("Docker manifest registered a subject: %+v", got)
+	}
+}
+
+func TestArtifactManifestValidation(t *testing.T) {
+	pushValidLayer := func(t *testing.T, env *testEnv, repo reference.Named) []distribution.Descriptor {
+		t.Helper()
+		content := make([]byte, 1024) // Two zero blocks form an empty tar archive.
+		dgst := digest.FromBytes(content)
+		location, _ := startPushLayer(t, env, repo)
+		pushLayer(t, env.builder, repo, dgst, location, bytes.NewReader(content))
+		return []distribution.Descriptor{{
+			MediaType: v1.MediaTypeImageLayer,
+			Digest:    dgst,
+			Size:      int64(len(content)),
+		}}
+	}
+
+	for name, test := range map[string]struct {
+		config   func(*testing.T, *testEnv, reference.Named) distribution.Descriptor
+		layers   func(*testing.T, *testEnv, reference.Named) []distribution.Descriptor
+		wantCode int
+	}{
+		"layers_must_exist": {
+			config: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Descriptor {
+				pushScratch(t, testEnv, repo)
+				return emptyJSONDescriptor
+			},
+			layers: func(t *testing.T, te *testEnv, n reference.Named) []distribution.Descriptor {
+				// a layer which has not been uploaded
+				return []distribution.Descriptor{
+					{
+						MediaType: v1.MediaTypeImageLayer,
+						Digest:    "sha256:7688b6ef52555962d008fff894223582c484517cea7da49ee67800adc7fc8866",
+						Size:      56,
+					},
+				}
+			},
+			wantCode: 400,
+		},
+		"config_must_be_set": {
+			config: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Descriptor {
+				return distribution.Descriptor{} // zero value
+			},
+			layers:   pushValidLayer,
+			wantCode: 400,
+		},
+		"config_must_exist": {
+			config: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Descriptor {
+				return emptyJSONDescriptor // not uploaded
+			},
+			layers:   pushValidLayer,
+			wantCode: 400,
+		},
+		"valid_blobs": {
+			config: func(t *testing.T, testEnv *testEnv, repo reference.Named) distribution.Descriptor {
+				pushScratch(t, testEnv, repo)
+				return emptyJSONDescriptor
+			},
+			layers:   pushValidLayer,
+			wantCode: 201,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testEnv := newTestEnv(t, true)
+			defer testEnv.Shutdown()
+
+			repo, err := reference.WithName("myrepo/myimage")
+			if err != nil {
+				t.Fatalf("failed to make repo: %s", err)
+			}
+
+			manifest, err := ocischema.FromStruct(ocischema.Manifest{
+				Versioned:    specs.Versioned{SchemaVersion: 2},
+				Config:       test.config(t, testEnv, repo),
+				ArtifactType: "application/vnd.example.sbom.v1",
+				Layers:       test.layers(t, testEnv, repo),
+			})
+			if err != nil {
+				t.Fatalf("Failed to make manifest: %s", err)
+			}
+
+			contentType, payload, err := manifest.Payload()
+			if err != nil {
+				t.Fatalf("Failed to get raw manifest: %s", err)
+			}
+			ref, err := reference.WithDigest(repo, digest.FromBytes(payload))
+			if err != nil {
+				t.Fatalf("failed to make reference: %s", err)
+			}
+
+			manifestURL, err := testEnv.builder.BuildManifestURL(ref)
+			if err != nil {
+				t.Fatalf("Failed to build manifest URL: %s", err)
+			}
+
+			req, err := http.NewRequest(http.MethodPut, manifestURL, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatalf("Failed to create artifact PUT request: %s", err)
+			}
+			req.Header.Set("Content-Type", contentType)
+
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("Failed to PUT manifest: %s", err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != test.wantCode {
+				t.Fatalf("Incorrect status code for manifest PUT: %d, expected: %d", res.StatusCode, test.wantCode)
+			}
+		})
+	}
+}
+
+func pushScratch(t *testing.T, testEnv *testEnv, repo reference.Named) {
+	url, _ := startPushLayer(t, testEnv, repo)
+	pushLayer(t, testEnv.builder, repo, v1.DescriptorEmptyJSON.Digest, url, bytes.NewBuffer(v1.DescriptorEmptyJSON.Data))
 }

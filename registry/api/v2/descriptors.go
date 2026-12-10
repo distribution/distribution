@@ -605,6 +605,12 @@ var routeDescriptors = []RouteDescriptor{
 									},
 									contentLengthZeroHeader,
 									digestHeader,
+									{
+										Name:        "OCI-Subject",
+										Type:        "digest",
+										Format:      "<subject digest>",
+										Description: "Present for uploads that register a manifest as a referrer.",
+									},
 								},
 							},
 						},
@@ -1530,6 +1536,126 @@ var routeDescriptors = []RouteDescriptor{
 							repositoryNotFoundResponseDescriptor,
 							deniedResponseDescriptor,
 							tooManyRequestsDescriptor,
+						},
+					},
+				},
+			},
+		},
+	},
+	{
+		Name:        RouteNameReferrers,
+		Path:        "/v2/{name:" + reference.NameRegexp.String() + "}/referrers/{digest}",
+		Entity:      "Referrers",
+		Description: "List referrers for a given manifest digest, per OCI Distribution Spec v1.1.",
+		Methods: []MethodDescriptor{
+			{
+				Method:      http.MethodGet,
+				Description: "Return an index of manifests that have the specified subject digest.",
+				Requests: []RequestDescriptor{
+					{
+						Description: "Return the OCI image index of manifests that reference the specified subject. Results can be filtered by artifact type. Pull-through caches return 404 so clients can use an upstream fallback tag when available.",
+						Headers: []ParameterDescriptor{
+							hostHeader,
+							authHeader,
+						},
+						PathParameters: []ParameterDescriptor{
+							nameParameterDescriptor,
+							{
+								Name:        "digest",
+								Type:        "digest",
+								Required:    true,
+								Format:      digest.DigestRegexp.String(),
+								Description: "Digest of the subject manifest.",
+							},
+						},
+						QueryParameters: []ParameterDescriptor{
+							{
+								Name:        "artifactType",
+								Type:        "string",
+								Required:    false,
+								Format:      "<artifact type>",
+								Description: "Return only referrers with this artifact type.",
+							},
+							{
+								Name:        "n",
+								Type:        "integer",
+								Format:      "<integer>",
+								Description: "Maximum number of descriptors on a page, from 1 to 100. Defaults to 100.",
+							},
+							{
+								Name:        "last",
+								Type:        "string",
+								Format:      "<cursor>",
+								Description: "Opaque cursor from the Link header when present.",
+							},
+						},
+						Successes: []ResponseDescriptor{
+							{
+								StatusCode:  http.StatusOK,
+								Description: "An OCI image index containing a page of matching descriptors. Follow the Link header when present, even if the manifests list is empty.",
+								Headers: []ParameterDescriptor{
+									{
+										Name:        "Link",
+										Type:        "link",
+										Format:      `<<next-page-url>>; rel="next"`,
+										Description: "URL with an opaque last cursor for the next page. Follow the URL as returned.",
+									},
+									{
+										Name:        "OCI-Filters-Applied",
+										Type:        "string",
+										Format:      "artifactType",
+										Description: "Present when the `artifactType` query parameter was applied.",
+									},
+								},
+								Body: BodyDescriptor{
+									ContentType: "application/vnd.oci.image.index.v1+json",
+									Format: `{
+	"schemaVersion": 2,
+	"mediaType": "application/vnd.oci.image.index.v1+json",
+	"manifests": [
+		{
+			"mediaType": "<manifest media type>",
+			"digest": "<digest>",
+			"size": <size>,
+			"artifactType": "<artifact type>"
+		}
+	]
+}`,
+								},
+							},
+						},
+						Failures: []ResponseDescriptor{
+							unauthorizedResponseDescriptor,
+							invalidPaginationResponseDescriptor,
+							{
+								Name:        "Invalid Digest",
+								StatusCode:  http.StatusBadRequest,
+								Description: "The subject digest or pagination cursor is invalid.",
+								Body: BodyDescriptor{
+									ContentType: "application/json",
+									Format:      errorsBody,
+								},
+								ErrorCodes: []errcode.ErrorCode{errcode.ErrorCodeDigestInvalid},
+							},
+							{
+								Name:        "Referrers API Unavailable",
+								StatusCode:  http.StatusNotFound,
+								Description: "The registry does not provide referrers discovery for this repository, such as in pull-through cache mode. Clients can try the upstream fallback tag.",
+							},
+							deniedResponseDescriptor,
+							tooManyRequestsDescriptor,
+							{
+								Name:        "Internal Server Error",
+								StatusCode:  http.StatusInternalServerError,
+								Description: "The registry could not enumerate the referrers.",
+								Body: BodyDescriptor{
+									ContentType: "application/json",
+									Format:      errorsBody,
+								},
+								ErrorCodes: []errcode.ErrorCode{
+									errcode.ErrorCodeUnknown,
+								},
+							},
 						},
 					},
 				},

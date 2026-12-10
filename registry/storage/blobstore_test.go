@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/distribution/distribution/v3/registry/storage/cache"
@@ -139,6 +140,42 @@ func TestBlobStorePutAfterGCWithStaleCache(t *testing.T) {
 	}
 	if string(got) != string(content) {
 		t.Fatalf("content: got %q, want %q", got, content)
+	}
+}
+
+func TestBlobStoreLinkRenameConflict(t *testing.T) {
+	ctx := t.Context()
+	const path = "/link"
+	dgst := digest.FromString("referrer")
+	renameErr := driver.Error{
+		DriverName: "filesystem",
+		Detail:     errors.Join(&os.LinkError{Op: "rename", Old: "/link.tmp", New: path, Err: os.ErrPermission}),
+	}
+	writeErr := errors.New("storage write failed")
+
+	for _, tc := range []struct {
+		name     string
+		existing string
+		putErr   error
+		wantErr  error
+	}{
+		{name: "same digest", existing: dgst.String(), putErr: renameErr},
+		{name: "different digest", existing: digest.FromString("other").String(), putErr: renameErr, wantErr: renameErr},
+		{name: "missing link", putErr: renameErr, wantErr: renameErr},
+		{name: "unrelated write error", existing: dgst.String(), putErr: writeErr, wantErr: writeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := inmemory.New()
+			if tc.existing != "" {
+				if err := backend.PutContent(ctx, path, []byte(tc.existing)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := &blobStore{driver: &putErrorDriver{StorageDriver: backend, failSuffix: path, err: tc.putErr}}
+			if err := store.link(ctx, path, dgst); err != tc.wantErr {
+				t.Fatalf("link error = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
