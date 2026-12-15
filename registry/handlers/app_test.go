@@ -177,6 +177,18 @@ func TestBlobUploadRemovesMultipartFiles(t *testing.T) {
 	}
 }
 
+func TestNewAppRejectsConflictingAuth(t *testing.T) {
+	defer func() {
+		got := recover()
+		if err, ok := got.(error); !ok || !strings.Contains(err.Error(), "multiple auth providers") {
+			t.Fatalf("expected panic for conflicting auth providers, got %v", got)
+		}
+	}()
+	NewApp(t.Context(), &configuration.Configuration{
+		Auth: configuration.Auth{"none": {}, "htpasswd": {}},
+	})
+}
+
 // TestNewApp covers the creation of an application via NewApp with a
 // configuration.
 func TestNewApp(t *testing.T) {

@@ -97,8 +97,9 @@ type App struct {
 
 // NewApp takes a configuration and returns a configured app, ready to serve
 // requests. The app only implements ServeHTTP and can be wrapped in other
-// handlers accordingly.
+// handlers accordingly. NewApp panics if multiple auth providers are configured.
 func NewApp(ctx context.Context, config *configuration.Configuration) *App {
+	authType := config.Auth.Type()
 	ctx, cancel := context.WithCancel(ctx)
 	app := &App{
 		Config:  config,
@@ -345,10 +346,8 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		panic(err)
 	}
 
-	authType := config.Auth.Type()
-
 	if authType != "" && !strings.EqualFold(authType, "none") {
-		accessController, err := auth.GetAccessController(config.Auth.Type(), config.Auth.Parameters())
+		accessController, err := auth.GetAccessController(authType, config.Auth[authType])
 		if err != nil {
 			panic(fmt.Sprintf("unable to configure authorization (%s): %v", authType, err))
 		}
