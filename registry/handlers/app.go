@@ -636,10 +636,7 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 
 	registry.(*expvar.Map).Set("redis", expvar.Func(func() any {
 		stats := app.redis.PoolStats()
-		return map[string]any{
-			"Config": cfg,
-			"Active": stats.TotalConns - stats.IdleConns,
-		}
+		return struct{ Active uint32 }{Active: stats.TotalConns - stats.IdleConns}
 	}))
 }
 
