@@ -83,6 +83,19 @@ func (e *Endpoint) Name() string {
 	return e.name
 }
 
+// String identifies the endpoint without exposing its URL or headers.
+func (e *Endpoint) String() string {
+	if e == nil {
+		return "endpoint{<nil>}"
+	}
+	return "endpoint{" + e.name + "}"
+}
+
+// MarshalText lets encoders such as encoding/json use the same safe identifier.
+func (e *Endpoint) MarshalText() ([]byte, error) {
+	return []byte(e.String()), nil
+}
+
 // URL returns the url of the endpoint.
 func (e *Endpoint) URL() string {
 	return e.url

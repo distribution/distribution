@@ -507,10 +507,7 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 		}
 
 		cfg := app.notificationEndpointConfig(endpoint)
-		dest := notifications.NewEndpoint(endpoint.Name, endpoint.URL, cfg)
-		// The broadcaster can log its sinks on failure. Keep the endpoint's
-		// credentials out of those log fields.
-		sinks = append(sinks, dest.Sink)
+		sinks = append(sinks, notifications.NewEndpoint(endpoint.Name, endpoint.URL, cfg))
 	}
 
 	if len(sinks) == 0 {
