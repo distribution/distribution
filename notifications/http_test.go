@@ -1,11 +1,9 @@
 package notifications
 
 import (
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"mime"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -24,7 +22,7 @@ func TestHTTPSink(t *testing.T) {
 		defer r.Body.Close()
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
-			t.Fatalf("unexpected request method: %v", r.Method)
+			t.Errorf("unexpected request method: %v", r.Method)
 			return
 		}
 
@@ -33,13 +31,13 @@ func TestHTTPSink(t *testing.T) {
 		mediaType, _, err := mime.ParseMediaType(contentType)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
-			t.Fatalf("error parsing media type: %v, contenttype=%q", err, contentType)
+			t.Errorf("error parsing media type: %v, contenttype=%q", err, contentType)
 			return
 		}
 
 		if mediaType != EventsMediaType {
 			w.WriteHeader(http.StatusUnsupportedMediaType)
-			t.Fatalf("incorrect media type: %q != %q", mediaType, EventsMediaType)
+			t.Errorf("incorrect media type: %q != %q", mediaType, EventsMediaType)
 			return
 		}
 
@@ -47,113 +45,67 @@ func TestHTTPSink(t *testing.T) {
 		dec := json.NewDecoder(r.Body)
 		if err := dec.Decode(&envelope); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
-			t.Fatalf("error decoding request body: %v", err)
+			t.Errorf("error decoding request body: %v", err)
 			return
 		}
 
-		// Let caller choose the status
-		status, err := strconv.Atoi(r.FormValue("status"))
-		if err != nil {
-			t.Logf("error parsing status: %v", err)
-
-			// May just be empty, set status to 200
-			status = http.StatusOK
+		if r.Header.Get("Authorization") != "Bearer header-secret" {
+			t.Error("missing authorization header on notification")
 		}
-
+		switch r.URL.Path {
+		case "/disconnect":
+			panic(http.ErrAbortHandler)
+		case "/redirect":
+			// The nested redirect error can contain the target URL.
+			w.Header().Set("Location", "/target-secret/%zz")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		status, err := strconv.Atoi(r.URL.Query().Get("status"))
+		if err != nil {
+			t.Errorf("invalid test status: %v", err)
+			return
+		}
 		w.WriteHeader(status)
 	})
 	server := httptest.NewTLSServer(serverHandler)
+	defer server.Close()
 
-	metrics := newSafeMetrics("")
-	sink := newHTTPSink(server.URL, 0, nil, nil,
-		&endpointMetricsHTTPStatusListener{safeMetrics: metrics})
-
-	// first make sure that the default transport gives x509 untrusted cert error
-	event := Event{}
-	err := sink.Write(event)
-	if !strings.Contains(err.Error(), "x509") && !strings.Contains(err.Error(), "unknown ca") {
-		t.Fatal("TLS server with default transport should give unknown CA error")
+	cfg := EndpointConfig{Headers: http.Header{"Authorization": {"Bearer header-secret"}}}
+	cfg.defaults()
+	// The default transport must reject the untrusted test certificate.
+	sink := newHTTPSink("test-webhook", server.URL, cfg)
+	if err := sink.Write(Event{}); err == nil || !strings.Contains(err.Error(), "x509") {
+		t.Fatal("expected a certificate verification error")
 	}
 	if err := sink.Close(); err != nil {
-		t.Fatalf("unexpected error closing http sink: %v", err)
+		t.Fatal(err)
 	}
 
-	// make sure that passing in the transport no longer gives this error
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
-	sink = newHTTPSink(server.URL, 0, nil, tr,
-		&endpointMetricsHTTPStatusListener{safeMetrics: metrics})
-	err = sink.Write(event)
-	if err != nil {
-		t.Fatalf("unexpected error writing event: %v", err)
-	}
-
-	// reset server to standard http server and sink to a basic sink
-	metrics = newSafeMetrics("")
-	server = httptest.NewServer(serverHandler)
-	sink = newHTTPSink(server.URL, 0, nil, nil,
-		&endpointMetricsHTTPStatusListener{safeMetrics: metrics})
-	var expectedMetrics EndpointMetrics
-	expectedMetrics.Statuses = make(map[string]int)
-
-	closeL, err := net.Listen("tcp", "localhost:0")
-	if err != nil {
-		t.Fatalf("unexpected error creating listener: %v", err)
-	}
-	defer closeL.Close()
-	go func() {
-		for {
-			c, err := closeL.Accept()
-			if err != nil {
-				return
-			}
-			c.Close()
-		}
-	}()
+	// Use the transport that trusts the test certificate for the remaining cases.
+	cfg.Transport = server.Client().Transport.(*http.Transport)
+	metrics := newSafeMetrics("")
+	sink = newHTTPSink("test-webhook", server.URL, cfg, metrics.httpStatusListener())
+	expectedMetrics := EndpointMetrics{Statuses: make(map[string]int)}
 
 	for _, tc := range []struct {
-		event      events.Event // events to send
-		url        string
-		isFailure  bool // true if there should be a failure.
-		isError    bool // true if the request returns an error
-		statusCode int  // if not set, no status code should be incremented.
+		event      events.Event
+		path       string
+		statusCode int // zero if the client fails before returning a response
 	}{
-		{
-			statusCode: http.StatusOK,
-			event:      createTestEvent("push", "library/test", schema2.MediaTypeManifest),
-		},
-		{
-			statusCode: http.StatusOK,
-			event:      createTestEvent("push", "library/test", schema2.MediaTypeManifest),
-		},
-		{
-			statusCode: http.StatusOK,
-			event:      createTestEvent("push", "library/test", layerMediaType),
-		},
-		{
-			statusCode: http.StatusOK,
-			event:      createTestEvent("push", "library/test", layerMediaType),
-		},
-		{
-			statusCode: http.StatusTemporaryRedirect,
-		},
-		{
-			statusCode: http.StatusBadRequest,
-			isFailure:  true,
-		},
-		{
-			// Case where connection is immediately closed
-			url:     "http://" + closeL.Addr().String(),
-			isError: true,
-		},
+		{statusCode: http.StatusOK, event: createTestEvent("push", "library/test", schema2.MediaTypeManifest)},
+		{statusCode: http.StatusOK, event: createTestEvent("push", "library/test", layerMediaType)},
+		{statusCode: http.StatusTemporaryRedirect},
+		{statusCode: http.StatusBadRequest, path: "/path-secret"},
+		{path: "/redirect"},
+		{path: "/disconnect"},
 	} {
-
-		if tc.isFailure {
-			expectedMetrics.Failures++
-		} else if tc.isError {
+		switch {
+		case tc.statusCode == 0:
 			expectedMetrics.Errors++
-		} else {
+		case tc.statusCode >= 400:
+			expectedMetrics.Failures++
+		default:
 			expectedMetrics.Successes++
 		}
 
@@ -161,27 +113,25 @@ func TestHTTPSink(t *testing.T) {
 			expectedMetrics.Statuses[fmt.Sprintf("%d %s", tc.statusCode, http.StatusText(tc.statusCode))]++
 		}
 
-		url := tc.url
-		if url == "" {
-			url = server.URL + "/"
-		}
-		// setup endpoint to respond with expected status code.
-		url += fmt.Sprintf("?status=%v", tc.statusCode)
-		sink.url = url
-
-		t.Logf("testcase: %v, fail=%v, error=%v", url, tc.isFailure, tc.isError)
-		// Try a simple event emission.
+		sink.url = fmt.Sprintf("%s%s?status=%d&key=query-secret", server.URL, tc.path, tc.statusCode)
 		err := sink.Write(tc.event)
-
-		if !tc.isFailure && !tc.isError {
-			if err != nil {
-				t.Fatalf("unexpected error send event: %v", err)
+		wantErr := tc.statusCode == 0 || tc.statusCode >= 400
+		if (err != nil) != wantErr {
+			t.Fatalf("status %d: got error %v, want error %t", tc.statusCode, err, wantErr)
+		}
+		if err != nil {
+			message := err.Error()
+			if !strings.Contains(message, "test-webhook") {
+				t.Error("missing endpoint name in delivery error")
 			}
-		} else {
-			if err == nil {
-				t.Fatal("the endpoint should have rejected the request")
+			if tc.statusCode != 0 && !strings.Contains(message, strconv.Itoa(tc.statusCode)) {
+				t.Error("missing HTTP status code in delivery error")
 			}
-			t.Logf("write error: %v", err)
+			for _, secret := range []string{"path-secret", "query-secret", "target-secret", "header-secret"} {
+				if strings.Contains(message, secret) {
+					t.Errorf("delivery error contains %s", secret)
+				}
+			}
 		}
 
 		if !reflect.DeepEqual(metrics.EndpointMetrics, expectedMetrics) {

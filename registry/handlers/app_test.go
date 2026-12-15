@@ -22,6 +22,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage"
 	memorycache "github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
+	"github.com/sirupsen/logrus"
 )
 
 // TestAppDispatcher builds an application with a test dispatcher and ensures
@@ -336,6 +337,28 @@ func TestAppShutdownDefersCancelAfterRegistryClose(t *testing.T) {
 	case <-app.Context.Done():
 	default:
 		t.Fatal("expected app context to be cancelled after Shutdown completes")
+	}
+}
+
+func TestNotificationEndpointConfig(t *testing.T) {
+	var logs strings.Builder
+	logger := logrus.New()
+	logger.SetOutput(&logs)
+	app := &App{Context: dcontext.WithLogger(t.Context(), logrus.NewEntry(logger))}
+	endpoint := configuration.Endpoint{
+		Name:    "test-webhook",
+		URL:     "https://example.com/webhook/url-secret",
+		Headers: http.Header{"Authorization": {"Bearer header-secret"}},
+	}
+	cfg := app.notificationEndpointConfig(endpoint)
+	if cfg.Headers.Get("Authorization") != "Bearer header-secret" {
+		t.Error("missing authorization header for delivery")
+	}
+	if !strings.Contains(logs.String(), "test-webhook") {
+		t.Fatal("expected endpoint name in startup log")
+	}
+	if strings.Contains(logs.String(), "url-secret") || strings.Contains(logs.String(), "header-secret") {
+		t.Error("startup log contains notification credentials")
 	}
 }
 

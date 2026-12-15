@@ -506,17 +506,11 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 			continue
 		}
 
-		dcontext.GetLogger(app).Infof("configuring endpoint %v (%v), timeout=%s, headers=%v", endpoint.Name, endpoint.URL, endpoint.Timeout, endpoint.Headers)
-		endpoint := notifications.NewEndpoint(endpoint.Name, endpoint.URL, notifications.EndpointConfig{
-			Timeout:           endpoint.Timeout,
-			Threshold:         endpoint.Threshold,
-			Backoff:           endpoint.Backoff,
-			Headers:           endpoint.Headers,
-			IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
-			Ignore:            endpoint.Ignore,
-		})
-
-		sinks = append(sinks, endpoint)
+		cfg := app.notificationEndpointConfig(endpoint)
+		dest := notifications.NewEndpoint(endpoint.Name, endpoint.URL, cfg)
+		// The broadcaster can log its sinks on failure. Keep the endpoint's
+		// credentials out of those log fields.
+		sinks = append(sinks, dest.Sink)
 	}
 
 	if len(sinks) == 0 {
@@ -544,6 +538,18 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 	app.events.source = notifications.SourceRecord{
 		Addr:       hostname,
 		InstanceID: dcontext.GetStringValue(app, "instance.id"),
+	}
+}
+
+func (app *App) notificationEndpointConfig(endpoint configuration.Endpoint) notifications.EndpointConfig {
+	dcontext.GetLogger(app).Infof("configuring endpoint %s, timeout=%s", endpoint.Name, endpoint.Timeout)
+	return notifications.EndpointConfig{
+		Timeout:           endpoint.Timeout,
+		Threshold:         endpoint.Threshold,
+		Backoff:           endpoint.Backoff,
+		Headers:           endpoint.Headers,
+		IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
+		Ignore:            endpoint.Ignore,
 	}
 }
 
