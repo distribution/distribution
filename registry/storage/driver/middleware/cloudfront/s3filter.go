@@ -8,12 +8,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/distribution/distribution/v3/internal/dcontext"
-	"github.com/distribution/distribution/v3/internal/requestutil"
 )
 
 const (
@@ -191,26 +191,148 @@ func (s *awsIPs) contains(ip net.IP) bool {
 	return false
 }
 
-// parseIPFromRequest attempts to extract the ip address of the
-// client that made the request
-func parseIPFromRequest(request *http.Request) (net.IP, error) {
-	ipStr := requestutil.RemoteIP(request)
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return nil, fmt.Errorf("invalid ip address from requester: %s", ipStr)
+func parseTrustedProxyEntry(entry string) (netip.Prefix, error) {
+	s := strings.TrimSpace(entry)
+	if s == "" {
+		return netip.Prefix{}, fmt.Errorf("empty trusted proxy entry")
 	}
-
-	return ip, nil
+	if prefix, err := netip.ParsePrefix(s); err == nil {
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			return netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked(), nil
+		}
+		return prefix.Masked(), nil
+	}
+	if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
+		addr = addr.Unmap()
+		return netip.PrefixFrom(addr, addr.BitLen()), nil
+	}
+	return netip.Prefix{}, fmt.Errorf("invalid trusted proxy IP or CIDR %q", s)
 }
 
-// eligibleForS3 checks if a request is eligible for using S3 directly
-// Return true only when the IP belongs to a specific aws region and user-agent is docker
-func eligibleForS3(request *http.Request, awsIPs *awsIPs) bool {
+func parseTrustedProxies(raw any) ([]netip.Prefix, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	var entries []string
+	switch v := raw.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil, nil
+		}
+		for part := range strings.SplitSeq(v, ",") {
+			entries = append(entries, part)
+		}
+	case []string:
+		entries = v
+	case []any:
+		entries = make([]string, 0, len(v))
+		for _, elem := range v {
+			s, ok := elem.(string)
+			if !ok {
+				return nil, fmt.Errorf("trustedproxies entries must be strings")
+			}
+			entries = append(entries, s)
+		}
+	default:
+		return nil, fmt.Errorf("trustedproxies must be a list or comma-separated string of IP addresses or CIDRs")
+	}
+
+	prefixes := make([]netip.Prefix, 0, len(entries))
+	for _, entry := range entries {
+		prefix, err := parseTrustedProxyEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	return prefixes, nil
+}
+
+func isTrustedProxy(addr netip.Addr, trustedProxies []netip.Prefix) bool {
+	for _, prefix := range trustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRemoteAddr(remoteAddr string) (netip.Addr, error) {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("invalid ip address from requester: %s", remoteAddr)
+	}
+	return addr.Unmap(), nil
+}
+
+// parseIPFromRequest extracts the client IP address from the request.
+// By default it uses the direct peer address (request.RemoteAddr) and ignores
+// forwarding headers. When trustedProxies is configured and the peer matches,
+// it walks X-Forwarded-For from right to left and returns the first IP outside
+// trustedProxies. If no X-Forwarded-For header is present, the trusted peer
+// address itself is returned; if every hop in X-Forwarded-For matches
+// trustedProxies, the leftmost hop is returned.
+func parseIPFromRequest(request *http.Request, trustedProxies []netip.Prefix) (net.IP, error) {
+	peerAddr, err := parseRemoteAddr(request.RemoteAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isTrustedProxy(peerAddr, trustedProxies) {
+		return net.IP(peerAddr.AsSlice()), nil
+	}
+
+	xffValues := request.Header.Values("X-Forwarded-For")
+	if len(xffValues) == 0 {
+		// A trusted peer sent no X-Forwarded-For header (for example, a direct
+		// request from the proxy host or a proxy that omits the header). Fall back
+		// to the peer address rather than reading X-Real-Ip: private/VPC proxies
+		// will not match AWS public ranges and will safely route through
+		// CloudFront, whereas a public AWS peer in trustedProxies is evaluated on
+		// its own IP.
+		return net.IP(peerAddr.AsSlice()), nil
+	}
+
+	var hops []string
+	for _, v := range xffValues {
+		for part := range strings.SplitSeq(v, ",") {
+			hops = append(hops, strings.TrimSpace(part))
+		}
+	}
+
+	var clientAddr netip.Addr
+	for i := len(hops) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(hops[i])
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("invalid X-Forwarded-For ip address: %q", hops[i])
+		}
+		addr = addr.Unmap()
+		clientAddr = addr
+		if !isTrustedProxy(addr, trustedProxies) {
+			return net.IP(addr.AsSlice()), nil
+		}
+	}
+
+	// Every hop in X-Forwarded-For matched trustedProxies (for example, an
+	// internal client inside the trusted CIDR or an overly broad range like
+	// 0.0.0.0/0). Return the leftmost hop as the earliest known address in the
+	// trusted chain.
+	return net.IP(clientAddr.AsSlice()), nil
+}
+
+// eligibleForS3 checks if a request is eligible for using S3 directly.
+// Returns true only when the client IP belongs to an allowed AWS range.
+func eligibleForS3(request *http.Request, awsIPs *awsIPs, trustedProxies []netip.Prefix) bool {
 	if awsIPs != nil && awsIPs.initialized {
-		if addr, err := parseIPFromRequest(request); err == nil {
+		if addr, err := parseIPFromRequest(request, trustedProxies); err == nil {
 			loggerField := map[any]any{
 				"user-client": request.UserAgent(),
-				"ip":          requestutil.RemoteIP(request),
+				"ip":          addr.String(),
 			}
 			if awsIPs.contains(addr) {
 				dcontext.GetLoggerWithFields(request.Context(), loggerField).Info("request from the allowed AWS region, skipping CloudFront")
