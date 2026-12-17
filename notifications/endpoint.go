@@ -64,8 +64,11 @@ func NewEndpoint(name, url string, config EndpointConfig) *Endpoint {
 
 	// Configures the inmemory queue, retry, http pipeline.
 	endpoint.Sink = newHTTPSink(
-		endpoint.url, endpoint.Timeout, endpoint.Headers,
-		endpoint.Transport, endpoint.metrics.httpStatusListener())
+		name,
+		url,
+		endpoint.EndpointConfig,
+		endpoint.metrics.httpStatusListener(),
+	)
 	endpoint.Sink = events.NewRetryingSink(endpoint.Sink, events.NewBreaker(endpoint.Threshold, endpoint.Backoff))
 	endpoint.Sink = newEventQueue(endpoint.Sink, endpoint.metrics.eventQueueListener())
 	mediaTypes := append(config.Ignore.MediaTypes, config.IgnoredMediaTypes...)
@@ -78,6 +81,19 @@ func NewEndpoint(name, url string, config EndpointConfig) *Endpoint {
 // Name returns the name of the endpoint, generally used for debugging.
 func (e *Endpoint) Name() string {
 	return e.name
+}
+
+// String identifies the endpoint without exposing its URL or headers.
+func (e *Endpoint) String() string {
+	if e == nil {
+		return "endpoint{<nil>}"
+	}
+	return "endpoint{" + e.name + "}"
+}
+
+// MarshalText lets encoders such as encoding/json use the same safe identifier.
+func (e *Endpoint) MarshalText() ([]byte, error) {
+	return []byte(e.String()), nil
 }
 
 // URL returns the url of the endpoint.

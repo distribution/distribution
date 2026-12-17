@@ -51,7 +51,7 @@ A properly configured endpoint should lead to a log message from the registry
 upon startup:
 
 ```
-INFO[0000] configuring endpoint alistener (https://mylistener.example.com/event), timeout=500ms, headers=map[Authorization:[Bearer <your token if needed>]]  app.id=812bfeb2-62d6-43cf-b0c6-152f541618a3 environment=development service=registry
+INFO[0000] configuring endpoint alistener, timeout=500ms  app.id=812bfeb2-62d6-43cf-b0c6-152f541618a3 environment=development service=registry
 ```
 
 ## Events
@@ -271,12 +271,14 @@ registry.
 
 ## Monitoring
 
-The state of the endpoints are reported via the debug/vars http interface,
-usually configured to `http://localhost:5001/debug/vars`. Information such as
-configuration and metrics are available by endpoint.
+On the debug server, open `/debug/vars` and look under
+`registry.notifications.endpoints`. Each entry shows the endpoint name,
+timeout, retry settings and delivery metrics. The timeout and backoff
+are in nanoseconds. Choose a name that is safe to log. The registry omits
+URLs and headers from these diagnostics because they can contain credentials.
 
-The following provides an example of a few endpoints that have experienced
-several failures and have since recovered:
+In this example, `local-5003` has 76 events waiting for delivery.
+`local-8083` has delivered all 76 events despite earlier errors.
 
 ```json
 {
@@ -284,12 +286,6 @@ several failures and have since recovered:
     "endpoints": [
       {
         "name": "local-5003",
-        "url": "http://localhost:5003/callback",
-        "Headers": {
-          "Authorization": [
-            "Bearer \u003can example token\u003e"
-          ]
-        },
         "Timeout": 1000000000,
         "Threshold": 10,
         "Backoff": 1000000000,
@@ -305,8 +301,6 @@ several failures and have since recovered:
       },
       {
         "name": "local-8083",
-        "url": "http://localhost:8083/callback",
-        "Headers": null,
         "Timeout": 1000000000,
         "Threshold": 10,
         "Backoff": 1000000000,
@@ -326,20 +320,12 @@ several failures and have since recovered:
 }
 ```
 
-If using notification as part of a larger application, it is _critical_ to
-monitor the size ("Pending" above) of the endpoint queues. If failures or
-queue sizes are increasing, it can indicate a larger problem.
-
-The logs are also a valuable resource for monitoring problems. A failing
-endpoint leads to messages similar to the following:
+Watch `Pending` for each endpoint. If the queue keeps growing, look for
+the endpoint name in the registry logs to see why delivery failed.
 
 ```none
-ERRO[0340] retryingsink: error writing events: httpSink{http://localhost:5003/callback}: error posting: Post http://localhost:5003/callback: dial tcp 127.0.0.1:5003: connection refused, retrying
-WARN[0340] httpSink{http://localhost:5003/callback} encountered too many errors, backing off
+ERRO[0340] retryingsink: error writing event, retrying  error="httpSink{local-5003}: error posting: connection refused"
 ```
-
-The above indicates that several errors caused a backoff and the registry
-waits before retrying.
 
 ## Considerations
 

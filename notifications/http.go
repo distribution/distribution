@@ -2,11 +2,14 @@ package notifications
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
-	"time"
+	"syscall"
 
 	events "github.com/docker/go-events"
 )
@@ -15,7 +18,8 @@ import (
 // very lightweight in that it only makes an attempt at an http request.
 // Reliability should be provided by the caller.
 type httpSink struct {
-	url string
+	name string
+	url  string
 
 	mu        sync.Mutex
 	closed    bool
@@ -28,19 +32,17 @@ type httpSink struct {
 
 // newHTTPSink returns an unreliable, single-flight http sink. Wrap in other
 // sinks for increased reliability.
-func newHTTPSink(u string, timeout time.Duration, headers http.Header, transport *http.Transport, listeners ...httpStatusListener) *httpSink {
-	if transport == nil {
-		transport = http.DefaultTransport.(*http.Transport)
-	}
+func newHTTPSink(name, url string, cfg EndpointConfig, listeners ...httpStatusListener) *httpSink {
 	return &httpSink{
-		url:       u,
+		name:      name,
+		url:       url,
 		listeners: listeners,
 		client: &http.Client{
 			Transport: &headerRoundTripper{
-				Transport: transport,
-				headers:   headers,
+				Transport: cfg.Transport,
+				headers:   cfg.Headers,
 			},
-			Timeout: timeout,
+			Timeout: cfg.Timeout,
 		},
 	}
 }
@@ -52,7 +54,7 @@ type httpStatusListener interface {
 	err(err error, events events.Event)
 }
 
-// Accept makes an attempt to notify the endpoint, returning an error if it
+// Write makes an attempt to notify the endpoint, returning an error if it
 // fails. It is the caller's responsibility to retry on error. The events are
 // accepted or rejected as a group.
 func (hs *httpSink) Write(event events.Event) error {
@@ -87,7 +89,7 @@ func (hs *httpSink) Write(event events.Event) error {
 			listener.err(err, event)
 		}
 
-		return fmt.Errorf("%v: error posting: %v", hs, err)
+		return fmt.Errorf("%v: error posting: %s", hs, postErrorReason(err))
 	}
 	defer resp.Body.Close()
 
@@ -108,8 +110,23 @@ func (hs *httpSink) Write(event events.Event) error {
 		for _, listener := range hs.listeners {
 			listener.failure(resp.StatusCode, event)
 		}
-		return fmt.Errorf("%v: response status %v unaccepted", hs, resp.Status)
+		return fmt.Errorf("%v: response status %d %s unaccepted", hs, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
+}
+
+// The HTTP client and its underlying errors can include sensitive URLs.
+// Only report known failure reasons to the retry logger.
+func postErrorReason(err error) string {
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return "timeout"
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return "x509 certificate verification failed"
+	}
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		return errno.Error()
+	}
+	return "request failed"
 }
 
 // Close the endpoint
@@ -126,7 +143,7 @@ func (hs *httpSink) Close() error {
 }
 
 func (hs *httpSink) String() string {
-	return fmt.Sprintf("httpSink{%s}", hs.url)
+	return fmt.Sprintf("httpSink{%s}", hs.name)
 }
 
 type headerRoundTripper struct {
