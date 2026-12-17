@@ -1401,6 +1401,7 @@ validation:
       platformlist:
       - os: linux
         architecture: amd64
+      validateemptyplatform: false
 ```
 
 Use these settings to configure what validation the registry performs on image
@@ -1436,6 +1437,15 @@ in the `platformlist` array, it may still be accepted by the registry.
 
 Each platform is a map with two keys, `os` and `architecture`, as defined in the
 [OCI Image Index specification](https://github.com/opencontainers/image-spec/blob/main/image-index.md#image-index-property-descriptions).
+
+##### `validateemptyplatform`
+
+The `platform` field is optional in an image index, and entries such as
+attestations or SBOMs often don't set it. When `platforms` is set to `list`,
+these entries don't match any platform in `platformlist`, so by default the
+registry doesn't validate that they exist. Set `validateemptyplatform` to `true`
+to validate the existence of entries without a platform as well. This option
+has no effect unless `platforms` is set to `list`.
 
 ## Example: Development configuration
 

@@ -274,6 +274,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			for _, platform := range config.Validation.Manifests.Indexes.PlatformList {
 				options = append(options, storage.AddValidateImageIndexImagesExistPlatform(platform.Architecture, platform.OS))
 			}
+			if config.Validation.Manifests.Indexes.ValidateEmptyPlatform {
+				options = append(options, storage.EnableValidateImageIndexEmptyPlatform)
+			}
 			fallthrough
 		case "none":
 			dcontext.GetLogger(app).Warn("Image index completeness validation has been disabled, which is an experimental option because other container tooling might expect all image indexes to be complete")

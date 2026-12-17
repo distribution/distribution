@@ -786,6 +786,10 @@ type ValidationIndexes struct {
 
 	// PlatformList filters the set of platforms to validate for image existence.
 	PlatformList []Platform `yaml:"platformlist,omitempty"`
+
+	// ValidateEmptyPlatform validates the existence of index entries that have no
+	// platform set (e.g. attestations or SBOMs) when Platforms is set to list.
+	ValidateEmptyPlatform bool `yaml:"validateemptyplatform,omitempty"`
 }
 
 // Platforms configures the validation applies to the platform images included in an image index
