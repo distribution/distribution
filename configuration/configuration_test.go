@@ -284,6 +284,41 @@ func (suite *ConfigSuite) TestParseIncomplete() {
 	suite.Require().Equal(suite.expectedConfig, config)
 }
 
+func (suite *ConfigSuite) TestConflictingAuthProviders() {
+	const want = "multiple auth providers configured: [htpasswd silly]"
+	var auth Auth
+	err := yaml.Unmarshal([]byte("htpasswd: {}\nsilly: {}"), &auth)
+	suite.Require().EqualError(err, want)
+
+	auth = Auth{"htpasswd": {}, "silly": {}}
+	_, err = yaml.Marshal(auth)
+	suite.Require().EqualError(err, want)
+	suite.Require().PanicsWithError(want, func() { auth.Type() })
+
+	const base = "version: 0.1\nstorage: inmemory\n"
+	suite.T().Setenv("REGISTRY_AUTH_SILLY_REALM", "test")
+	_, err = Parse(strings.NewReader(base + "auth:\n  htpasswd:\n    path: /etc/htpasswd"))
+	suite.Require().EqualError(err, want)
+
+	suite.T().Setenv("REGISTRY_AUTH_HTPASSWD_PATH", "/etc/htpasswd")
+	_, err = Parse(strings.NewReader(base))
+	suite.Require().EqualError(err, want)
+}
+
+func (suite *ConfigSuite) TestParseAuthOverride() {
+	const config = "version: 0.1\nstorage: inmemory\nauth: none"
+	suite.T().Setenv("REGISTRY_AUTH_HTPASSWD_PATH", "/etc/htpasswd")
+
+	_, err := Parse(strings.NewReader(config))
+	suite.Require().ErrorContains(err, "multiple auth")
+
+	// Replacing the auth section explicitly selects a single provider.
+	suite.T().Setenv("REGISTRY_AUTH", "htpasswd")
+	cfg, err := Parse(strings.NewReader(config))
+	suite.Require().NoError(err)
+	suite.Require().Equal(Auth{"htpasswd": {"path": "/etc/htpasswd"}}, cfg.Auth)
+}
+
 // TestParseWithSameEnvStorage validates that providing environment variables
 // that match the given storage type will only include environment-defined
 // parameters and remove yaml-defined parameters
@@ -456,9 +491,8 @@ func (suite *ConfigSuite) TestParseEnvMany() {
 	suite.T().Setenv("REGISTRY_LOG_HOOKS", "- type: asdf")
 	suite.T().Setenv("REGISTRY_LOGLEVEL", "debug")
 	suite.T().Setenv("REGISTRY_STORAGE", "somedriver")
-	suite.T().Setenv("REGISTRY_AUTH_PARAMS", "param1: value1")
-	suite.T().Setenv("REGISTRY_AUTH_PARAMS_VALUE2", "value2")
-	suite.T().Setenv("REGISTRY_AUTH_PARAMS_VALUE2", "value2")
+	suite.T().Setenv("REGISTRY_AUTH_SILLY", "param1: value1")
+	suite.T().Setenv("REGISTRY_AUTH_SILLY_VALUE2", "value2")
 
 	_, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
 	suite.Require().NoError(err)
