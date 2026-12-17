@@ -546,6 +546,7 @@ func (app *App) notificationEndpointConfig(endpoint configuration.Endpoint) noti
 		Timeout:           endpoint.Timeout,
 		Threshold:         endpoint.Threshold,
 		Backoff:           endpoint.Backoff,
+		MaxRetries:        endpoint.MaxRetries,
 		Headers:           endpoint.Headers,
 		IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
 		Ignore:            endpoint.Ignore,

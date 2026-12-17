@@ -49,6 +49,7 @@ var configStruct = Configuration{
 				Headers: http.Header{
 					"Authorization": []string{"Bearer <example>"},
 				},
+				MaxRetries:        10,
 				IgnoredMediaTypes: []string{"application/octet-stream"},
 				Ignore: Ignore{
 					MediaTypes: []string{"application/octet-stream"},
@@ -135,6 +136,7 @@ notifications:
       url:  http://example.com
       headers:
         Authorization: [Bearer <example>]
+      maxretries: 10
       ignoredmediatypes:
         - application/octet-stream
       ignore:
@@ -190,6 +192,7 @@ notifications:
       url:  http://example.com
       headers:
         Authorization: [Bearer <example>]
+      maxretries: 10
       ignoredmediatypes:
         - application/octet-stream
       ignore:

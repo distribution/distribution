@@ -1,13 +1,20 @@
 package notifications
 
 import (
+	"errors"
 	"maps"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/distribution/distribution/v3/configuration"
 	events "github.com/docker/go-events"
 )
+
+// defaultMaxRetries is the default number of retries performed for an event
+// before it is dropped. It keeps a permanently failing endpoint from blocking
+// the notification queue and growing it without bounds.
+const defaultMaxRetries = 10
 
 // EndpointConfig covers the optional configuration parameters for an active
 // endpoint.
@@ -16,6 +23,7 @@ type EndpointConfig struct {
 	Timeout           time.Duration
 	Threshold         int
 	Backoff           time.Duration
+	MaxRetries        int
 	IgnoredMediaTypes []string
 	Transport         *http.Transport `json:"-"`
 	Ignore            configuration.Ignore
@@ -33,6 +41,10 @@ func (ec *EndpointConfig) defaults() {
 
 	if ec.Backoff <= 0 {
 		ec.Backoff = time.Second
+	}
+
+	if ec.MaxRetries <= 0 {
+		ec.MaxRetries = defaultMaxRetries
 	}
 
 	if ec.Transport == nil {
@@ -69,13 +81,73 @@ func NewEndpoint(name, url string, config EndpointConfig) *Endpoint {
 		endpoint.EndpointConfig,
 		endpoint.metrics.httpStatusListener(),
 	)
-	endpoint.Sink = events.NewRetryingSink(endpoint.Sink, events.NewBreaker(endpoint.Threshold, endpoint.Backoff))
+	endpoint.Sink = events.NewRetryingSink(endpoint.Sink, &retryStrategy{
+		Breaker:    events.NewBreaker(endpoint.Threshold, endpoint.Backoff),
+		maxRetries: endpoint.MaxRetries,
+	})
 	endpoint.Sink = newEventQueue(endpoint.Sink, endpoint.metrics.eventQueueListener())
 	mediaTypes := append(config.Ignore.MediaTypes, config.IgnoredMediaTypes...)
 	endpoint.Sink = newIgnoredSink(endpoint.Sink, mediaTypes, config.Ignore.Actions)
 
 	register(&endpoint)
 	return &endpoint
+}
+
+// retryStrategy drops permanent failures and events that exhausted their retry
+// budget, delegating the backoff decisions to Breaker.
+type retryStrategy struct {
+	*events.Breaker
+
+	// maxRetries is the maximum number of retries allowed for a single event.
+	// A non-positive value means events are retried until they succeed.
+	maxRetries int
+
+	mu       sync.Mutex
+	attempts int // attempts made for the event currently being written
+}
+
+// Proceed records an attempt for the event currently being written and
+// delegates the backoff decision to Breaker.
+func (rs *retryStrategy) Proceed(event events.Event) time.Duration {
+	rs.mu.Lock()
+	rs.attempts++
+	rs.mu.Unlock()
+
+	return rs.Breaker.Proceed(event)
+}
+
+// Success resets the retry budget of the event and the breaker.
+func (rs *retryStrategy) Success(event events.Event) {
+	rs.reset()
+	rs.Breaker.Success(event)
+}
+
+// Failure reports whether the event should be dropped. Permanent failures are
+// never retried, and other failures are retried until the retry budget of the
+// event is exhausted.
+func (rs *retryStrategy) Failure(event events.Event, err error) bool {
+	if errors.Is(err, errPermanent) {
+		rs.reset()
+		return true
+	}
+
+	rs.mu.Lock()
+	attempts := rs.attempts
+	rs.mu.Unlock()
+
+	if rs.maxRetries > 0 && attempts > rs.maxRetries {
+		rs.reset()
+		return true
+	}
+
+	return rs.Breaker.Failure(event, err)
+}
+
+// reset clears the attempt counter of the event currently being written.
+func (rs *retryStrategy) reset() {
+	rs.mu.Lock()
+	rs.attempts = 0
+	rs.mu.Unlock()
 }
 
 // Name returns the name of the endpoint, generally used for debugging.
