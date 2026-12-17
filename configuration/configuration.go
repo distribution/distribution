@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -595,16 +597,20 @@ func (storage Storage) MarshalYAML() (any, error) {
 // Auth defines the configuration for registry authorization.
 type Auth map[string]Parameters
 
-// Type returns the auth type, such as htpasswd or token
+// Type returns the auth provider name, or an empty string if none is configured.
+// It panics if more than one provider is configured.
 func (auth Auth) Type() string {
-	// Return only key in this map
+	if err := auth.Validate(); err != nil {
+		panic(err)
+	}
 	for k := range auth {
 		return k
 	}
 	return ""
 }
 
-// Parameters returns the Parameters map for an Auth configuration
+// Parameters returns the configured provider's parameters.
+// Like Type, it panics if more than one provider is configured.
 func (auth Auth) Parameters() Parameters {
 	return auth[auth.Type()]
 }
@@ -614,22 +620,21 @@ func (auth Auth) setParameter(key string, value any) {
 	auth[auth.Type()][key] = value
 }
 
-// UnmarshalYAML implements the yaml.Unmarshaler interface
-// Unmarshals a single item map into a Storage or a string into a Storage type with no parameters
+// Validate reports an error if more than one auth provider is configured.
+func (auth Auth) Validate() error {
+	if len(auth) > 1 {
+		return fmt.Errorf("multiple auth providers configured: %v", slices.Sorted(maps.Keys(auth)))
+	}
+	return nil
+}
+
+// UnmarshalYAML accepts a single auth provider as a name or a map of parameters.
 func (auth *Auth) UnmarshalYAML(unmarshal func(any) error) error {
 	var m map[string]Parameters
 	err := unmarshal(&m)
 	if err == nil {
-		if len(m) > 1 {
-			types := make([]string, 0, len(m))
-			for k := range m {
-				types = append(types, k)
-			}
-
-			// TODO(stevvooe): May want to change this slightly for
-			// authorization to allow multiple challenges.
-			return fmt.Errorf("must provide exactly one type. Provided: %v", types)
-
+		if err := Auth(m).Validate(); err != nil {
+			return err
 		}
 		*auth = m
 		return nil
@@ -647,8 +652,12 @@ func (auth *Auth) UnmarshalYAML(unmarshal func(any) error) error {
 
 // MarshalYAML implements the yaml.Marshaler interface
 func (auth Auth) MarshalYAML() (any, error) {
-	if auth.Parameters() == nil {
-		return auth.Type(), nil
+	if err := auth.Validate(); err != nil {
+		return nil, err
+	}
+	authType := auth.Type()
+	if auth[authType] == nil {
+		return authType, nil
 	}
 	return map[string]Parameters(auth), nil
 }
@@ -786,6 +795,10 @@ type ValidationIndexes struct {
 
 	// PlatformList filters the set of platforms to validate for image existence.
 	PlatformList []Platform `yaml:"platformlist,omitempty"`
+
+	// ValidateEmptyPlatform validates the existence of index entries that have no
+	// platform set (e.g. attestations or SBOMs) when Platforms is set to list.
+	ValidateEmptyPlatform bool `yaml:"validateemptyplatform,omitempty"`
 }
 
 // Platforms configures the validation applies to the platform images included in an image index
@@ -867,6 +880,11 @@ func Parse(rd io.Reader) (*Configuration, error) {
 	config := new(Configuration)
 	err = p.Parse(in, config)
 	if err != nil {
+		return nil, err
+	}
+
+	// Environment overrides can add a second provider after YAML validation.
+	if err := config.Auth.Validate(); err != nil {
 		return nil, err
 	}
 

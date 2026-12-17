@@ -97,8 +97,9 @@ type App struct {
 
 // NewApp takes a configuration and returns a configured app, ready to serve
 // requests. The app only implements ServeHTTP and can be wrapped in other
-// handlers accordingly.
+// handlers accordingly. NewApp panics if multiple auth providers are configured.
 func NewApp(ctx context.Context, config *configuration.Configuration) *App {
+	authType := config.Auth.Type()
 	ctx, cancel := context.WithCancel(ctx)
 	app := &App{
 		Config:  config,
@@ -274,6 +275,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			for _, platform := range config.Validation.Manifests.Indexes.PlatformList {
 				options = append(options, storage.AddValidateImageIndexImagesExistPlatform(platform.Architecture, platform.OS))
 			}
+			if config.Validation.Manifests.Indexes.ValidateEmptyPlatform {
+				options = append(options, storage.EnableValidateImageIndexEmptyPlatform)
+			}
 			fallthrough
 		case "none":
 			dcontext.GetLogger(app).Warn("Image index completeness validation has been disabled, which is an experimental option because other container tooling might expect all image indexes to be complete")
@@ -345,10 +349,8 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		panic(err)
 	}
 
-	authType := config.Auth.Type()
-
 	if authType != "" && !strings.EqualFold(authType, "none") {
-		accessController, err := auth.GetAccessController(config.Auth.Type(), config.Auth.Parameters())
+		accessController, err := auth.GetAccessController(authType, config.Auth[authType])
 		if err != nil {
 			panic(fmt.Sprintf("unable to configure authorization (%s): %v", authType, err))
 		}
@@ -639,10 +641,7 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 
 	registry.(*expvar.Map).Set("redis", expvar.Func(func() any {
 		stats := app.redis.PoolStats()
-		return map[string]any{
-			"Config": cfg,
-			"Active": stats.TotalConns - stats.IdleConns,
-		}
+		return struct{ Active uint32 }{Active: stats.TotalConns - stats.IdleConns}
 	}))
 }
 

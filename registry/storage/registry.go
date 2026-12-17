@@ -51,6 +51,8 @@ type validateImageIndexes struct {
 	imagesExist bool
 	// platforms can be used to only validate the existence of images for a set of platforms. The empty array means validate all platforms.
 	imagePlatforms []platform
+	// nilPlatform validates the existence of index entries without a platform when imagePlatforms is set.
+	nilPlatform bool
 }
 
 // platform represents a platform to validate exists in the
@@ -110,6 +112,14 @@ func ManifestURLsDenyRegexp(r *regexp.Regexp) RegistryOption {
 // validation that references exist before an image index is accepted.
 func EnableValidateImageIndexImagesExist(registry *registry) error {
 	registry.validateImageIndexes.imagesExist = true
+	return nil
+}
+
+// EnableValidateImageIndexEmptyPlatform is a functional option for NewRegistry. When
+// validation is limited to a set of platforms, it also validates that index entries
+// without a platform exist before an image index is accepted.
+func EnableValidateImageIndexEmptyPlatform(registry *registry) error {
+	registry.validateImageIndexes.nilPlatform = true
 	return nil
 }
 

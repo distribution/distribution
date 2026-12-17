@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"expvar"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -178,6 +179,18 @@ func TestBlobUploadRemovesMultipartFiles(t *testing.T) {
 	}
 }
 
+func TestNewAppRejectsConflictingAuth(t *testing.T) {
+	defer func() {
+		got := recover()
+		if err, ok := got.(error); !ok || !strings.Contains(err.Error(), "multiple auth providers") {
+			t.Fatalf("expected panic for conflicting auth providers, got %v", got)
+		}
+	}()
+	NewApp(t.Context(), &configuration.Configuration{
+		Auth: configuration.Auth{"none": {}, "htpasswd": {}},
+	})
+}
+
 // TestNewApp covers the creation of an application via NewApp with a
 // configuration.
 func TestNewApp(t *testing.T) {
@@ -337,6 +350,31 @@ func TestAppShutdownDefersCancelAfterRegistryClose(t *testing.T) {
 	case <-app.Context.Done():
 	default:
 		t.Fatal("expected app context to be cancelled after Shutdown completes")
+	}
+}
+
+func TestConfigureRedisExpvar(t *testing.T) {
+	registry, ok := expvar.Get("registry").(*expvar.Map)
+	if !ok {
+		t.Fatal("missing registry expvar")
+	}
+	previous := registry.Get("redis")
+
+	var cfg configuration.Configuration
+	cfg.Redis.Options.Addrs = []string{"127.0.0.1:6379"}
+	cfg.Redis.Options.Password = "redis-secret"
+	cfg.HTTP.Secret = "http-secret"
+	app := &App{Context: t.Context()}
+	app.configureRedis(&cfg)
+	defer app.redis.Close()
+	if previous != nil {
+		defer registry.Set("redis", previous)
+	} else {
+		defer registry.Delete("redis")
+	}
+	// The idle client should expose only the active connection count.
+	if v := registry.Get("redis"); v == nil || v.String() != `{"Active":0}` {
+		t.Error("expected only the active connection count in Redis diagnostics")
 	}
 }
 

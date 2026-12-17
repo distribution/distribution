@@ -146,6 +146,15 @@ func setupRegistry(tlsCfg *registryTLSConfig, addr string) (*Registry, error) {
 	return NewRegistry(context.Background(), config)
 }
 
+func TestNewRegistryRejectsConflictingAuth(t *testing.T) {
+	_, err := NewRegistry(t.Context(), &configuration.Configuration{
+		Auth: configuration.Auth{"none": {}, "htpasswd": {}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "multiple auth providers") {
+		t.Fatalf("expected conflicting auth providers error, got %v", err)
+	}
+}
+
 func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
 	for _, tc := range []struct {
 		name, remote, realm, wantErr string
