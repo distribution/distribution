@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"slices"
 	"strconv"
@@ -153,11 +155,13 @@ func (r *repository) Named() reference.Named {
 }
 
 func (r *repository) Blobs(ctx context.Context) distribution.BlobStore {
+	descriptors := memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize)
 	return &blobs{
-		name:   r.name,
-		ub:     r.ub,
-		client: r.client,
-		statter: cache.NewCachedBlobStatter(memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize), &blobStatter{
+		descriptors: descriptors,
+		name:        r.name,
+		ub:          r.ub,
+		client:      r.client,
+		statter: cache.NewCachedBlobStatter(descriptors, &blobStatter{
 			name:   r.name,
 			ub:     r.ub,
 			client: r.client,
@@ -723,7 +727,8 @@ type blobs struct {
 	ub     *v2.URLBuilder
 	client *http.Client
 
-	statter distribution.BlobDescriptorService
+	statter     distribution.BlobDescriptorService
+	descriptors distribution.BlobStatter
 	distribution.BlobDeleter
 }
 
@@ -831,8 +836,8 @@ func (bs *blobs) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.R
 	return err
 }
 
-// serveBlobRange relays the origin representation without interpreting ranges
-// or verifying the whole blob digest. The caller must not cache this response.
+// serveBlobRange relays partial responses without interpreting ranges.
+// If the origin sends a complete blob, verify it before forwarding it.
 func (bs *blobs) serveBlobRange(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
 	ref, err := reference.WithDigest(bs.name, dgst)
 	if err != nil {
@@ -858,8 +863,46 @@ func (bs *blobs) serveBlobRange(ctx context.Context, w http.ResponseWriter, r *h
 		return err
 	}
 	defer resp.Body.Close()
+	var body io.Reader = resp.Body
 	switch resp.StatusCode {
-	case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
+	case http.StatusOK:
+		// The origin ignored Range or If-Range selected the whole blob.
+		// Stage it on disk to keep memory bounded without populating the cache.
+		if err := dgst.Validate(); err != nil {
+			return err
+		}
+		// Use the descriptor from the registry's earlier Stat without making
+		// another origin request while the response body is open.
+		size := resp.ContentLength
+		if desc, err := bs.descriptors.Stat(ctx, dgst); err == nil {
+			if size >= 0 && size != desc.Size {
+				return distribution.ErrBlobInvalidLength
+			}
+			size = desc.Size
+		}
+		if size < 0 {
+			return distribution.ErrBlobInvalidLength
+		}
+		f, err := os.CreateTemp("", "registry-blob-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		verifier := dgst.Verifier()
+		// Read one extra byte to detect an oversized chunked response.
+		n, err := io.Copy(io.MultiWriter(f, verifier), io.LimitReader(resp.Body, size+1))
+		if err != nil {
+			return err
+		}
+		if n != size {
+			return distribution.ErrBlobInvalidLength
+		}
+		if !verifier.Verified() {
+			return distribution.ErrBlobInvalidDigest{Digest: dgst, Reason: errors.New("content does not match digest")}
+		}
+		body = io.NewSectionReader(f, 0, n)
+	case http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 	case http.StatusNotFound:
 		return distribution.ErrBlobUnknown
 	default:
@@ -889,12 +932,12 @@ func (bs *blobs) serveBlobRange(ctx context.Context, w http.ResponseWriter, r *h
 	}
 	// Redirect targets may omit registry metadata. Use the resolved blob digest
 	// when a successful response does not provide one.
-	if (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) &&
-		w.Header().Get("Docker-Content-Digest") == "" {
+	if resp.StatusCode == http.StatusOK || (resp.StatusCode == http.StatusPartialContent &&
+		w.Header().Get("Docker-Content-Digest") == "") {
 		w.Header().Set("Docker-Content-Digest", dgst.String())
 	}
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	if _, err := io.Copy(w, body); err != nil {
 		// Headers and possibly binary data have already been sent. Returning an
 		// error would let the registry append JSON to an incomplete response.
 		panic(http.ErrAbortHandler)
@@ -1078,7 +1121,7 @@ func (bs *blobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.Descrip
 	}
 
 	return v1.Descriptor{
-		MediaType: resp.Header.Get("Content-Type"),
+		MediaType: cmp.Or(resp.Header.Get("Content-Type"), "application/octet-stream"),
 		Size:      length,
 		Digest:    dgst,
 	}, nil

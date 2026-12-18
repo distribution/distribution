@@ -57,12 +57,26 @@ func TestProxyRangePassthrough(t *testing.T) {
 					return
 				}
 				w.Header().Set("Docker-Content-Digest", dgst.String())
-				w.Header().Set("Content-Type", "application/octet-stream")
 				if r.Method == http.MethodHead {
+					// The size must remain available even when HEAD omits Content-Type.
 					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 					return
 				}
+				w.Header().Set("Content-Type", "application/octet-stream")
 				ranges = append(ranges, r.Header.Get("Range"))
+				switch tag := r.Header.Get("If-Range"); tag {
+				case `"chunked"`, `"oversize"`:
+					w.(http.Flusher).Flush() // No Content-Length. Use the earlier HEAD size.
+					_, _ = w.Write(data)
+					if tag == `"oversize"` {
+						_, _ = w.Write([]byte("x"))
+					}
+					return
+				case `"mismatch"`:
+					// A stale If-Range can make the origin return the full blob.
+					_, _ = w.Write(bytes.Repeat([]byte("x"), len(data)))
+					return
+				}
 				http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 			}))
 			defer origin.Close()
@@ -140,9 +154,26 @@ proxy:
 				if w.Code != http.StatusRequestedRangeNotSatisfiable || listener.pulls != 1 || proxyMetrics.blobMetrics != after {
 					t.Fatalf("416 counted as a pull: status=%d pulls=%d metrics=%+v", w.Code, listener.pulls, proxyMetrics.blobMetrics)
 				}
-				w = serve("bytes=2-5", `"stale"`)
-				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || stats.stats["create"] != 0 {
-					t.Fatal("origin 200 fallback was changed or cached")
+				req := httptest.NewRequest(http.MethodGet, "/", nil)
+				req.Header.Set("Range", "bytes=2-5")
+				req.Header.Set("If-Range", `"mismatch"`)
+				w = httptest.NewRecorder()
+				if err := blobs.ServeBlob(ctx, w, req, dgst); err == nil || w.Body.Len() != 0 || len(w.Header()) != 0 {
+					t.Fatalf("unverified full response: err=%v, body length=%d, headers=%v", err, w.Body.Len(), w.Header())
+				}
+				req.Header.Set("If-Range", `"oversize"`)
+				w = httptest.NewRecorder()
+				if err := blobs.ServeBlob(ctx, w, req, dgst); err != distribution.ErrBlobInvalidLength || w.Body.Len() != 0 || len(w.Header()) != 0 {
+					t.Fatalf("oversized response: err=%v, body length=%d, headers=%v", err, w.Body.Len(), w.Header())
+				}
+				if listener.pulls != 1 || proxyMetrics.blobMetrics != after {
+					t.Fatal("unverified response counted as a pull")
+				}
+				for _, tag := range []string{`"stale"`, `"chunked"`} {
+					w = serve("bytes=2-5", tag)
+					if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) || stats.stats["create"] != 0 {
+						t.Fatalf("origin 200 fallback for %s was changed or cached", tag)
+					}
 				}
 				w = serve("", "")
 				if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), data) {

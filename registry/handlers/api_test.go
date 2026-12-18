@@ -3240,8 +3240,10 @@ func TestProxyBlobReadError(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		size int
+		body string
 	}{
 		{name: "first read fails", size: 4096},
+		{name: "wrong content with correct length", size: 4096, body: strings.Repeat("y", 4096)},
 		{name: "empty body fails digest verification", size: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3255,10 +3257,12 @@ func TestProxyBlobReadError(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
-				// The origin has metadata for the blob but sends an empty body.
 				w.Header().Set("Content-Length", strconv.Itoa(tc.size))
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Docker-Content-Digest", dgst.String())
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, tc.body)
+				}
 			}))
 			defer origin.Close()
 
