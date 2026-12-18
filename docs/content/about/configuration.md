@@ -1326,22 +1326,33 @@ to the numeric destination IP and port, including port 80 for plain HTTP.
 | `remoteurl`| yes     | The URL of the upstream registry.                     |
 | `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `cachewritetimeout` | no | Maximum time to download, verify and commit a blob to the cache. Defaults to `5m`. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
 
 Set `proxy.rangepassthrough: true` or
 `REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
 Omitting the setting or setting it to `false` preserves the existing cache-miss
 behavior. This option does not disable Range support for cached blobs: cache
-hits retain local serving or storage redirects. Ordinary GET requests still
-fetch and cache the complete blob, and HEAD requests keep their existing path.
+hits retain local serving or storage redirects.
+
+On a cache miss, the registry downloads and verifies the complete blob before
+sending it to the client. Requests for the same blob in the same repository
+share the download. If the download or cache commit times out, all waiting
+requests fail. Increase `proxy.cachewritetimeout` if your largest layers need
+more than five minutes to download and store.
 
 With pass-through enabled, the upstream interprets `Range` and `If-Range`.
 Its `206` response (including multipart ranges) is relayed without assembling
 pieces or verifying the whole blob digest. If the upstream ignores Range or
 `If-Range` selects the full representation, its `200` response is also relayed
-without caching. An unsatisfiable range is relayed as `416`, including its
-`Content-Range` and body. Traffic consisting only of Range requests therefore
-does not populate the registry's complete blob cache.
+without caching. The registry checks the size against the blob metadata or
+the response's `Content-Length` and rejects a full response if neither gives
+a size. It verifies the digest in a temporary file and keeps the file until
+delivery finishes. Use a writable temporary volume with enough space for all
+concurrent full responses. On Linux, set `TMPDIR` to choose its location.
+
+An unsatisfiable range is relayed as `416`, including its `Content-Range` and
+body. Range pass-through requests never populate the registry's blob cache.
 
 To enable pulling private repositories (e.g. `batman/robin`), specify one of the
 following authentication methods for the pull-through cache to authenticate with

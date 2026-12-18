@@ -8,12 +8,12 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/distribution/distribution/v3"
@@ -186,11 +186,13 @@ func makeTestEnv(t *testing.T, name string) *testEnv {
 	s := scheduler.New(ctx, inmemory.New(), "/scheduler-state.json")
 
 	proxyBlobStore := proxyBlobStore{
-		repositoryName: nameRef,
-		remoteStore:    truthBlobs,
-		localStore:     localBlobs,
-		scheduler:      s,
-		authChallenger: &mockChallenger{},
+		repositoryName:    nameRef,
+		downloads:         &sync.Map{},
+		cacheWriteTimeout: 5 * time.Minute,
+		remoteStore:       truthBlobs,
+		localStore:        localBlobs,
+		scheduler:         s,
+		authChallenger:    &mockChallenger{},
 	}
 
 	te := &testEnv{
@@ -314,7 +316,6 @@ func TestProxyStoreETagRoundTrip(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			te := makeTestEnv(t, "foo/bar")
-			te.store.cacheWriteTimeout = 5 * time.Minute
 			desc, err := te.store.remoteStore.Put(te.ctx, "application/octet-stream", tc.data)
 			if err != nil {
 				t.Fatal(err)
@@ -357,19 +358,88 @@ func TestProxyStoreETagRoundTrip(t *testing.T) {
 	}
 }
 
-type emptyRemoteBlobStore struct {
+// streamBlobStore supplies a controlled reader while retaining the real store's metadata.
+type streamBlobStore struct {
 	distribution.BlobStore
+	reader  io.ReadCloser
 	openErr error
+	opens   int
 }
 
-func (s emptyRemoteBlobStore) Open(context.Context, digest.Digest) (io.ReadSeekCloser, error) {
+func (s *streamBlobStore) Open(context.Context, digest.Digest) (io.ReadSeekCloser, error) {
+	s.opens++
 	if s.openErr != nil {
 		return nil, s.openErr
 	}
-	return os.Open(os.DevNull)
+	return struct {
+		io.ReadCloser
+		io.Seeker
+	}{s.reader, nil}, nil
 }
 
-func TestProxyStoreInflightBlobHeaders(t *testing.T) {
+func TestProxyStoreCacheReadError(t *testing.T) {
+	for _, prefix := range []string{"", "partial"} {
+		te := makeTestEnv(t, "foo/bar")
+		populate(t, te, 1, 64, 1)
+		te.store.localStore = &streamBlobStore{BlobStore: te.store.localStore, reader: io.NopCloser(strings.NewReader(prefix))}
+		w := httptest.NewRecorder()
+		var err error
+		var aborted any
+		func() {
+			defer func() { aborted = recover() }()
+			err = te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), te.inRemote[0].Digest)
+		}()
+		if prefix == "" {
+			if aborted != nil || !errors.Is(err, io.EOF) || len(w.Header()) != 0 {
+				t.Fatalf("before first write: panic=%v error=%v headers=%v", aborted, err, w.Header())
+			}
+		} else if aborted != http.ErrAbortHandler || w.Body.String() != prefix {
+			t.Fatalf("after first write: panic=%v body=%q", aborted, w.Body.String())
+		}
+	}
+}
+
+type timeoutBlobStore struct {
+	distribution.BlobStore
+	writer *timeoutBlobWriter
+}
+
+func (s timeoutBlobStore) Create(ctx context.Context, _ ...distribution.BlobCreateOption) (distribution.BlobWriter, error) {
+	s.writer.ctx = ctx
+	return s.writer, nil
+}
+
+type timeoutBlobWriter struct {
+	distribution.BlobWriter
+	ctx      context.Context
+	canceled bool
+}
+
+func (w *timeoutBlobWriter) ReadFrom(io.Reader) (int64, error) {
+	<-w.ctx.Done()
+	return 0, w.ctx.Err()
+}
+
+func (w *timeoutBlobWriter) Cancel(ctx context.Context) error {
+	_, bounded := ctx.Deadline()
+	w.canceled = bounded && ctx.Err() == nil
+	return nil
+}
+
+func TestProxyStoreTimeoutCleanup(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 64, 1)
+	writer := &timeoutBlobWriter{}
+	te.store.localStore = timeoutBlobStore{te.store.localStore, writer}
+	synctest.Test(t, func(t *testing.T) {
+		err := te.store.ServeBlob(te.ctx, httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), te.inRemote[0].Digest)
+		if !errors.Is(err, context.DeadlineExceeded) || !writer.canceled {
+			t.Fatalf("download error = %v, canceled with live deadline = %v", err, writer.canceled)
+		}
+	})
+}
+
+func TestProxyStoreBlobHeaders(t *testing.T) {
 	openErr := errors.New("cannot open upstream blob")
 	for _, tc := range []struct {
 		name    string
@@ -388,15 +458,7 @@ func TestProxyStoreInflightBlobHeaders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			te.store.remoteStore = emptyRemoteBlobStore{BlobStore: remote, openErr: tc.openErr}
-			mu.Lock()
-			inflight[desc.Digest] = struct{}{}
-			mu.Unlock()
-			t.Cleanup(func() {
-				mu.Lock()
-				delete(inflight, desc.Digest)
-				mu.Unlock()
-			})
+			te.store.remoteStore = &streamBlobStore{BlobStore: remote, reader: http.NoBody, openErr: tc.openErr}
 
 			w := httptest.NewRecorder()
 			w.Header().Set("ETag", `"original"`)
@@ -411,6 +473,9 @@ func TestProxyStoreInflightBlobHeaders(t *testing.T) {
 				}
 				return
 			}
+			if (*te.LocalStats())["open"] != 0 {
+				t.Fatal("reopened an empty blob")
+			}
 			if w.Header().Get("Content-Length") != "0" || w.Header().Get("Docker-Content-Digest") != desc.Digest.String() {
 				t.Errorf("unexpected empty blob headers: %v", w.Header())
 			}
@@ -418,26 +483,125 @@ func TestProxyStoreInflightBlobHeaders(t *testing.T) {
 	}
 }
 
-func TestProxyStoreCacheWriteErrorPreservesBlobHeaders(t *testing.T) {
+func TestProxyStoreColdHead(t *testing.T) {
 	te := makeTestEnv(t, "foo/bar")
-	populate(t, te, 1, 10, 1)
+	populate(t, te, 1, 64, 1)
 	dgst := te.inRemote[0].Digest
 	w := httptest.NewRecorder()
-	reader, cache := io.Pipe()
-	reader.Close()
-	defer cache.Close()
+	if err := te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodHead, "/", nil), dgst); err != nil {
+		t.Fatal(err)
+	}
+	if w.Header().Get("Content-Length") != "64" || w.Header().Get("Docker-Content-Digest") != dgst.String() || w.Body.Len() != 0 {
+		t.Fatalf("HEAD returned %d bytes and headers %v", w.Body.Len(), w.Header())
+	}
+	if _, err := te.store.localStore.Stat(te.ctx, dgst); err != nil || (*te.LocalStats())["open"] != 0 {
+		t.Fatalf("expected a cached blob without readback: %v, stats %v", err, *te.LocalStats())
+	}
+}
 
-	_, err := te.store.copyContent(te.ctx, dgst, io.MultiWriter(w, cache), w.Header())
-	if !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatalf("copyContent error = %v, want cache write failure", err)
-	}
-	resp := w.Result()
-	defer resp.Body.Close()
-	if digest.FromBytes(w.Body.Bytes()) != dgst || resp.Header.Get("Docker-Content-Digest") != dgst.String() {
-		t.Fatal("client did not receive the blob and its digest before the cache write failed")
-	}
-	if !reflect.DeepEqual(w.Header(), resp.Header) {
-		t.Errorf("cache write failure changed committed headers from %v to %v", resp.Header, w.Header())
+func TestProxyStoreWaitForVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cancelRequest int // 1 or 2, zero leaves both connected
+		mismatch      bool
+	}{
+		{name: "verified"},
+		{name: "initiator disconnected", cancelRequest: 1},
+		{name: "waiter disconnected", cancelRequest: 2},
+		{name: "verification failed", mismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := makeTestEnv(t, "foo/bar")
+			data := []byte("verified")
+			remote := te.store.remoteStore
+			desc, err := remote.Put(te.ctx, "", data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				reader, writer := io.Pipe()
+				defer writer.Close()
+				stream := &streamBlobStore{BlobStore: remote, reader: reader}
+				te.store.remoteStore = stream
+				ctxs := [2]context.Context{te.ctx, te.ctx}
+				var cancel context.CancelFunc
+				if tc.cancelRequest != 0 {
+					ctxs[tc.cancelRequest-1], cancel = context.WithCancel(te.ctx)
+					defer cancel()
+				}
+				responses := [2]*httptest.ResponseRecorder{httptest.NewRecorder(), httptest.NewRecorder()}
+				var errs [2]error
+				serve := func(i int) {
+					ctx := ctxs[i]
+					errs[i] = te.store.ServeBlob(ctx, responses[i], httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), desc.Digest)
+				}
+				before := proxyMetrics.blobMetrics
+				go serve(0)
+				if _, err := writer.Write(data[:4]); err != nil {
+					t.Fatal(err)
+				}
+				go serve(1)
+				synctest.Wait()
+				for _, w := range responses {
+					if w.Body.Len() != 0 || len(w.Header()) != 0 {
+						t.Fatal("response started before verification")
+					}
+				}
+				if cancel != nil {
+					cancel()
+					synctest.Wait()
+				}
+				tail := data[4:]
+				if tc.mismatch {
+					tail = []byte("xxxx")
+				}
+				if _, err := writer.Write(tail); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if stream.opens != 1 {
+					t.Fatalf("opened upstream %d times", stream.opens)
+				}
+				after := proxyMetrics.blobMetrics
+				if after.Requests-before.Requests != (after.Hits-before.Hits)+(after.Misses-before.Misses) {
+					t.Errorf("request count differs from hits plus misses: before=%+v after=%+v", before, after)
+				}
+				if sent := responses[0].Body.Len() + responses[1].Body.Len(); after.BytesPushed-before.BytesPushed != uint64(sent) {
+					t.Errorf("counted %d bytes pushed, sent %d", after.BytesPushed-before.BytesPushed, sent)
+				}
+				for i, ctx := range ctxs {
+					w := responses[i]
+					switch {
+					case tc.mismatch:
+						if _, ok := errors.AsType[distribution.ErrBlobInvalidDigest](errs[i]); !ok {
+							t.Fatalf("request %d: expected digest error, got %v", i, errs[i])
+						}
+					case ctx.Err() != nil:
+						if !errors.Is(errs[i], context.Canceled) {
+							t.Fatalf("request %d: expected cancellation, got %v", i, errs[i])
+						}
+					default:
+						if errs[i] != nil || !bytes.Equal(w.Body.Bytes(), data) {
+							t.Fatalf("request %d: body %q, error %v", i, w.Body.Bytes(), errs[i])
+						}
+						continue
+					}
+					if w.Body.Len() != 0 || len(w.Header()) != 0 {
+						t.Fatal("failed request sent a blob response")
+					}
+				}
+			})
+			if tc.mismatch {
+				if _, err := te.store.localStore.Stat(te.ctx, desc.Digest); !errors.Is(err, distribution.ErrBlobUnknown) {
+					t.Fatalf("expected cache miss, got %v", err)
+				}
+				te.store.remoteStore = remote
+				w := httptest.NewRecorder()
+				if err := te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), desc.Digest); err != nil || !bytes.Equal(w.Body.Bytes(), data) {
+					t.Fatalf("retry: body %q, error %v", w.Body.Bytes(), err)
+				}
+			}
+		})
 	}
 }
 
@@ -630,21 +794,14 @@ func testProxyStoreServe(t *testing.T, te *testEnv, numClients int) {
 		t.FailNow()
 	}
 
-	remoteBlobCount := len(te.inRemote)
 	sbsMu.Lock()
-	if (*localStats)["stat"] != remoteBlobCount*numClients*2 && (*localStats)["create"] != te.numUnique {
-		sbsMu.Unlock()
-		t.Fatal("Expected: stat:", remoteBlobCount*numClients, "create:", remoteBlobCount, "Got: stat:", (*localStats)["stat"], "create:", (*localStats)["create"])
-	}
-	sbsMu.Unlock()
-
-	// Wait for any async storage goroutines to finish
-	time.Sleep(3 * time.Second)
-
-	sbsMu.Lock()
+	creates := (*localStats)["create"]
 	remoteStatCount := (*remoteStats)["stat"]
 	remoteOpenCount := (*remoteStats)["open"]
 	sbsMu.Unlock()
+	if creates != te.numUnique || remoteOpenCount != te.numUnique {
+		t.Fatalf("got %d cache writers and %d upstream opens for %d unique blobs", creates, remoteOpenCount, te.numUnique)
+	}
 
 	// Serveblob - blobs come from local
 	for _, dr := range te.inRemote {
@@ -670,7 +827,7 @@ func testProxyStoreServe(t *testing.T, te *testEnv, numClients int) {
 	// Ensure remote unchanged
 	sbsMu.Lock()
 	defer sbsMu.Unlock()
-	if (*remoteStats)["stat"] != remoteStatCount && (*remoteStats)["open"] != remoteOpenCount {
+	if (*remoteStats)["stat"] != remoteStatCount || (*remoteStats)["open"] != remoteOpenCount {
 		t.Fatalf("unexpected remote stats: %#v", remoteStats)
 	}
 }
@@ -682,22 +839,14 @@ type readerFromRecorder struct {
 }
 
 func (w readerFromRecorder) ReadFrom(r io.Reader) (int64, error) {
-	w.t.Error("copyContent used ReadFrom; wrappers such as promhttp send 200 before the first byte")
+	w.t.Error("ServeBlob used ReadFrom; wrappers such as promhttp send 200 before the first byte")
 	return io.Copy(w.ResponseRecorder, r)
 }
 
-func TestProxyStoreServeInflightUsesWrite(t *testing.T) {
+func TestProxyStoreServeUsesWrite(t *testing.T) {
 	te := makeTestEnv(t, "foo/bar")
 	populate(t, te, 1, 10, 1)
 	dgst := te.inRemote[0].Digest
-	mu.Lock()
-	inflight[dgst] = struct{}{}
-	mu.Unlock()
-	t.Cleanup(func() {
-		mu.Lock()
-		delete(inflight, dgst)
-		mu.Unlock()
-	})
 	w := readerFromRecorder{httptest.NewRecorder(), t}
 	if err := te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
 		t.Fatal(err)

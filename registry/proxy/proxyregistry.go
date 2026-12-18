@@ -27,6 +27,7 @@ var repositoryTTL = 24 * 7 * time.Hour
 
 // proxyingRegistry fetches content from a remote registry and caches it locally
 type proxyingRegistry struct {
+	downloads         sync.Map               // repository and digest -> *blobDownload
 	embedded          distribution.Namespace // provides local registry functionality
 	scheduler         *scheduler.TTLExpirationScheduler
 	ttl               *time.Duration
@@ -212,6 +213,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 
 	return &proxiedRepository{
 		blobStore: &proxyBlobStore{
+			downloads:         &pr.downloads,
 			localStore:        localRepo.Blobs(ctx),
 			remoteStore:       remoteRepo.Blobs(ctx),
 			scheduler:         pr.scheduler,
