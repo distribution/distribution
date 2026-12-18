@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -31,10 +32,28 @@ func (hbu *httpBlobUpload) Reader() (io.ReadCloser, error) {
 }
 
 func (hbu *httpBlobUpload) handleErrorResponse(resp *http.Response) error {
-	if resp.StatusCode == http.StatusNotFound {
-		return distribution.ErrBlobUploadUnknown
+	err := HandleHTTPResponseError(resp)
+	if resp.StatusCode != http.StatusNotFound {
+		return err
 	}
-	return HandleHTTPResponseError(resp)
+	// The registry uses 404 for BLOB_UPLOAD_UNKNOWN, but also for other
+	// errors such as BLOB_UPLOAD_INVALID. Return those errors as they are,
+	// so that the message from the registry is not lost. An error without
+	// a code keeps the fallback.
+	if errs, ok := err.(errcode.Errors); ok {
+		for _, e := range errs {
+			ec, ok := e.(errcode.ErrorCoder)
+			if !ok {
+				continue
+			}
+			switch ec.ErrorCode() {
+			case 0, errcode.ErrorCodeBlobUploadUnknown:
+				continue
+			}
+			return err
+		}
+	}
+	return distribution.ErrBlobUploadUnknown
 }
 
 func (hbu *httpBlobUpload) ReadFrom(r io.Reader) (n int64, err error) {
@@ -156,10 +175,10 @@ func (hbu *httpBlobUpload) Cancel(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil
+	if err := hbu.handleErrorResponse(resp); err != distribution.ErrBlobUploadUnknown {
+		return err
 	}
-	return hbu.handleErrorResponse(resp)
+	return nil
 }
 
 func (hbu *httpBlobUpload) Close() error {
