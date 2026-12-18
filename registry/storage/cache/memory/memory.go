@@ -132,10 +132,15 @@ func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) Stat(ctx context.Co
 		repo:   rsimbdcp.repo,
 	}
 	descriptor, ok := rsimbdcp.parent.lru.Get(key)
-	if ok {
-		return descriptor, nil
+	if !ok {
+		return v1.Descriptor{}, distribution.ErrBlobUnknown
 	}
-	return v1.Descriptor{}, distribution.ErrBlobUnknown
+	// As in the redis cache, the descriptor is known only while the global
+	// descriptor exists. A clear in one repository invalidates all of them.
+	if _, err := rsimbdcp.parent.Stat(ctx, dgst); err != nil {
+		return v1.Descriptor{}, err
+	}
+	return descriptor, nil
 }
 
 func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) Clear(ctx context.Context, dgst digest.Digest) error {
@@ -144,7 +149,7 @@ func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) Clear(ctx context.C
 		repo:   rsimbdcp.repo,
 	}
 	rsimbdcp.parent.lru.Remove(key)
-	return nil
+	return rsimbdcp.parent.Clear(ctx, dgst)
 }
 
 func (rsimbdcp *repositoryScopedInMemoryBlobDescriptorCache) SetDescriptor(ctx context.Context, dgst digest.Digest, desc v1.Descriptor) error {
