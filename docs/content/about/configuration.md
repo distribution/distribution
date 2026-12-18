@@ -1094,11 +1094,18 @@ option, `endpoints`.
 The `endpoints` structure contains a list of named services (URLs) that can
 accept event notifications.
 
+{{< hint type=warning >}}
+**Before upgrading**, check each webhook URL for redirects. The registry
+counts a valid redirect as a successful delivery without contacting the
+redirect target. Set `url` to the final trusted endpoint. For example, if
+`/event` redirects to `/event/`, include the trailing slash.
+{{< /hint >}}
+
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `name`    | yes      | A human-readable name for the service.                |
 | `disabled` | no      | If `true`, notifications are disabled for the service.|
-| `url`     | yes      | The URL to which events should be published.          |
+| `url`     | yes      | The URL that receives the event and configured headers. The registry [does not follow redirects](notifications.md#responses). |
 | `headers` | yes      | A list of static headers to add to each request. Each header's name is a key beneath `headers`, and each value is a list of payloads for that header name. Values must always be lists. |
 | `timeout` | yes      | A value for the HTTP timeout. A positive integer and an optional suffix indicating the unit of time, which may be `ns`, `us`, `ms`, `s`, `m`, or `h`. If you omit the unit of time, `ns` is used. |
 | `threshold` | yes    | An integer specifying how long to wait before backing off a failure. |

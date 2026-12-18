@@ -18,6 +18,11 @@ import (
 // TestHTTPSink mocks out an http endpoint and notifies it under a couple of
 // conditions, ensuring correct behavior.
 func TestHTTPSink(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected %s request to redirect target", r.Method)
+	}))
+	defer target.Close()
+
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 		if r.Method != http.MethodPost {
@@ -56,6 +61,13 @@ func TestHTTPSink(t *testing.T) {
 		case "/disconnect":
 			panic(http.ErrAbortHandler)
 		case "/redirect":
+			w.Header().Set("Location", target.URL)
+		case "/relative-redirect":
+			w.Header().Set("Location", "/target")
+		case "/target":
+			t.Error("followed a same-origin redirect")
+			return
+		case "/invalid-redirect":
 			// The nested redirect error can contain the target URL.
 			w.Header().Set("Location", "/target-secret/%zz")
 			w.WriteHeader(http.StatusFound)
@@ -96,8 +108,14 @@ func TestHTTPSink(t *testing.T) {
 		{statusCode: http.StatusOK, event: createTestEvent("push", "library/test", schema2.MediaTypeManifest)},
 		{statusCode: http.StatusOK, event: createTestEvent("push", "library/test", layerMediaType)},
 		{statusCode: http.StatusTemporaryRedirect},
+		{statusCode: http.StatusMovedPermanently, path: "/redirect"},
+		{statusCode: http.StatusFound, path: "/redirect"},
+		{statusCode: http.StatusSeeOther, path: "/redirect"},
+		{statusCode: http.StatusTemporaryRedirect, path: "/redirect"},
+		{statusCode: http.StatusPermanentRedirect, path: "/redirect"},
+		{statusCode: http.StatusTemporaryRedirect, path: "/relative-redirect"},
 		{statusCode: http.StatusBadRequest, path: "/path-secret"},
-		{path: "/redirect"},
+		{path: "/invalid-redirect"},
 		{path: "/disconnect"},
 	} {
 		switch {
