@@ -220,6 +220,9 @@ middleware:
         awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
+        trustedproxies:
+          - 10.0.0.0/8
+          - 172.16.0.10
     - name: redirect
       options:
         baseurl: https://example.com/
@@ -774,6 +777,9 @@ middleware:
         awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
+        trustedproxies:
+          - 10.0.0.0/8
+          - 172.16.0.10
 ```
 
 Each middleware entry has `name` and `options` entries. The `name` must
@@ -797,6 +803,7 @@ interpretation of the options.
 | `awsregion` | no        | A comma separated string of AWS regions, only available when `ipfilteredby` is `awsregion`. For example, `us-east-1, us-west-2` |
 | `updatefrequency`  | no | The frequency to update AWS IP regions, default: `12h` |
 | `iprangesurl` | no      | The URL contains the AWS IP ranges information, default: `https://ip-ranges.amazonaws.com/ip-ranges.json` |
+| `trustedproxies` | no   | A list or comma-separated string of trusted proxy IP addresses and/or CIDR ranges (for example, `10.0.0.0/8, 172.16.0.10`). By default, forwarding headers (`X-Forwarded-For`, `X-Real-Ip`) are ignored and only the direct connection peer address is checked. When configured, requests arriving from a matching peer have their `X-Forwarded-For` header walked from right to left to find the first IP outside `trustedproxies`; if no `X-Forwarded-For` header is present, the trusted proxy's peer address is evaluated, and if every hop matches `trustedproxies`, the leftmost hop is evaluated. Avoid broad ranges such as `0.0.0.0/0` or `::/0`. |
 
 
 Value of `ipfilteredby` can be:
