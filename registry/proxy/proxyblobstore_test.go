@@ -377,23 +377,41 @@ func (s *streamBlobStore) Open(context.Context, digest.Digest) (io.ReadSeekClose
 	}{s.reader, nil}, nil
 }
 
-func TestProxyStoreCacheReadError(t *testing.T) {
-	for _, prefix := range []string{"", "partial"} {
+type copyErrorRecorder struct {
+	*httptest.ResponseRecorder
+	writeErr error
+}
+
+func (w copyErrorRecorder) Write(p []byte) (int, error) {
+	n, _ := w.ResponseRecorder.Write(p)
+	return n, w.writeErr
+}
+
+func TestProxyStoreCacheCopyError(t *testing.T) {
+	const size = 64
+	for _, tc := range []struct {
+		body     string
+		writeErr error
+	}{
+		{},
+		{body: "partial"},
+		{body: strings.Repeat("x", size), writeErr: io.ErrClosedPipe},
+	} {
 		te := makeTestEnv(t, "foo/bar")
-		populate(t, te, 1, 64, 1)
-		te.store.localStore = &streamBlobStore{BlobStore: te.store.localStore, reader: io.NopCloser(strings.NewReader(prefix))}
-		w := httptest.NewRecorder()
+		populate(t, te, 1, size, 1)
+		te.store.localStore = &streamBlobStore{BlobStore: te.store.localStore, reader: io.NopCloser(strings.NewReader(tc.body))}
+		w := copyErrorRecorder{httptest.NewRecorder(), tc.writeErr}
 		var err error
 		var aborted any
 		func() {
 			defer func() { aborted = recover() }()
 			err = te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), te.inRemote[0].Digest)
 		}()
-		if prefix == "" {
+		if tc.body == "" {
 			if aborted != nil || !errors.Is(err, io.EOF) || len(w.Header()) != 0 {
 				t.Fatalf("before first write: panic=%v error=%v headers=%v", aborted, err, w.Header())
 			}
-		} else if aborted != http.ErrAbortHandler || w.Body.String() != prefix {
+		} else if aborted != http.ErrAbortHandler || w.Body.String() != tc.body {
 			t.Fatalf("after first write: panic=%v body=%q", aborted, w.Body.String())
 		}
 	}

@@ -132,7 +132,7 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 	buf := blobCopyPool.Get().(*[32 * 1024]byte)
 	defer blobCopyPool.Put(buf)
 	n, err := io.CopyBuffer(dst, io.LimitReader(reader, desc.Size), buf[:])
-	if n != desc.Size {
+	if err != nil || n != desc.Size {
 		if dst.header == nil {
 			// The response has started. Don't append a JSON error to the blob.
 			panic(http.ErrAbortHandler)
@@ -158,8 +158,9 @@ func (pbs *proxyBlobStore) ensureCached(ctx context.Context, ref reference.Canon
 			return other.desc, true, other.err
 		}
 	}
-	defer pbs.downloads.Delete(key)
+	// Remove the entry before waking waiters so they can retry a failed download.
 	defer close(d.done)
+	defer pbs.downloads.Delete(key)
 
 	// Another request may have finished between the initial miss and LoadOrStore.
 	if desc, err := pbs.localStore.Stat(ctx, ref.Digest()); err == nil {
