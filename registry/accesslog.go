@@ -85,7 +85,7 @@ func accessLogHandler(out io.Writer, h http.Handler, proxyHeaders bool) http.Han
 	})
 }
 
-// combinedLogLine produces the same line as Gorilla's writeCombinedLog. It is
+// combinedLogLine formats a request in Apache Combined Log Format. It is
 // adapted from writeCombinedLog and buildCommonLogLine in logging.go of
 // github.com/gorilla/handlers, BSD 3-Clause license:
 // Copyright (c) 2023 The Gorilla Authors. All rights reserved.
@@ -95,7 +95,8 @@ func combinedLogLine(req *http.Request, remoteAddr string, u url.URL, ts time.Ti
 	username := "-"
 	if u.User != nil {
 		if name := u.User.Username(); name != "" {
-			username = name
+			// The decoded username is unquoted, so escape field separators too.
+			username = strings.ReplaceAll(quoteLogField(name), " ", `\x20`)
 		}
 	}
 	host, _, err := net.SplitHostPort(remoteAddr)
