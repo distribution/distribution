@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"mime"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
@@ -501,8 +503,12 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	tagService := imh.Repository.Tags(imh)
-	referencedTags, err := tagService.Lookup(imh, v1.Descriptor{Digest: imh.Digest})
+	// The manifest revision is gone, so let tag cleanup continue if the request is canceled.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(imh), 5*time.Minute)
+	defer cancel()
+
+	tagService := imh.Repository.Tags(cleanupCtx)
+	referencedTags, err := tagService.Lookup(cleanupCtx, v1.Descriptor{Digest: imh.Digest})
 	if err != nil {
 		imh.Errors = append(imh.Errors, err)
 		return
@@ -517,7 +523,7 @@ func (imh *manifestHandler) DeleteManifest(w http.ResponseWriter, r *http.Reques
 	for _, tag := range referencedTags {
 
 		g.Go(func() error {
-			if err := tagService.Untag(imh, tag); err != nil {
+			if err := tagService.Untag(cleanupCtx, tag); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
