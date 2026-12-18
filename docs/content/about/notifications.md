@@ -260,14 +260,17 @@ Content-Type: application/vnd.docker.distribution.events.v2+json
 
 ## Responses
 
-The registry is fairly accepting of the response codes from endpoints. If an
-endpoint responds with any 2xx or 3xx response code (after following
-redirects), the message is considered to have been delivered, and is discarded.
+The registry sends event data and configured headers only to the endpoint
+URL. It does not follow redirects, even to another path on the same origin.
 
-In turn, it is recommended that endpoints are accepting of incoming responses,
-as well. While the format of event envelopes are standardized by media type,
-any "pickyness" about validation may cause the queue to backup on the
-registry.
+The registry normally treats a 2xx or 3xx response as successful delivery.
+It records the original status code and removes the notification from the
+queue. If the HTTP client cannot parse the `Location` header in a 301, 302,
+303, 307, or 308 response, the registry records an error instead and retries
+delivery to the configured URL.
+
+To avoid holding up the queue, accept event envelopes with unrecognized
+fields.
 
 ## Monitoring
 
