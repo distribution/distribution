@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"sync"
@@ -1346,13 +1347,17 @@ var (
 func randomPath(length int64) string {
 	path := "/"
 	for int64(len(path)) < length {
-		chunkLength := rand.Int63n(length-int64(len(path))) + 1
-		chunk := randomFilename(chunkLength)
-		path += chunk
 		remaining := length - int64(len(path))
-		if remaining == 1 {
-			path += randomFilename(1)
-		} else if remaining > 1 {
+		chunkLength := rand.Int63n(remaining) + 1
+		if chunkLength == remaining-1 {
+			chunkLength++ // Avoid a trailing slash.
+		}
+		chunk := randomFilename(chunkLength)
+		if !filepath.IsLocal(chunk) {
+			continue // Skip reserved Windows names such as NUL.
+		}
+		path += chunk
+		if chunkLength < remaining {
 			path += "/"
 		}
 	}
