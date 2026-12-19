@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"slices"
+	"sort"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
+	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/distribution/distribution/v3/testutil"
 	"github.com/distribution/reference"
@@ -172,6 +175,84 @@ func TestCatalogInParts(t *testing.T) {
 
 	if numFilled != 0 {
 		t.Errorf("Expected catalog fourth chunk err")
+	}
+}
+
+func TestCatalogNestedRepositories(t *testing.T) {
+	fs, err := filesystem.FromParameters(map[string]any{"rootdirectory": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []driver.StorageDriver{
+		inmemory.New(),
+		fs,
+		newS3OrderDriver(nil),
+	} {
+		name := d.Name()
+		if _, ok := d.(*s3OrderDriver); ok {
+			name = "s3-order"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			reg, err := NewRegistry(ctx, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := []string{"0", "0/0", "0/0/0", "0/0/a", "0/1", "0/a", "a", "a/0", "a/a", "z", "zz/0", "zz/1"}
+			for _, name := range expected {
+				makeRepo(ctx, t, name, reg)
+			}
+
+			if ordered, ok := d.(*s3OrderDriver); ok {
+				err := ordered.StorageDriver.Walk(ctx, "/", func(info driver.FileInfo) error {
+					if !info.IsDir() {
+						ordered.keys = append(ordered.keys, info.Path())
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sort.Strings(ordered.keys)
+			}
+
+			for _, size := range []int{1, 2, len(expected) + 1} {
+				t.Run(fmt.Sprint(size), func(t *testing.T) {
+					for _, cursor := range []struct {
+						last  string
+						start int
+					}{
+						{"", 0}, {"0", 1}, {"0/0", 2}, {"0/0/1", 3},
+						{"0/2", 5}, {"a", 7}, {"b", 9}, {"z", 10},
+						{"zz", 10}, {"zz/1", len(expected)},
+					} {
+						var got []string
+						last := cursor.last
+						for page := 0; ; page++ {
+							if page > len(expected) {
+								t.Fatalf("catalog after %q did not terminate", cursor.last)
+							}
+							repos := make([]string, size)
+							n, err := reg.Repositories(ctx, repos, last)
+							if err != nil && err != io.EOF {
+								t.Fatal(err)
+							}
+							got = append(got, repos[:n]...)
+							if err == io.EOF {
+								break
+							}
+							if n == 0 {
+								t.Fatal("nonterminal catalog page is empty")
+							}
+							last = repos[n-1]
+						}
+						if !slices.Equal(got, expected[cursor.start:]) {
+							t.Errorf("repositories after %q = %v, want %v", cursor.last, got, expected[cursor.start:])
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

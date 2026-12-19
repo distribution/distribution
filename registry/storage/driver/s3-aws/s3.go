@@ -1142,77 +1142,92 @@ func (d *driver) doWalk(parentCtx context.Context, objectCount *int64, from, sta
 	// ErrSkipDir is handled by explicitly skipping over any files under the skipped directory. This may be sub-optimal
 	// for extreme edge cases but for the general use case in a registry, this is orders of magnitude
 	// faster than a more explicit recursive implementation.
-	listObjectErr := d.S3.ListObjectsV2PagesWithContext(ctx, listObjectsInput, func(objects *s3.ListObjectsV2Output, lastPage bool) bool {
-		walkInfos := make([]storagedriver.FileInfoInternal, 0, len(objects.Contents))
+	for {
+		previousStartAfter := listObjectsInput.StartAfter
+		listObjectErr := d.S3.ListObjectsV2PagesWithContext(ctx, listObjectsInput, func(objects *s3.ListObjectsV2Output, lastPage bool) bool {
+			walkInfos := make([]storagedriver.FileInfoInternal, 0, len(objects.Contents))
 
-		for _, file := range objects.Contents {
-			filePath := strings.Replace(*file.Key, d.s3Path(""), prefix, 1)
+			for _, file := range objects.Contents {
+				filePath := strings.Replace(*file.Key, d.s3Path(""), prefix, 1)
 
-			// get a list of all inferred directories between the previous directory and this file
-			dirs := directoryDiff(prevDir, filePath)
-			for _, dir := range dirs {
-				walkInfos = append(walkInfos, storagedriver.FileInfoInternal{
-					FileInfoFields: storagedriver.FileInfoFields{
-						IsDir: true,
-						Path:  dir,
-					},
-				})
-				prevDir = dir
-			}
+				// get a list of all inferred directories between the previous directory and this file
+				dirs := directoryDiff(prevDir, filePath)
+				for _, dir := range dirs {
+					walkInfos = append(walkInfos, storagedriver.FileInfoInternal{
+						FileInfoFields: storagedriver.FileInfoFields{
+							IsDir: true,
+							Path:  dir,
+						},
+					})
+					prevDir = dir
+				}
 
-			// in some cases the _uploads dir might be empty. when this happens, it would
-			// be appended twice to the walkInfos slice, once as [...]/_uploads and
-			// once more erroneously as [...]/_uploads/. the easiest way to avoid this is
-			// to skip appending filePath to walkInfos if it ends in "/". the loop through
-			// dirs will already have handled it in that case, so it's safe to continue this
-			// loop.
-			if strings.HasSuffix(filePath, "/") {
-				continue
-			}
-
-			walkInfos = append(walkInfos, storagedriver.FileInfoInternal{
-				FileInfoFields: storagedriver.FileInfoFields{
-					IsDir:   false,
-					Size:    *file.Size,
-					ModTime: *file.LastModified,
-					Path:    filePath,
-				},
-			})
-		}
-
-		for _, walkInfo := range walkInfos {
-			// skip any results under the last skip directory
-			if isSubpath(walkInfo.Path(), prevSkipDir) {
-				continue
-			}
-
-			err := f(walkInfo)
-			*objectCount++
-
-			if err != nil {
-				if err == storagedriver.ErrSkipDir {
-					prevSkipDir = walkInfo.Path()
+				// in some cases the _uploads dir might be empty. when this happens, it would
+				// be appended twice to the walkInfos slice, once as [...]/_uploads and
+				// once more erroneously as [...]/_uploads/. the easiest way to avoid this is
+				// to skip appending filePath to walkInfos if it ends in "/". the loop through
+				// dirs will already have handled it in that case, so it's safe to continue this
+				// loop.
+				if strings.HasSuffix(filePath, "/") {
 					continue
 				}
-				if err == storagedriver.ErrFilledBuffer {
+
+				walkInfos = append(walkInfos, storagedriver.FileInfoInternal{
+					FileInfoFields: storagedriver.FileInfoFields{
+						IsDir:   false,
+						Size:    *file.Size,
+						ModTime: *file.LastModified,
+						Path:    filePath,
+					},
+				})
+			}
+
+			for _, walkInfo := range walkInfos {
+				// skip any results under the last skip directory
+				if isSubpath(walkInfo.Path(), prevSkipDir) {
+					continue
+				}
+
+				err := f(walkInfo)
+				*objectCount++
+
+				if err != nil {
+					if err == storagedriver.ErrSkipDir {
+						prevSkipDir = walkInfo.Path()
+						continue
+					}
+					if err == storagedriver.ErrFilledBuffer {
+						return false
+					}
+					retError = err
 					return false
 				}
-				retError = err
-				return false
 			}
+			// Resume inside a skipped subtree rather than downloading its remaining
+			// pages. The boundary stays below siblings such as dir0 next to dir.
+			if !lastPage && len(objects.Contents) > 0 && prevSkipDir != "" {
+				lastKey := aws.StringValue(objects.Contents[len(objects.Contents)-1].Key)
+				boundary := d.s3Path(prevSkipDir + "/~")
+				if strings.HasPrefix(lastKey, d.s3Path(prevSkipDir+"/")) && lastKey < boundary {
+					listObjectsInput.StartAfter = aws.String(boundary)
+					return false
+				}
+			}
+			return true
+		})
+
+		if retError != nil {
+			return retError
 		}
-		return true
-	})
 
-	if retError != nil {
-		return retError
+		if listObjectErr != nil {
+			return listObjectErr
+		}
+
+		if listObjectsInput.StartAfter == previousStartAfter {
+			return nil
+		}
 	}
-
-	if listObjectErr != nil {
-		return listObjectErr
-	}
-
-	return nil
 }
 
 // directoryDiff finds all directories that are not in common between
