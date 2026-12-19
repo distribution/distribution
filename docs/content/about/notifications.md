@@ -19,8 +19,9 @@ endpoint has isolated queues, retry configuration and http targets within each
 instance of a registry. When an action happens within the registry, it is
 converted into an event which is dropped into an inmemory queue. When the
 event reaches the end of the queue, an http request is made to the endpoint
-until the request succeeds. The events are sent serially to each endpoint but
-order is not guaranteed.
+until the request succeeds, unless the endpoint responds with a status code
+that is not expected to change when retried (see [Responses](#responses)).
+The events are sent serially to each endpoint but order is not guaranteed.
 
 ## Configuration
 
@@ -37,13 +38,17 @@ notifications:
       timeout: 500ms
       threshold: 5
       backoff: 1s
+      maxretries: 10
 ```
 
 The above would configure the registry with an endpoint to send events to
 `https://mylistener.example.com/event`, with the header "Authorization: Bearer
 <your token, if needed>". The request would timeout after 500 milliseconds. If
 5 failures happen consecutively, the registry backs off for 1 second before
-trying again.
+trying again. A single event is retried at most `maxretries` times (10 by
+default) before it is dropped, so a permanently failing endpoint cannot block
+the notification queue forever. Permanent failures, such as most `4xx`
+responses, are dropped immediately without consuming the retry budget.
 
 For details on the fields, see the [configuration documentation](configuration.md#notifications).
 
@@ -269,8 +274,18 @@ queue. If the HTTP client cannot parse the `Location` header in a 301, 302,
 303, 307, or 308 response, the registry records an error instead and retries
 delivery to the configured URL.
 
-To avoid holding up the queue, accept event envelopes with unrecognized
-fields.
+Any other response is considered a failure. Failures that may be transient,
+such as network errors, `408 Request Timeout`, `429 Too Many Requests` and
+`5xx` responses, are retried until the endpoint accepts the event or the
+event exhausts its retry budget (`maxretries`). Other `4xx` responses are
+considered permanent failures: the event is dropped after a single attempt
+and an error is logged. Retrying a permanent failure would block the
+endpoint queue, causing new events to pile up in memory until the registry
+runs out of memory.
+
+In turn, it is recommended that endpoints are accepting of incoming
+responses, as well. While the format of event envelopes are standardized by
+media type, any "pickyness" about validation may cause events to be dropped.
 
 ## Monitoring
 
@@ -292,6 +307,7 @@ In this example, `local-5003` has 76 events waiting for delivery.
         "Timeout": 1000000000,
         "Threshold": 10,
         "Backoff": 1000000000,
+        "MaxRetries": 10,
         "Metrics": {
           "Pending": 76,
           "Events": 76,
@@ -307,6 +323,7 @@ In this example, `local-5003` has 76 events waiting for delivery.
         "Timeout": 1000000000,
         "Threshold": 10,
         "Backoff": 1000000000,
+        "MaxRetries": 10,
         "Metrics": {
           "Pending": 0,
           "Events": 76,
@@ -329,6 +346,11 @@ the endpoint name in the registry logs to see why delivery failed.
 ```none
 ERRO[0340] retryingsink: error writing event, retrying  error="httpSink{local-5003}: error posting: connection refused"
 ```
+
+The above indicates that several errors caused a backoff and the registry
+waits before retrying. Events that exhaust their retry budget (`maxretries`)
+are dropped and logged as `retryingsink: dropped event`, so the endpoint keeps
+processing subsequent events instead of blocking the queue forever.
 
 ## Considerations
 

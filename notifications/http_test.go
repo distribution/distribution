@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -103,7 +104,8 @@ func TestHTTPSink(t *testing.T) {
 	for _, tc := range []struct {
 		event      events.Event
 		path       string
-		statusCode int // zero if the client fails before returning a response
+		statusCode int  // zero if the client fails before returning a response
+		permanent  bool // true if the failure must not be retried
 	}{
 		{statusCode: http.StatusOK, event: createTestEvent("push", "library/test", schema2.MediaTypeManifest)},
 		{statusCode: http.StatusOK, event: createTestEvent("push", "library/test", layerMediaType)},
@@ -114,7 +116,8 @@ func TestHTTPSink(t *testing.T) {
 		{statusCode: http.StatusTemporaryRedirect, path: "/redirect"},
 		{statusCode: http.StatusPermanentRedirect, path: "/redirect"},
 		{statusCode: http.StatusTemporaryRedirect, path: "/relative-redirect"},
-		{statusCode: http.StatusBadRequest, path: "/path-secret"},
+		{statusCode: http.StatusBadRequest, path: "/path-secret", permanent: true},
+		{statusCode: http.StatusServiceUnavailable},
 		{path: "/invalid-redirect"},
 		{path: "/disconnect"},
 	} {
@@ -149,6 +152,9 @@ func TestHTTPSink(t *testing.T) {
 				if strings.Contains(message, secret) {
 					t.Errorf("delivery error contains %s", secret)
 				}
+			}
+			if errors.Is(err, errPermanent) != tc.permanent {
+				t.Fatalf("status %d: unexpected permanent failure marker: %v (permanent=%v)", tc.statusCode, err, tc.permanent)
 			}
 		}
 

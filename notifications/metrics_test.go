@@ -47,10 +47,11 @@ func TestMetricsExpvar(t *testing.T) {
 	}
 	got := stats[0]
 	want := map[string]any{
-		"name":      endpoint.Name(),
-		"Timeout":   float64(endpoint.Timeout),
-		"Threshold": float64(endpoint.Threshold),
-		"Backoff":   float64(endpoint.Backoff),
+		"name":       endpoint.Name(),
+		"Timeout":    float64(endpoint.Timeout),
+		"Threshold":  float64(endpoint.Threshold),
+		"Backoff":    float64(endpoint.Backoff),
+		"MaxRetries": float64(endpoint.MaxRetries),
 	}
 	metrics, ok := got["Metrics"].(map[string]any)
 	if !ok || metrics["Successes"] != float64(1) {
@@ -58,6 +59,6 @@ func TestMetricsExpvar(t *testing.T) {
 	}
 	delete(got, "Metrics")
 	if !maps.Equal(got, want) {
-		t.Error("expected only name, timeout, threshold and backoff alongside metrics")
+		t.Error("expected only name, timeout, threshold, backoff and maxretries alongside metrics")
 	}
 }
