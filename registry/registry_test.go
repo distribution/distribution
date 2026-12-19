@@ -146,9 +146,17 @@ func setupRegistry(tlsCfg *registryTLSConfig, addr string) (*Registry, error) {
 	return NewRegistry(context.Background(), config)
 }
 
+func TestNewRegistryRejectsMissingStorage(t *testing.T) {
+	_, err := NewRegistry(t.Context(), &configuration.Configuration{})
+	if err == nil || !strings.Contains(err.Error(), "no storage configuration") {
+		t.Fatalf("expected missing storage error, got %v", err)
+	}
+}
+
 func TestNewRegistryRejectsConflictingAuth(t *testing.T) {
 	_, err := NewRegistry(t.Context(), &configuration.Configuration{
-		Auth: configuration.Auth{"none": {}, "htpasswd": {}},
+		Storage: configuration.Storage{"inmemory": {}},
+		Auth:    configuration.Auth{"none": {}, "htpasswd": {}},
 	})
 	if err == nil || !strings.Contains(err.Error(), "multiple auth providers") {
 		t.Fatalf("expected conflicting auth providers error, got %v", err)
@@ -165,7 +173,8 @@ func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &configuration.Configuration{
-				Proxy: configuration.Proxy{RemoteURL: tc.remote, TrustedRealms: []string{tc.realm}},
+				Storage: configuration.Storage{"inmemory": {}},
+				Proxy:   configuration.Proxy{RemoteURL: tc.remote, TrustedRealms: []string{tc.realm}},
 			}
 			_, err := NewRegistry(t.Context(), cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "secret") {

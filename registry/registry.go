@@ -138,7 +138,7 @@ type Registry struct {
 
 // NewRegistry creates a new registry from a context and configuration struct.
 func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Registry, error) {
-	if err := config.Auth.Validate(); err != nil {
+	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	if _, err := challenge.TrustedRealmOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRealms); err != nil {
