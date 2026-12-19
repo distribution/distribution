@@ -259,7 +259,14 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 		if !isManifest && (manifestSet == nil || !strings.HasPrefix(string(descriptor.Digest), string(digest.Canonical)+":")) {
 			// Enumeration yields canonical digests, but references can use aliases.
 			// Also fall back if enumeration was interrupted.
-			isManifest, _ = manifestService.Exists(ctx, descriptor.Digest)
+			// Malformed references cannot identify a manifest.
+			if descriptor.Digest.Validate() != nil {
+				continue
+			}
+			isManifest, err = manifestService.Exists(ctx, descriptor.Digest)
+			if err != nil {
+				return fmt.Errorf("failed to check existence of manifest %v: %v", descriptor.Digest, err)
+			}
 		}
 		if isManifest {
 			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, ctx, ingester)
