@@ -1,7 +1,6 @@
 package configuration
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -490,34 +489,42 @@ type Parameters map[string]any
 // Storage defines the configuration for registry object storage
 type Storage map[string]Parameters
 
-// Type returns the storage driver type, such as filesystem or s3
-func (storage Storage) Type() string {
-	var storageType []string
-
-	// Return only key in this map
-	for k := range storage {
-		switch k {
-		case "maintenance":
-			// allow configuration of maintenance
-		case "cache":
-			// allow configuration of caching
-		case "delete":
-			// allow configuration of delete
-		case "redirect":
-			// allow configuration of redirect
-		case "tag":
-			// allow configuration of tag
-		default:
-			storageType = append(storageType, k)
+// driverTypes returns the configured storage drivers, excluding storage options.
+func (storage Storage) driverTypes() []string {
+	drivers := make([]string, 0, len(storage))
+	for name := range storage {
+		switch name {
+		case "maintenance", "cache", "delete", "redirect", "tag":
+			continue
 		}
+		drivers = append(drivers, name)
 	}
-	if len(storageType) > 1 {
-		panic("multiple storage drivers specified in configuration or environment: " + strings.Join(storageType, ", "))
+	if len(drivers) > 1 {
+		slices.Sort(drivers)
 	}
-	if len(storageType) == 1 {
-		return storageType[0]
+	return drivers
+}
+
+// YAML may omit the driver when an environment override supplies it.
+func checkStorageDrivers(drivers []string) error {
+	if len(drivers) > 1 {
+		return fmt.Errorf("must provide exactly one storage type. Provided: %v", drivers)
 	}
-	return ""
+	return nil
+}
+
+// Type returns the storage driver type, such as filesystem or s3.
+// It panics if more than one storage driver is configured.
+func (storage Storage) Type() string {
+	drivers := storage.driverTypes()
+	switch len(drivers) {
+	case 0:
+		return ""
+	case 1:
+		return drivers[0]
+	default:
+		panic("multiple storage drivers specified in configuration or environment: " + strings.Join(drivers, ", "))
+	}
 }
 
 // TagParameters returns the Parameters map for a Storage tag configuration
@@ -549,28 +556,8 @@ func (storage *Storage) UnmarshalYAML(unmarshal func(any) error) error {
 	var storageMap map[string]Parameters
 	err := unmarshal(&storageMap)
 	if err == nil {
-		if len(storageMap) > 1 {
-			types := make([]string, 0, len(storageMap))
-			for k := range storageMap {
-				switch k {
-				case "maintenance":
-					// allow for configuration of maintenance
-				case "cache":
-					// allow configuration of caching
-				case "delete":
-					// allow configuration of delete
-				case "redirect":
-					// allow configuration of redirect
-				case "tag":
-					// allow configuration of tag
-				default:
-					types = append(types, k)
-				}
-			}
-
-			if len(types) > 1 {
-				return fmt.Errorf("must provide exactly one storage type. Provided: %v", types)
-			}
+		if err := checkStorageDrivers(Storage(storageMap).driverTypes()); err != nil {
+			return err
 		}
 		*storage = storageMap
 		return nil
@@ -860,35 +847,10 @@ func Parse(rd io.Reader) (*Configuration, error) {
 						v0_1.Catalog.MaxEntries = defaultMaxEntries
 					}
 
-					if v0_1.Tags.MaxTags <= 0 {
-						if v0_1.Tags.MaxTags < 0 {
-							return nil, errors.New("maxtags limit must be a non-negative integer value")
-						}
+					if v0_1.Tags.MaxTags == 0 {
 						v0_1.Tags.MaxTags = defaultMaxTags
 					}
 
-					for _, c := range v0_1.Health.FileCheckers {
-						if c.Interval < 0 {
-							return nil, errors.New("health file checker interval must be a non-negative duration")
-						}
-					}
-					for _, c := range v0_1.Health.HTTPCheckers {
-						if c.Interval < 0 {
-							return nil, errors.New("health http checker interval must be a non-negative duration")
-						}
-					}
-					for _, c := range v0_1.Health.TCPCheckers {
-						if c.Interval < 0 {
-							return nil, errors.New("health tcp checker interval must be a non-negative duration")
-						}
-					}
-					if v0_1.Health.StorageDriver.Interval < 0 {
-						return nil, errors.New("health storagedriver checker interval must be a non-negative duration")
-					}
-
-					if v0_1.Storage.Type() == "" {
-						return nil, errors.New("no storage configuration provided")
-					}
 					return (*Configuration)(v0_1), nil
 				}
 				return nil, fmt.Errorf("expected *v0_1Configuration, received %#v", c)
@@ -902,8 +864,7 @@ func Parse(rd io.Reader) (*Configuration, error) {
 		return nil, err
 	}
 
-	// Environment overrides can add a second provider after YAML validation.
-	if err := config.Auth.Validate(); err != nil {
+	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 

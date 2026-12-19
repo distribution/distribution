@@ -221,6 +221,12 @@ func (suite *ConfigSuite) SetupTest() {
 	suite.expectedConfig = copyConfig(configStruct)
 }
 
+func (suite *ConfigSuite) TestValidateDoesNotApplyDefaults() {
+	cfg := Configuration{Storage: Storage{"inmemory": {}}}
+	suite.Require().NoError(cfg.Validate())
+	suite.Require().Equal(Configuration{Storage: Storage{"inmemory": {}}}, cfg)
+}
+
 // TestMarshalRoundtrip validates that configStruct can be marshaled and
 // unmarshaled without changing any parameters
 func (suite *ConfigSuite) TestMarshalRoundtrip() {
@@ -260,7 +266,7 @@ func (suite *ConfigSuite) TestParseInmemory() {
 func (suite *ConfigSuite) TestParseIncomplete() {
 	incompleteConfigYaml := "version: 0.1"
 	_, err := Parse(bytes.NewReader([]byte(incompleteConfigYaml)))
-	suite.Require().Error(err)
+	suite.Require().EqualError(err, "no storage configuration provided")
 
 	suite.expectedConfig.Log.Fields = nil
 	suite.expectedConfig.Storage = Storage{"filesystem": Parameters{"rootdirectory": "/tmp/testroot"}}
@@ -369,9 +375,12 @@ func (suite *ConfigSuite) TestParseWithDifferentEnvStorageTypeAndParams() {
 	suite.expectedConfig.Storage = Storage{"filesystem": Parameters{}}
 	suite.expectedConfig.Storage.setParameter("rootdirectory", "/tmp/testroot")
 
-	suite.T().Setenv("REGISTRY_STORAGE", "filesystem")
 	suite.T().Setenv("REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY", "/tmp/testroot")
+	_, err := Parse(strings.NewReader(configYamlV0_1))
+	suite.Require().EqualError(err, "must provide exactly one storage type. Provided: [filesystem somedriver]")
 
+	// Replacing the storage section explicitly selects a single driver.
+	suite.T().Setenv("REGISTRY_STORAGE", "filesystem")
 	config, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
 	suite.Require().NoError(err)
 	suite.Require().Equal(suite.expectedConfig, config)
@@ -603,6 +612,17 @@ func copyConfig(config Configuration) *Configuration {
 	configCopy.Tags = config.Tags
 
 	return configCopy
+}
+
+func (suite *ConfigSuite) TestParseMaxTags() {
+	const config = "version: 0.1\nstorage: inmemory\ntags: {maxtags: -1}\n"
+	_, err := Parse(strings.NewReader(config))
+	suite.Require().EqualError(err, "maxtags limit must be a non-negative integer value")
+
+	suite.T().Setenv("REGISTRY_TAGS_MAXTAGS", "0")
+	cfg, err := Parse(strings.NewReader(config))
+	suite.Require().NoError(err)
+	suite.Require().Equal(defaultMaxTags, cfg.Tags.MaxTags)
 }
 
 func TestParseNegativeHealthCheckInterval(t *testing.T) {
