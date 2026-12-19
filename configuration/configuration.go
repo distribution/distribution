@@ -867,6 +867,25 @@ func Parse(rd io.Reader) (*Configuration, error) {
 						v0_1.Tags.MaxTags = defaultMaxTags
 					}
 
+					for _, c := range v0_1.Health.FileCheckers {
+						if c.Interval < 0 {
+							return nil, errors.New("health file checker interval must be a non-negative duration")
+						}
+					}
+					for _, c := range v0_1.Health.HTTPCheckers {
+						if c.Interval < 0 {
+							return nil, errors.New("health http checker interval must be a non-negative duration")
+						}
+					}
+					for _, c := range v0_1.Health.TCPCheckers {
+						if c.Interval < 0 {
+							return nil, errors.New("health tcp checker interval must be a non-negative duration")
+						}
+					}
+					if v0_1.Health.StorageDriver.Interval < 0 {
+						return nil, errors.New("health storagedriver checker interval must be a non-negative duration")
+					}
+
 					if v0_1.Storage.Type() == "" {
 						return nil, errors.New("no storage configuration provided")
 					}

@@ -605,6 +605,22 @@ func copyConfig(config Configuration) *Configuration {
 	return configCopy
 }
 
+func TestParseNegativeHealthCheckInterval(t *testing.T) {
+	for name, health := range map[string]string{
+		"file":          "health:\n  file:\n    - interval: -5s\n      file: /tmp/x\n",
+		"http":          "health:\n  http:\n    - interval: -5s\n      uri: http://example.com\n",
+		"tcp":           "health:\n  tcp:\n    - interval: -5s\n      addr: localhost:80\n",
+		"storagedriver": "health:\n  storagedriver:\n    enabled: true\n    interval: -5s\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			y := "version: 0.1\nstorage:\n  inmemory: {}\n" + health
+			if _, err := Parse(strings.NewReader(y)); err == nil {
+				t.Fatal("expected error for negative health check interval")
+			}
+		})
+	}
+}
+
 func TestParseProxyTrustedRealms(t *testing.T) {
 	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedrealms: [https://issuer.example]\n"
 	t.Setenv("REGISTRY_PROXY_TRUSTEDREALMS", `["https://other.example"]`)
