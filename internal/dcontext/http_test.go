@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"reflect"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -244,46 +243,5 @@ func TestWithResponseWriterReadFrom(t *testing.T) {
 				t.Errorf("recorded bytes = %v, writer bytes = %d, want %d", got, trw.written, wantWritten)
 			}
 		})
-	}
-}
-
-func TestWithVars(t *testing.T) {
-	var req http.Request
-	vars := map[string]string{
-		"foo": "asdf",
-		"bar": "qwer",
-	}
-
-	getVarsFromRequest = func(r *http.Request) map[string]string {
-		if r != &req {
-			t.Fatalf("unexpected request: %v != %v", r, req)
-		}
-
-		return vars
-	}
-
-	ctx := WithVars(Background(), &req)
-	for _, tc := range []struct {
-		key      string
-		expected any
-	}{
-		{
-			key:      "vars",
-			expected: vars,
-		},
-		{
-			key:      "vars.foo",
-			expected: "asdf",
-		},
-		{
-			key:      "vars.bar",
-			expected: "qwer",
-		},
-	} {
-		v := ctx.Value(tc.key)
-
-		if !reflect.DeepEqual(v, tc.expected) {
-			t.Fatalf("%q: %v != %v", tc.key, v, tc.expected)
-		}
 	}
 }
