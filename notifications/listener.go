@@ -53,13 +53,14 @@ type removerListener struct {
 
 // Listen dispatches events on the repository to the listener.
 func Listen(repo distribution.Repository, remover distribution.RepositoryRemover, listener Listener) (distribution.Repository, distribution.RepositoryRemover) {
-	return &repositoryListener{
-			Repository: repo,
-			listener:   listener,
-		}, &removerListener{
-			RepositoryRemover: remover,
-			listener:          listener,
-		}
+	wrappedRepo := &repositoryListener{
+		Repository: repo,
+		listener:   listener,
+	}
+	return wrappedRepo, &removerListener{
+		RepositoryRemover: remover,
+		listener:          listener,
+	}
 }
 
 func (nl *removerListener) Remove(ctx context.Context, name reference.Named) error {
@@ -75,10 +76,14 @@ func (rl *repositoryListener) Manifests(ctx context.Context, options ...distribu
 	if err != nil {
 		return nil, err
 	}
-	return &manifestServiceListener{
+	wrapped := &manifestServiceListener{
 		ManifestService: manifests,
 		parent:          rl,
-	}, nil
+	}
+	if lister, ok := manifests.(distribution.ReferrerLister); ok {
+		return &referrerManifestServiceListener{manifestServiceListener: wrapped, ReferrerLister: lister}, nil
+	}
+	return wrapped, nil
 }
 
 func (rl *repositoryListener) Blobs(ctx context.Context) distribution.BlobStore {
@@ -91,6 +96,11 @@ func (rl *repositoryListener) Blobs(ctx context.Context) distribution.BlobStore 
 type manifestServiceListener struct {
 	distribution.ManifestService
 	parent *repositoryListener
+}
+
+type referrerManifestServiceListener struct {
+	*manifestServiceListener
+	distribution.ReferrerLister
 }
 
 func (msl *manifestServiceListener) Delete(ctx context.Context, dgst digest.Digest) error {

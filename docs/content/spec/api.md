@@ -1126,6 +1126,7 @@ A list of methods and URIs are covered in the table below:
 | PATCH | `/v2/<name>/blobs/uploads/<uuid>` | Blob Upload | Upload a chunk of data for the specified upload. |
 | PUT | `/v2/<name>/blobs/uploads/<uuid>` | Blob Upload | Complete the upload specified by `uuid`, optionally appending the body as the final chunk. |
 | DELETE | `/v2/<name>/blobs/uploads/<uuid>` | Blob Upload | Cancel outstanding upload processes, releasing associated resources. If this is not called, the unfinished uploads will eventually timeout. |
+| GET | `/v2/<name>/referrers/<digest>` | Referrers | Return an index of manifests that have the specified subject digest. |
 | GET | `/v2/_catalog` | Catalog | Retrieve a sorted, json list of repositories available in the registry. |
 
 The detail for each endpoint is covered in the following sections.
@@ -1140,7 +1141,7 @@ The error codes encountered via the API are enumerated in the following table:
  `BLOB_UPLOAD_INVALID` | blob upload invalid | The blob upload encountered an error and can no longer proceed.
  `BLOB_UPLOAD_UNKNOWN` | blob upload unknown to registry | If a blob upload has been cancelled or was never started, this error code may be returned.
  `DIGEST_INVALID` | provided digest did not match uploaded content | When a blob is uploaded, the registry will check that the content matches the digest provided by the client. The error may include a detail structure with the key "digest", including the invalid digest string. This error may also be returned when a manifest includes an invalid layer digest.
- `MANIFEST_BLOB_UNKNOWN` | blob unknown to registry | This error may be returned when a manifest blob is  unknown to the registry.
+ `MANIFEST_BLOB_UNKNOWN` | blob unknown to registry | This error may be returned when a manifest blob is unknown to the registry.
  `MANIFEST_INVALID` | manifest invalid | During upload, manifests undergo several checks ensuring validity. If those checks fail, this error may be returned, unless a more specific error is included. The detail will contain information the failed validation.
  `MANIFEST_UNKNOWN` | manifest unknown | This error is returned when the manifest, identified by name and tag is unknown to the repository.
  `MANIFEST_UNVERIFIED` | manifest failed signature verification | During manifest upload, if the manifest fails signature verification, this error will be returned.
@@ -1916,6 +1917,7 @@ The following parameters should be specified on the request:
 Location: <url>
 Content-Length: 0
 Docker-Content-Digest: <digest>
+OCI-Subject: <subject digest>
 ```
 
 The manifest has been accepted by the registry and is stored under the specified `name` and `tag`.
@@ -1927,6 +1929,7 @@ The following headers will be returned with the response:
 |`Location`|The canonical location url of the uploaded manifest.|
 |`Content-Length`|The `Content-Length` header must be zero and the body must be empty.|
 |`Docker-Content-Digest`|Digest of the targeted content for the request.|
+|`OCI-Subject`|Present for uploads that register a manifest as a referrer.|
 
 
 ###### On Failure: Invalid Manifest
@@ -4947,6 +4950,259 @@ The error codes that may be included in the response body are enumerated below:
 |Code|Message|Description|
 |----|-------|-----------|
 | `TOOMANYREQUESTS` | too many requests | Returned when a client attempts to contact a service too many times |
+
+
+
+
+### Referrers
+
+List referrers for a given manifest digest, per OCI Distribution Spec v1.1.
+
+#### GET Referrers
+
+Return an index of manifests that have the specified subject digest.
+
+```none
+GET /v2/<name>/referrers/<digest>?artifactType=<artifact type>&n=<integer>&last=<cursor>
+Host: <registry host>
+Authorization: <scheme> <token>
+```
+Return the OCI image index of manifests that reference the specified subject. Results can be filtered by artifact type. Pull-through caches return 404 so clients can use an upstream fallback tag when available.
+The following parameters should be specified on the request:
+
+|Name|Kind|Description|
+|----|----|-----------|
+|`Host`|header|Standard HTTP Host Header. Should be set to the registry host.|
+|`Authorization`|header|An RFC7235 compliant authorization header.|
+|`name`|path|Name of the target repository.|
+|`digest`|path|Digest of the subject manifest.|
+|`artifactType`|query|Return only referrers with this artifact type.|
+|`n`|query|Maximum number of descriptors on a page, from 1 to 100. Defaults to 100.|
+|`last`|query|Opaque cursor from the Link header when present.|
+
+###### On Success: OK
+
+```none
+200 OK
+Link: <<next-page-url>>; rel="next"
+OCI-Filters-Applied: artifactType
+Content-Type: application/vnd.oci.image.index.v1+json
+
+{
+	"schemaVersion": 2,
+	"mediaType": "application/vnd.oci.image.index.v1+json",
+	"manifests": [
+		{
+			"mediaType": "<manifest media type>",
+			"digest": "<digest>",
+			"size": <size>,
+			"artifactType": "<artifact type>"
+		}
+	]
+}
+```
+
+An OCI image index containing a page of matching descriptors. Follow the Link header when present, even if the manifests list is empty.
+
+The following headers will be returned with the response:
+
+|Name|Description|
+|----|-----------|
+|`Link`|URL with an opaque last cursor for the next page. Follow the URL as returned.|
+|`OCI-Filters-Applied`|Present when the `artifactType` query parameter was applied.|
+
+
+###### On Failure: Authentication Required
+
+```none
+401 Unauthorized
+WWW-Authenticate: <scheme> realm="<realm>", ..."
+Content-Length: <length>
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The client is not authenticated.
+
+The following headers will be returned on the response:
+
+|Name|Description|
+|----|-----------|
+|`WWW-Authenticate`|An RFC7235 compliant authentication challenge header.|
+|`Content-Length`|Length of the JSON response body.|
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `UNAUTHORIZED` | authentication required | The access controller was unable to authenticate the client. Often this will be accompanied by a Www-Authenticate HTTP response header indicating how to authenticate. |
+
+
+###### On Failure: Invalid pagination number
+
+```none
+400 Bad Request
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The received parameter n was invalid in some way, as described by the error code. The client should resolve the issue and retry the request.
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `PAGINATION_NUMBER_INVALID` | invalid number of results requested | Returned when the "n" parameter (number of results to return) is not an integer, "n" is negative or "n" is bigger than the maximum allowed. |
+
+
+###### On Failure: Invalid Digest
+
+```none
+400 Bad Request
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The subject digest or pagination cursor is invalid.
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `DIGEST_INVALID` | provided digest did not match uploaded content | When a blob is uploaded, the registry will check that the content matches the digest provided by the client. The error may include a detail structure with the key "digest", including the invalid digest string. This error may also be returned when a manifest includes an invalid layer digest. |
+
+
+###### On Failure: Referrers API Unavailable
+
+```none
+404 Not Found
+```
+
+The registry does not provide referrers discovery for this repository, such as in pull-through cache mode. Clients can try the upstream fallback tag.
+
+###### On Failure: Access Denied
+
+```none
+403 Forbidden
+Content-Length: <length>
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The client does not have required access to the repository.
+
+The following headers will be returned on the response:
+
+|Name|Description|
+|----|-----------|
+|`Content-Length`|Length of the JSON response body.|
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `DENIED` | requested access to the resource is denied | The access controller denied access for the operation on a resource. |
+
+
+###### On Failure: Too Many Requests
+
+```none
+429 Too Many Requests
+Content-Length: <length>
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The client made too many requests within a time interval.
+
+The following headers will be returned on the response:
+
+|Name|Description|
+|----|-----------|
+|`Content-Length`|Length of the JSON response body.|
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `TOOMANYREQUESTS` | too many requests | Returned when a client attempts to contact a service too many times |
+
+
+###### On Failure: Internal Server Error
+
+```none
+500 Internal Server Error
+Content-Type: application/json
+
+{
+	"errors": [
+	    {
+            "code": <error code>,
+            "message": "<error message>",
+            "detail": ...
+        },
+        ...
+    ]
+}
+```
+
+The registry could not enumerate the referrers.
+
+The error codes that may be included in the response body are enumerated below:
+
+|Code|Message|Description|
+|----|-------|-----------|
+| `UNKNOWN` | unknown error | Generic error returned when the error does not have an API classification. |
 
 
 
