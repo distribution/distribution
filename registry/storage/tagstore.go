@@ -161,7 +161,7 @@ func (ts *tagStore) Lookup(ctx context.Context, desc v1.Descriptor) ([]string, e
 		return nil, err
 	}
 
-	g, ctx := errgroup.WithContext(ctx)
+	g, lookupCtx := errgroup.WithContext(ctx)
 	g.SetLimit(ts.concurrencyLimit)
 
 	var (
@@ -169,7 +169,7 @@ func (ts *tagStore) Lookup(ctx context.Context, desc v1.Descriptor) ([]string, e
 		mu   sync.Mutex
 	)
 	for _, tag := range allTags {
-		if ctx.Err() != nil {
+		if lookupCtx.Err() != nil {
 			break
 		}
 		tag := tag
@@ -181,7 +181,7 @@ func (ts *tagStore) Lookup(ctx context.Context, desc v1.Descriptor) ([]string, e
 			}
 
 			tagLinkPath, _ := pathFor(tagLinkPathSpec)
-			tagDigest, err := ts.blobStore.readlink(ctx, tagLinkPath)
+			tagDigest, err := ts.blobStore.readlink(lookupCtx, tagLinkPath)
 			if err != nil {
 				switch err.(type) {
 				case storagedriver.PathNotFoundError:
@@ -202,6 +202,10 @@ func (ts *tagStore) Lookup(ctx context.Context, desc v1.Descriptor) ([]string, e
 
 	err = g.Wait()
 	if err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
