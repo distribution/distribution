@@ -11,9 +11,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
+	rediscache "github.com/distribution/distribution/v3/registry/storage/cache/redis"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
@@ -22,6 +24,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/redis/go-redis/v9"
 )
 
 type image struct {
@@ -466,6 +469,105 @@ func TestGCWithUnusedLayerLinkPath(t *testing.T) {
 	}
 }
 
+func TestGCRevokesCachedLayerLink(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer client.Close()
+	cache := rediscache.NewRedisBlobDescriptorCacheProvider(client)
+	d := inmemory.New()
+	serving := createRegistry(t, d, BlobDescriptorCacheProvider(cache))
+	gc := createRegistry(t, d)
+
+	// GC visits a before b. Only b's manifest references the shared layer,
+	// so GC drops a's link but keeps the data.
+	a := makeRepository(t, serving, "repo-a")
+	b := makeRepository(t, serving, "repo-b")
+	layer := []byte("shared layer")
+	dgst := digest.FromBytes(layer)
+	for _, repo := range []distribution.Repository{a, b} {
+		if _, err := repo.Blobs(ctx).Put(ctx, "application/octet-stream", layer); err != nil {
+			t.Fatal(err)
+		}
+		var layers []digest.Digest
+		if repo == b {
+			layers = []digest.Digest{dgst}
+		}
+		m, err := testutil.MakeSchema2Manifest(repo, layers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := makeManifestService(t, repo).Put(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// An unlinked blob can only be evicted by the global sweep.
+	orphan, err := gc.(*registry).blobStore.Put(ctx, "application/octet-stream", []byte("orphan"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.SetDescriptor(ctx, orphan.Digest, orphan); err != nil {
+		t.Fatal(err)
+	}
+
+	cachedA, err := cache.RepositoryScoped("repo-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedB, err := cache.RepositoryScoped("repo-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := v1.Descriptor{Digest: dgst, Size: int64(len(layer)), MediaType: v1.MediaTypeImageLayer}
+	if err := cachedB.SetDescriptor(ctx, dgst, desc); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := GCOpts{BlobDescriptorCache: cache, Quiet: true, DryRun: true}
+	if err := MarkAndSweep(ctx, d, gc, opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cachedA.Stat(ctx, dgst); err != nil {
+		t.Fatalf("missing cache entry after dry run: %v", err)
+	}
+
+	if _, err := cache.Stat(ctx, orphan.Digest); err != nil {
+		t.Fatalf("missing global descriptor after dry run: %v", err)
+	}
+
+	opts.DryRun = false
+	server.SetError("ERR unavailable")
+	if err := MarkAndSweep(ctx, d, gc, opts); err == nil {
+		t.Fatal("expected Redis failure to stop the sweep")
+	}
+	server.SetError("")
+	if _, err := makeRepository(t, gc, "repo-a").Blobs(ctx).Stat(ctx, dgst); err != nil {
+		t.Fatalf("link lost on Redis failure: %v", err)
+	}
+
+	if err := MarkAndSweep(ctx, d, gc, opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.Stat(ctx, orphan.Digest); !errors.Is(err, distribution.ErrBlobUnknown) {
+		t.Fatalf("expected global descriptor to be removed, got %v", err)
+	}
+	// A cache miss would fall back to the generic media type from storage.
+	got, err := b.Blobs(ctx).Stat(ctx, dgst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MediaType != desc.MediaType {
+		t.Errorf("repo-b layer media type = %q, want %q", got.MediaType, desc.MediaType)
+	}
+	if _, err := b.Blobs(ctx).Get(ctx, dgst); err != nil {
+		t.Fatalf("shared layer unavailable in repo-b: %v", err)
+	}
+	if _, err := a.Blobs(ctx).Get(ctx, dgst); !errors.Is(err, distribution.ErrBlobUnknown) {
+		t.Fatalf("expected repo-a to lose access to shared layer, got %v", err)
+	}
+}
+
 func TestGCWithUnknownRepository(t *testing.T) {
 	ctx := dcontext.Background()
 	d := inmemory.New()
@@ -678,33 +780,29 @@ func TestOrphanBlobDeleted(t *testing.T) {
 	registry := createRegistry(t, inmemoryDriver)
 	repo := makeRepository(t, registry, "michael_z_doukas")
 
-	digests, err := testutil.CreateRandomLayers(1)
-	if err != nil {
-		t.Fatalf("Failed to create random digest: %v", err)
-	}
-
-	if err = testutil.UploadBlobs(repo, digests); err != nil {
-		t.Fatalf("Failed to upload blob: %v", err)
-	}
-
-	// formality to create the necessary directories
-	uploadRandomSchema2Image(t, repo)
-
-	// Run GC
-	err = MarkAndSweep(dcontext.Background(), inmemoryDriver, registry, GCOpts{
-		DryRun:         false,
-		RemoveUntagged: false,
+	// An upload by SHA-512 creates two links to the same canonical blob.
+	// Removing it must not interrupt the sweep of other unreferenced blobs.
+	const aliased, other = "aliased layer", "another layer"
+	err := testutil.UploadBlobs(repo, map[digest.Digest]io.ReadSeeker{
+		digest.SHA512.FromString(aliased): strings.NewReader(aliased),
+		digest.FromString(other):          strings.NewReader(other),
 	})
 	if err != nil {
-		t.Fatalf("Failed mark and sweep: %v", err)
+		t.Fatal(err)
 	}
+	m, err := testutil.MakeSchema2Manifest(repo, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploadImage(t, repo, image{manifest: m})
 
+	if err := MarkAndSweep(t.Context(), inmemoryDriver, registry, GCOpts{}); err != nil {
+		t.Errorf("garbage collection failed: %v", err)
+	}
 	blobs := allBlobs(t, registry)
-
-	// check that orphan blob layers are not still around
-	for dgst := range digests {
+	for _, dgst := range []digest.Digest{digest.FromString(aliased), digest.FromString(other)} {
 		if _, ok := blobs[dgst]; ok {
-			t.Fatalf("Orphan layer is present: %v", dgst)
+			t.Errorf("orphan layer is still present: %v", dgst)
 		}
 	}
 }

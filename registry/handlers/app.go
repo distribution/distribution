@@ -3,8 +3,7 @@ package handlers
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
+	"errors"
 	"expvar"
 	"fmt"
 	"math"
@@ -300,12 +299,14 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			if _, ok := cc["blobdescriptorsize"]; ok {
 				dcontext.GetLogger(app).Warnf("blobdescriptorsize parameter is not supported with redis cache")
 			}
-			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
-			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			app.registry, err = storage.NewRegistry(app, app.driver, localOptions...)
-			if err != nil {
-				panic("could not create registry: " + err.Error())
+			// Reads during GC must not repopulate entries between cache
+			// invalidation and removal of the corresponding storage links.
+			if app.readOnly {
+				dcontext.GetLogger(app).Info("redis blob descriptor cache disabled in read-only mode")
+				break
 			}
+			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
+			options = append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
 			dcontext.GetLogger(app).Infof("using redis blob descriptor cache")
 		case "inmemory":
 			blobDescriptorSize := memorycache.DefaultSize
@@ -319,11 +320,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			}
 
 			cacheProvider := memorycache.NewInMemoryBlobDescriptorCacheProvider(blobDescriptorSize)
-			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			app.registry, err = storage.NewRegistry(app, app.driver, localOptions...)
-			if err != nil {
-				panic("could not create registry: " + err.Error())
-			}
+			options = append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
 			dcontext.GetLogger(app).Infof("using inmemory blob descriptor cache")
 		default:
 			if v != "" {
@@ -332,12 +329,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 
-	if app.registry == nil {
-		// configure the registry if no cache section is available.
-		app.registry, err = storage.NewRegistry(app.Context, app.driver, options...)
-		if err != nil {
-			panic("could not create registry: " + err.Error())
-		}
+	app.registry, err = storage.NewRegistry(app.Context, app.driver, options...)
+	if err != nil {
+		panic("could not create registry: " + err.Error())
 	}
 
 	app.registry, err = applyRegistryMiddleware(app, app.registry, app.driver, config.Middleware["registry"])
@@ -553,75 +547,15 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 		return
 	}
 
-	opts := redis.UniversalOptions{
-		Addrs:                 cfg.Redis.Options.Addrs,
-		ClientName:            cfg.Redis.Options.ClientName,
-		DB:                    cfg.Redis.Options.DB,
-		Protocol:              cfg.Redis.Options.Protocol,
-		Username:              cfg.Redis.Options.Username,
-		Password:              cfg.Redis.Options.Password,
-		SentinelUsername:      cfg.Redis.Options.SentinelUsername,
-		SentinelPassword:      cfg.Redis.Options.SentinelPassword,
-		MaxRetries:            cfg.Redis.Options.MaxRetries,
-		MinRetryBackoff:       cfg.Redis.Options.MinRetryBackoff,
-		MaxRetryBackoff:       cfg.Redis.Options.MaxRetryBackoff,
-		DialTimeout:           cfg.Redis.Options.DialTimeout,
-		ReadTimeout:           cfg.Redis.Options.ReadTimeout,
-		WriteTimeout:          cfg.Redis.Options.WriteTimeout,
-		ContextTimeoutEnabled: cfg.Redis.Options.ContextTimeoutEnabled,
-		PoolFIFO:              cfg.Redis.Options.PoolFIFO,
-		PoolSize:              cfg.Redis.Options.PoolSize,
-		PoolTimeout:           cfg.Redis.Options.PoolTimeout,
-		MinIdleConns:          cfg.Redis.Options.MinIdleConns,
-		MaxIdleConns:          cfg.Redis.Options.MaxIdleConns,
-		MaxActiveConns:        cfg.Redis.Options.MaxActiveConns,
-		ConnMaxIdleTime:       cfg.Redis.Options.ConnMaxIdleTime,
-		ConnMaxLifetime:       cfg.Redis.Options.ConnMaxLifetime,
-		MaxRedirects:          cfg.Redis.Options.MaxRedirects,
-		ReadOnly:              cfg.Redis.Options.ReadOnly,
-		RouteByLatency:        cfg.Redis.Options.RouteByLatency,
-		RouteRandomly:         cfg.Redis.Options.RouteRandomly,
-		MasterName:            cfg.Redis.Options.MasterName,
-		DisableIdentity:       cfg.Redis.Options.DisableIdentity,
-		IdentitySuffix:        cfg.Redis.Options.IdentitySuffix,
-		UnstableResp3:         cfg.Redis.Options.UnstableResp3,
+	client, err := rediscache.NewClient(app, cfg.Redis)
+	if err != nil {
+		if errors.Is(err, rediscache.ErrClientCertificate) {
+			panic(err)
+		}
+		dcontext.GetLogger(app).Errorf("failed to configure redis: %v", err)
+		return
 	}
-
-	// redis TLS config
-	if cfg.Redis.TLS.Certificate != "" || cfg.Redis.TLS.Key != "" || len(cfg.Redis.TLS.RootCAs) != 0 {
-		if (cfg.Redis.TLS.Certificate == "") != (cfg.Redis.TLS.Key == "") {
-			dcontext.GetLogger(app).Warn("redis TLS client certificate configuration is incomplete; both redis.tls.certificate and redis.tls.key must be set to enable mTLS, continuing without client certificates")
-		}
-
-		var err error
-		tlsConf := &tls.Config{}
-		if cfg.Redis.TLS.Certificate != "" && cfg.Redis.TLS.Key != "" {
-			tlsConf.Certificates = make([]tls.Certificate, 1)
-			tlsConf.Certificates[0], err = tls.LoadX509KeyPair(cfg.Redis.TLS.Certificate, cfg.Redis.TLS.Key)
-			if err != nil {
-				panic(err)
-			}
-		}
-		if len(cfg.Redis.TLS.RootCAs) != 0 {
-			pool := x509.NewCertPool()
-			for _, ca := range cfg.Redis.TLS.RootCAs {
-				caPem, err := os.ReadFile(ca)
-				if err != nil {
-					dcontext.GetLogger(app).Errorf("failed reading redis client CA: %v", err)
-					return
-				}
-
-				if ok := pool.AppendCertsFromPEM(caPem); !ok {
-					dcontext.GetLogger(app).Error("could not add CA to pool")
-					return
-				}
-			}
-			tlsConf.RootCAs = pool
-		}
-		opts.TLSConfig = tlsConf
-	}
-
-	app.redis = app.createPool(opts)
+	app.redis = client
 
 	// Enable metrics instrumentation.
 	if err := redisotel.InstrumentMetrics(app.redis); err != nil {
@@ -641,14 +575,6 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 			"Active": stats.TotalConns - stats.IdleConns,
 		}
 	}))
-}
-
-func (app *App) createPool(cfg redis.UniversalOptions) redis.UniversalClient {
-	cfg.OnConnect = func(ctx context.Context, cn *redis.Conn) error {
-		res := cn.Ping(ctx)
-		return res.Err()
-	}
-	return redis.NewUniversalClient(&cfg)
 }
 
 // configureLogHook prepares logging hook parameters.

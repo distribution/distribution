@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/distribution/distribution/v3/registry/storage/cache"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
@@ -22,6 +23,34 @@ type GCOpts struct {
 	DryRun         bool
 	RemoveUntagged bool
 	Quiet          bool
+
+	// BlobDescriptorCache is invalidated on sweep only. Marking must use
+	// the links in storage even if the cache is stale.
+	BlobDescriptorCache cache.BlobDescriptorCacheProvider
+}
+
+// Clear the cache before removing a link or blob so a cache error leaves the
+// corresponding storage entry available for a subsequent GC run.
+func (opts GCOpts) clearDescriptor(ctx context.Context, repo string, dgst digest.Digest) error {
+	if opts.BlobDescriptorCache == nil {
+		return nil
+	}
+
+	var descriptors distribution.BlobDescriptorService = opts.BlobDescriptorCache
+	if repo != "" {
+		var err error
+		descriptors, err = opts.BlobDescriptorCache.RepositoryScoped(repo)
+		if err != nil {
+			return err
+		}
+	}
+	if err := descriptors.Clear(ctx, dgst); err != nil && !errors.Is(err, distribution.ErrBlobUnknown) {
+		if repo == "" {
+			return fmt.Errorf("failed to clear global descriptor for %s: %w", dgst, err)
+		}
+		return fmt.Errorf("failed to clear cached descriptor for %s in %q: %w", dgst, repo, err)
+	}
+	return nil
 }
 
 // ManifestDel contains manifest structure which will be deleted
@@ -40,7 +69,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 
 	// mark
 	markSet := make(map[digest.Digest]struct{})
-	deleteLayerSet := make(map[string][]digest.Digest)
+	deleteLayerSet := make(map[layerLinkPathSpec]struct{})
 	manifestArr := make([]ManifestDel, 0)
 	err := repositoryEnumerator.Enumerate(ctx, func(repoName string) error {
 		if !opts.Quiet {
@@ -151,17 +180,13 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			return errors.New("unable to convert BlobService into ManifestEnumerator")
 		}
 
-		var deleteLayers []digest.Digest
-		err = layerEnumerator.Enumerate(ctx, func(dgst digest.Digest) error {
+		// Multiple digest aliases can enumerate the same canonical link.
+		return layerEnumerator.Enumerate(ctx, func(dgst digest.Digest) error {
 			if _, ok := markSet[dgst]; !ok {
-				deleteLayers = append(deleteLayers, dgst)
+				deleteLayerSet[layerLinkPathSpec{name: repoName, digest: dgst}] = struct{}{}
 			}
 			return nil
 		})
-		if len(deleteLayers) > 0 {
-			deleteLayerSet[repoName] = deleteLayers
-		}
-		return err
 	})
 	if err != nil {
 		return fmt.Errorf("failed to mark: %v", err)
@@ -173,6 +198,9 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	vacuum := NewVacuum(ctx, storageDriver)
 	if !opts.DryRun {
 		for _, obj := range manifestArr {
+			if err := opts.clearDescriptor(ctx, obj.Name, obj.Digest); err != nil {
+				return err
+			}
 			err = vacuum.RemoveManifest(obj.Name, obj.Digest, obj.Tags)
 			if err != nil {
 				return fmt.Errorf("failed to delete manifest %s: %v", obj.Digest, err)
@@ -194,6 +222,22 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	if !opts.Quiet {
 		emit("\n%d blobs marked, %d blobs and %d manifests eligible for deletion", len(markSet), len(deleteSet), len(manifestArr))
 	}
+	// Revoke repository membership before deleting the underlying data.
+	// A link to a missing blob is skipped by layer enumeration on retry.
+	for link := range deleteLayerSet {
+		if !opts.Quiet {
+			emit("%s: layer link eligible for deletion: %s", link.name, link.digest)
+		}
+		if opts.DryRun {
+			continue
+		}
+		if err := opts.clearDescriptor(ctx, link.name, link.digest); err != nil {
+			return err
+		}
+		if err := vacuum.RemoveLayer(link.name, link.digest); err != nil {
+			return fmt.Errorf("failed to delete layer link %s of repo %s: %v", link.digest, link.name, err)
+		}
+	}
 	for dgst := range deleteSet {
 		if !opts.Quiet {
 			emit("blob eligible for deletion: %s", dgst)
@@ -201,24 +245,12 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		if opts.DryRun {
 			continue
 		}
+		if err := opts.clearDescriptor(ctx, "", dgst); err != nil {
+			return err
+		}
 		err = vacuum.RemoveBlob(string(dgst))
 		if err != nil {
 			return fmt.Errorf("failed to delete blob %s: %v", dgst, err)
-		}
-	}
-
-	for repo, dgsts := range deleteLayerSet {
-		for _, dgst := range dgsts {
-			if !opts.Quiet {
-				emit("%s: layer link eligible for deletion: %s", repo, dgst)
-			}
-			if opts.DryRun {
-				continue
-			}
-			err = vacuum.RemoveLayer(repo, dgst)
-			if err != nil {
-				return fmt.Errorf("failed to delete layer link %s of repo %s: %v", dgst, repo, err)
-			}
 		}
 	}
 

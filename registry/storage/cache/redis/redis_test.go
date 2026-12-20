@@ -54,13 +54,8 @@ func TestRedisBlobDescriptorCacheProvider(t *testing.T) {
 }
 
 func TestRepositoryScopedClearRevokesRepositoryMembership(t *testing.T) {
-	ctx := context.Background()
-
-	server, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("unexpected error starting miniredis: %v", err)
-	}
-	defer server.Close()
+	ctx := t.Context()
+	server := miniredis.RunT(t)
 
 	pool := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer pool.Close()
@@ -115,11 +110,16 @@ func TestRepositoryScopedClearRevokesRepositoryMembership(t *testing.T) {
 		t.Fatal("expected repo a membership to be removed during clear")
 	}
 
-	exists, err := pool.Exists(ctx, repoA.blobDescriptorHashKey(dgst)).Result()
-	if err != nil {
-		t.Fatalf("unexpected error checking repo a descriptor hash: %v", err)
-	}
-	if exists != 0 {
+	if server.Exists(repoA.blobDescriptorHashKey(dgst)) {
 		t.Fatal("expected repo a descriptor hash to be removed during clear")
+	}
+
+	// Redis can evict the membership set independently of the descriptor.
+	server.Del(repoB.repositoryBlobSetKey(repoB.repo))
+	if err := repoB.Clear(ctx, dgst); err != distribution.ErrBlobUnknown {
+		t.Fatalf("expected ErrBlobUnknown for missing membership, got %v", err)
+	}
+	if server.Exists(repoB.blobDescriptorHashKey(dgst)) {
+		t.Fatal("repository descriptor survived clear after membership eviction")
 	}
 }
