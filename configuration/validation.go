@@ -4,6 +4,9 @@ import "errors"
 
 // Validate checks the configuration without modifying it or applying defaults.
 func (c *Configuration) Validate() error {
+	if err := c.Catalog.validate(); err != nil {
+		return err
+	}
 	if err := c.Tags.validate(); err != nil {
 		return err
 	}
@@ -14,6 +17,13 @@ func (c *Configuration) Validate() error {
 		return err
 	}
 	return c.Auth.Validate()
+}
+
+func (c Catalog) validate() error {
+	if c.MaxEntries < 0 {
+		return errors.New("maxentries limit must be a non-negative integer value")
+	}
+	return nil
 }
 
 func (t Tags) validate() error {

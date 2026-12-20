@@ -625,6 +625,17 @@ func (suite *ConfigSuite) TestParseMaxTags() {
 	suite.Require().Equal(defaultMaxTags, cfg.Tags.MaxTags)
 }
 
+func (suite *ConfigSuite) TestParseCatalogMaxEntries() {
+	const config = "version: 0.1\nstorage: inmemory\ncatalog: {maxentries: -1}\n"
+	_, err := Parse(strings.NewReader(config))
+	suite.Require().EqualError(err, "maxentries limit must be a non-negative integer value")
+
+	suite.T().Setenv("REGISTRY_CATALOG_MAXENTRIES", "0")
+	cfg, err := Parse(strings.NewReader(config))
+	suite.Require().NoError(err)
+	suite.Require().Equal(defaultMaxEntries, cfg.Catalog.MaxEntries)
+}
+
 func TestParseNegativeHealthCheckInterval(t *testing.T) {
 	for name, health := range map[string]string{
 		"file":          "health:\n  file:\n    - interval: -5s\n      file: /tmp/x\n",
