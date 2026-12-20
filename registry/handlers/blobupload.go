@@ -225,7 +225,7 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 		}
 	}
 
-	dgstStr := r.FormValue("digest") // TODO(stevvooe): Support multiple digest parameters!
+	dgstStr := r.URL.Query().Get("digest") // TODO(stevvooe): Support multiple digest parameters!
 
 	if dgstStr == "" {
 		// no digest? return error, but allow retry.
@@ -305,7 +305,7 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 }
 
 func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bool {
-	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.FormValue("_state"))
+	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.URL.Query().Get("_state"))
 	if err != nil {
 		dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
