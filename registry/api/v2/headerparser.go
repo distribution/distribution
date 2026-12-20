@@ -47,7 +47,7 @@ func parseForwardedHeader(forwarded string) (map[string]string, string, error) {
 
 	var (
 		parameter string
-		value     string
+		quoted    strings.Builder
 		parse     = forwarded[:]
 		res       = map[string]string{}
 		state     = stateElement
@@ -101,7 +101,7 @@ Loop:
 				parse = parse[1:]
 				state = stateQuotedValue
 			} else {
-				value = reToken.FindString(parse)
+				value := reToken.FindString(parse)
 				if len(value) == 0 {
 					return nil, parse, fmt.Errorf("failed to parse value at position %d", len(forwarded)-len(parse))
 				}
@@ -110,14 +110,12 @@ Loop:
 				}
 				res[parameter] = value
 				parse = parse[len(value):]
-				value = ""
 				state = statePairEnd
 			}
 
 		// parse a part of quoted value until the first backslash
 		case stateQuotedValue:
 			match := reQuotedValue.FindString(parse)
-			value += match
 			parse = parse[len(match):]
 			switch {
 			case len(parse) == 0:
@@ -126,11 +124,17 @@ Loop:
 				if _, exists := res[parameter]; exists {
 					return nil, parse, fmt.Errorf("duplicate parameter %q at position %d", parameter, len(forwarded)-len(parse))
 				}
-				res[parameter] = value
-				value = ""
+				// A value without escapes is already a slice of the header.
+				if quoted.Len() > 0 {
+					quoted.WriteString(match)
+					match = quoted.String()
+					quoted.Reset()
+				}
+				res[parameter] = match
 				parse = parse[1:]
 				state = statePairEnd
 			case parse[0] == '\\':
+				quoted.WriteString(match)
 				parse = parse[1:]
 				state = stateEscapedCharacter
 			}
@@ -142,7 +146,7 @@ Loop:
 			if len(c) == 0 {
 				return nil, parse, fmt.Errorf("invalid escape sequence at position %d", len(forwarded)-len(parse)-1)
 			}
-			value += c
+			quoted.WriteString(c)
 			parse = parse[1:]
 			state = stateQuotedValue
 
