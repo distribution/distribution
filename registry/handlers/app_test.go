@@ -179,6 +179,35 @@ func TestBlobUploadRemovesMultipartFiles(t *testing.T) {
 	}
 }
 
+func TestBlobUploadValidatesQueryBeforeReadingBody(t *testing.T) {
+	app := NewApp(t.Context(), &configuration.Configuration{
+		Storage: configuration.Storage{"inmemory": nil},
+	})
+	defer app.Shutdown()
+
+	start := httptest.NewRecorder()
+	app.ServeHTTP(start, httptest.NewRequest(http.MethodPost, "/v2/probe/blobs/uploads/", nil))
+	if start.Code != http.StatusAccepted {
+		t.Fatalf("starting upload: status = %d, want 202", start.Code)
+	}
+
+	// A valid _state reaches digest validation. Neither lookup should parse the body.
+	body := &countingReader{r: strings.NewReader("--test--\r\n")}
+	req := httptest.NewRequest(http.MethodPut, start.Header().Get("Location"), body)
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=test")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing digest: status = %d, want 400", rec.Code)
+	}
+	resp := rec.Result()
+	defer resp.Body.Close()
+	checkBodyHasErrorCodes(t, "missing digest", resp, errcode.ErrorCodeDigestInvalid)
+	if body.n != 0 {
+		t.Errorf("read %d bytes before validating upload query", body.n)
+	}
+}
+
 func TestNewAppRejectsConflictingAuth(t *testing.T) {
 	defer func() {
 		got := recover()
