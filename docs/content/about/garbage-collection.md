@@ -96,7 +96,19 @@ The garbage-collect command accepts a `--dry-run` parameter, which prints the pr
 of the mark and sweep phases without removing any data. Running with a log level of `info`
 gives a clear indication of items eligible for deletion.
 
-The config.yml file should be in the following format:
+Run `garbage-collect` with the same storage and cache settings as `serve`.
+If you use `storage.cache.blobdescriptor: redis` (or the older `layerinfo`
+setting), include the same `redis` connection settings and database. Otherwise
+the registry may still serve layers after garbage collection removes their links.
+
+In read-only mode, the registry bypasses the Redis descriptor cache so pulls
+cannot restore deleted entries. This can increase storage reads.
+
+If you ran garbage collection without clearing Redis entries, clear only the
+registry's Redis descriptor cache once before resuming service. Subsequent
+runs cannot find links that earlier runs removed.
+
+This example uses filesystem storage without a cache.
 
 ```yaml
 version: 0.1

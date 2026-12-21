@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
@@ -1407,6 +1409,49 @@ func TestDeleteDisabled(t *testing.T) {
 	defer resp.Body.Close()
 
 	checkResponse(t, "deleting layer with delete disabled", resp, http.StatusMethodNotAllowed)
+}
+
+func TestReadOnlyBlobPullSkipsRedis(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	cfg := &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory":    nil,
+			"cache":       {"blobdescriptor": "redis"},
+			"maintenance": {"readonly": map[any]any{"enabled": true}},
+		},
+	}
+	cfg.Redis.Options.Addrs = []string{server.Addr()}
+	vars := expvar.Get("registry").(*expvar.Map)
+	if previous := vars.Get("redis"); previous != nil {
+		defer vars.Set("redis", previous)
+	} else {
+		defer vars.Delete("redis")
+	}
+	app := NewApp(ctx, cfg)
+	defer app.Shutdown()
+	defer app.redis.Close()
+
+	name, _ := reference.WithName("test")
+	repo, err := app.registry.Repository(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := repo.Blobs(ctx).Put(ctx, "application/octet-stream", []byte("layer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate eviction just before a pull during garbage collection.
+	server.FlushAll()
+	req := httptest.NewRequest(http.MethodGet, "/v2/test/blobs/"+desc.Digest.String(), nil)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "layer" {
+		t.Fatalf("blob pull returned %d: %q", rec.Code, rec.Body.String())
+	}
+	if keys := server.Keys(); len(keys) != 0 {
+		t.Fatalf("read-only pull repopulated Redis: %v", keys)
+	}
 }
 
 func TestDeleteReadOnly(t *testing.T) {

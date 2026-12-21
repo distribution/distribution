@@ -6,6 +6,7 @@ import (
 
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/storage"
+	rediscache "github.com/distribution/distribution/v3/registry/storage/cache/redis"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
 	"github.com/distribution/distribution/v3/version"
 	"github.com/spf13/cobra"
@@ -76,13 +77,29 @@ var GCCmd = &cobra.Command{
 			os.Exit(1)
 		}
 
-		err = storage.MarkAndSweep(ctx, driver, registry, storage.GCOpts{
+		opts := storage.GCOpts{
 			DryRun:         dryRun,
 			RemoveUntagged: removeUntagged,
 			Quiet:          quiet,
-		})
+		}
+		cc := config.Storage["cache"]
+		provider, ok := cc["blobdescriptor"]
+		if !ok {
+			provider = cc["layerinfo"]
+		}
+		if !dryRun && provider == "redis" {
+			client, err := rediscache.NewClient(ctx, config.Redis)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "failed to configure redis: %v\n", err)
+				os.Exit(1)
+			}
+			defer client.Close()
+			opts.BlobDescriptorCache = rediscache.NewRedisBlobDescriptorCacheProvider(client)
+		}
+
+		err = storage.MarkAndSweep(ctx, driver, registry, opts)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to garbage collect: %v", err)
+			fmt.Fprintf(os.Stderr, "failed to garbage collect: %v\n", err)
 			os.Exit(1)
 		}
 	},

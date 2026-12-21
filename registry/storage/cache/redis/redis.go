@@ -208,30 +208,25 @@ func (rsrbds *repositoryScopedRedisBlobDescriptorService) Stat(ctx context.Conte
 	return upstream, nil
 }
 
-// Clear removes the descriptor from the cache and forwards to the upstream descriptor store
+// Clear revokes repository membership without evicting the shared blob descriptor.
 func (rsrbds *repositoryScopedRedisBlobDescriptorService) Clear(ctx context.Context, dgst digest.Digest) error {
 	if err := dgst.Validate(); err != nil {
 		return err
 	}
 
-	pool := rsrbds.upstream.pool
+	// A membership check can read stale data from a replica. Always issue
+	// the deletions and use the primary's SREM result to report a miss.
+	pipe := rsrbds.upstream.pool.TxPipeline()
+	removed := pipe.SRem(ctx, rsrbds.repositoryBlobSetKey(rsrbds.repo), dgst.String())
+	pipe.Del(ctx, rsrbds.blobDescriptorHashKey(dgst))
 
-	// Check membership to repository first
-	member, err := pool.SIsMember(ctx, rsrbds.repositoryBlobSetKey(rsrbds.repo), dgst.String()).Result()
-	if err != nil {
+	if _, err := pipe.Exec(ctx); err != nil {
 		return err
 	}
-	if !member {
+	if removed.Val() == 0 {
 		return distribution.ErrBlobUnknown
 	}
-
-	pipe := pool.TxPipeline()
-	pipe.SRem(ctx, rsrbds.repositoryBlobSetKey(rsrbds.repo), dgst.String())
-	pipe.Del(ctx, rsrbds.blobDescriptorHashKey(dgst))
-	pipe.HDel(ctx, rsrbds.upstream.blobDescriptorHashKey(dgst), "digest", "size", "mediatype")
-
-	_, err = pipe.Exec(ctx)
-	return err
+	return nil
 }
 
 func (rsrbds *repositoryScopedRedisBlobDescriptorService) SetDescriptor(ctx context.Context, dgst digest.Digest, desc v1.Descriptor) error {
