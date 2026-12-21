@@ -549,6 +549,7 @@ func (app *App) notificationEndpointConfig(endpoint configuration.Endpoint) noti
 		Headers:           endpoint.Headers,
 		IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
 		Ignore:            endpoint.Ignore,
+		PropagateBaggage:  endpoint.PropagateBaggage,
 	}
 }
 
@@ -943,7 +944,7 @@ func (app *App) eventBridge(ctx *Context, r *http.Request) notifications.Listene
 	}
 	request := notifications.NewRequestRecord(dcontext.GetRequestID(ctx), r)
 
-	return notifications.NewBridge(ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
+	return notifications.NewBridgeWithContext(ctx, ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
 }
 
 // nameRequired returns true if the route requires a name.

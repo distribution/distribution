@@ -19,6 +19,7 @@ type EndpointConfig struct {
 	IgnoredMediaTypes []string
 	Transport         *http.Transport `json:"-"`
 	Ignore            configuration.Ignore
+	PropagateBaggage  bool
 }
 
 // defaults set any zero-valued fields to a reasonable default.
@@ -71,6 +72,7 @@ func NewEndpoint(name, url string, config EndpointConfig) *Endpoint {
 	)
 	endpoint.Sink = events.NewRetryingSink(endpoint.Sink, events.NewBreaker(endpoint.Threshold, endpoint.Backoff))
 	endpoint.Sink = newEventQueue(endpoint.Sink, endpoint.metrics.eventQueueListener())
+	endpoint.Sink = newBaggageFilterSink(endpoint.Sink, config.PropagateBaggage)
 	mediaTypes := append(config.Ignore.MediaTypes, config.IgnoredMediaTypes...)
 	endpoint.Sink = newIgnoredSink(endpoint.Sink, mediaTypes, config.Ignore.Actions)
 
