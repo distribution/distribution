@@ -54,6 +54,7 @@ var configStruct = Configuration{
 					MediaTypes: []string{"application/octet-stream"},
 					Actions:    []string{"pull"},
 				},
+				PropagateBaggage: true,
 			},
 		},
 	},
@@ -142,6 +143,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: true
 tags:
   maxtags: 1000
 http:
@@ -197,6 +199,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: true
 tags:
   maxtags: 1000
 http:
