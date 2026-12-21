@@ -14,6 +14,9 @@ import (
 	events "github.com/docker/go-events"
 )
 
+// errPermanent marks failures that will not succeed when retried.
+var errPermanent = errors.New("permanent failure")
+
 // httpSink implements a single-flight, http notification endpoint. This is
 // very lightweight in that it only makes an attempt at an http request.
 // Reliability should be provided by the caller.
@@ -115,7 +118,14 @@ func (hs *httpSink) Write(event events.Event) error {
 		for _, listener := range hs.listeners {
 			listener.failure(resp.StatusCode, event)
 		}
-		return fmt.Errorf("%v: response status %d %s unaccepted", hs, resp.StatusCode, http.StatusText(resp.StatusCode))
+		// Permanent client errors will not succeed when retried.
+		if resp.StatusCode >= http.StatusBadRequest &&
+			resp.StatusCode < http.StatusInternalServerError &&
+			resp.StatusCode != http.StatusRequestTimeout &&
+			resp.StatusCode != http.StatusTooManyRequests {
+			return fmt.Errorf("%v: response status %d %s unacceptable: %w", hs, resp.StatusCode, http.StatusText(resp.StatusCode), errPermanent)
+		}
+		return fmt.Errorf("%v: response status %d %s unacceptable", hs, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 }
 

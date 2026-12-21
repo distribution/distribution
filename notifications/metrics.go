@@ -46,11 +46,12 @@ func init() {
 
 		// Publish only operational fields. Endpoint URLs and headers can contain credentials.
 		type endpointStats struct {
-			Name      string `json:"name"`
-			Timeout   time.Duration
-			Threshold int
-			Backoff   time.Duration
-			Metrics   EndpointMetrics
+			Name       string `json:"name"`
+			Timeout    time.Duration
+			Threshold  int
+			Backoff    time.Duration
+			MaxRetries int
+			Metrics    EndpointMetrics
 		}
 
 		if len(endpoints.registered) == 0 {
@@ -59,10 +60,11 @@ func init() {
 		stats := make([]endpointStats, len(endpoints.registered))
 		for i, endpoint := range endpoints.registered {
 			stats[i] = endpointStats{
-				Name:      endpoint.Name(),
-				Timeout:   endpoint.Timeout,
-				Threshold: endpoint.Threshold,
-				Backoff:   endpoint.Backoff,
+				Name:       endpoint.Name(),
+				Timeout:    endpoint.Timeout,
+				Threshold:  endpoint.Threshold,
+				Backoff:    endpoint.Backoff,
+				MaxRetries: endpoint.MaxRetries,
 			}
 			endpoint.ReadMetrics(&stats[i].Metrics)
 		}
