@@ -169,7 +169,7 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 
 	err = tracing.InitOpenTelemetry(app.Context)
 	if err != nil {
-		return nil, fmt.Errorf("error during open telemetry initialization: %v", err)
+		return nil, errors.Join(fmt.Errorf("error during open telemetry initialization: %w", err), app.Shutdown())
 	}
 	handler = otelHandler(handler)
 

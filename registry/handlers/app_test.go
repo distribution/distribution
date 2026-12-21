@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"expvar"
 	"io"
 	"net/http"
@@ -295,22 +296,17 @@ func TestNewApp(t *testing.T) {
 	}
 }
 
-type testProxyCloser struct {
+type testAppCloser struct {
 	distribution.Namespace
-	closeCalled         bool
+	auth.AccessController
+	err                 error
 	ctxCancelledOnClose bool
 	app                 *App
 }
 
-func (m *testProxyCloser) Close() error {
-	m.closeCalled = true
-	select {
-	case <-m.app.Context.Done():
-		m.ctxCancelledOnClose = true
-	default:
-		m.ctxCancelledOnClose = false
-	}
-	return nil
+func (m *testAppCloser) Close() error {
+	m.ctxCancelledOnClose = m.app.Context.Err() != nil
+	return m.err
 }
 
 func TestAppShutdownStopsUploadPurger(t *testing.T) {
@@ -359,21 +355,17 @@ func TestAppShutdownDefersCancelAfterRegistryClose(t *testing.T) {
 		},
 	}
 	app := NewApp(ctx, &config)
-	closer := &testProxyCloser{
-		Namespace: app.registry,
-		app:       app,
-	}
-	app.registry = closer
+	registry := &testAppCloser{app: app, err: errors.New("closing registry")}
+	controller := &testAppCloser{app: app, err: errors.New("closing auth controller")}
+	app.registry = registry
+	app.accessController = controller
 
-	if err := app.Shutdown(); err != nil {
-		t.Fatalf("unexpected error on Shutdown: %v", err)
+	err := app.Shutdown()
+	if !errors.Is(err, registry.err) || !errors.Is(err, controller.err) {
+		t.Fatalf("expected both shutdown errors, got %v", err)
 	}
-
-	if !closer.closeCalled {
-		t.Fatal("expected registry Close to be called")
-	}
-	if closer.ctxCancelledOnClose {
-		t.Fatal("expected context NOT to be cancelled when registry Close is called")
+	if registry.ctxCancelledOnClose || controller.ctxCancelledOnClose {
+		t.Fatal("app context canceled before shutdown completed")
 	}
 	select {
 	case <-app.Context.Done():

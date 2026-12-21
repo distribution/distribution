@@ -6,6 +6,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net"
@@ -354,10 +355,12 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 
 	// configure as a pull through cache
 	if config.Proxy.RemoteURL != "" {
-		app.registry, err = proxy.NewRegistryPullThroughCache(ctx, app.registry, app.driver, config.Proxy)
+		cache, err := proxy.NewRegistryPullThroughCache(ctx, app.registry, app.driver, config.Proxy)
 		if err != nil {
+			app.Shutdown()
 			panic(err.Error())
 		}
+		app.registry = cache
 		app.isCache = true
 		dcontext.GetLogger(app).Info("Registry configured as a proxy cache to ", config.Proxy.RemoteURL)
 	}
@@ -453,15 +456,19 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 	}
 }
 
-// Shutdown close the underlying registry
+// Shutdown closes the access controller and the underlying registry.
 func (app *App) Shutdown() error {
 	if app.cancel != nil {
 		defer app.cancel()
 	}
-	if r, ok := app.registry.(proxy.Closer); ok {
-		return r.Close()
+	var err error
+	if c, ok := app.accessController.(io.Closer); ok {
+		err = c.Close()
 	}
-	return nil
+	if r, ok := app.registry.(proxy.Closer); ok {
+		return errors.Join(err, r.Close())
+	}
+	return err
 }
 
 // register a handler with the application, by route name. The handler will be

@@ -116,8 +116,12 @@ func NewToken(rawToken string, signingAlgs []jose.SignatureAlgorithm) (*Token, e
 // Verify attempts to verify this token using the given options.
 // Returns a nil error if the token is valid.
 func (t *Token) Verify(verifyOpts VerifyOptions) (*ClaimSet, error) {
+	return t.verify(verifyOpts, nil)
+}
+
+func (t *Token) verify(verifyOpts VerifyOptions, refresh func() map[string]crypto.PublicKey) (*ClaimSet, error) {
 	// Verify that the signing key is trusted.
-	signingKey, err := t.VerifySigningKey(verifyOpts)
+	signingKey, err := t.verifySigningKey(verifyOpts, refresh)
 	if err != nil {
 		log.Infof("failed to verify token: %v", err)
 		return nil, ErrInvalidToken
@@ -163,6 +167,10 @@ func (t *Token) Verify(verifyOpts VerifyOptions) (*ClaimSet, error) {
 
 // VerifySigningKey attempts to verify and return the signing key which was used to sign the token.
 func (t *Token) VerifySigningKey(verifyOpts VerifyOptions) (crypto.PublicKey, error) {
+	return t.verifySigningKey(verifyOpts, nil)
+}
+
+func (t *Token) verifySigningKey(verifyOpts VerifyOptions, refresh func() map[string]crypto.PublicKey) (crypto.PublicKey, error) {
 	if len(t.JWT.Headers) == 0 {
 		return nil, ErrInvalidToken
 	}
@@ -173,26 +181,33 @@ func (t *Token) VerifySigningKey(verifyOpts VerifyOptions) (crypto.PublicKey, er
 	header := t.JWT.Headers[0]
 
 	signingKey, err := verifyCertChain(header, verifyOpts.Roots)
-	if err != nil {
-		// NOTE(milosgajdos): if the x5c header is missing
-		// the token may have been signed by a JWKS.
-		if errors.Is(err, jose.ErrMissingX5cHeader) {
-			switch {
-			case header.JSONWebKey != nil:
-				return verifyJWK(header, verifyOpts)
-			case header.KeyID != "":
-				if signingKey, ok := verifyOpts.TrustedKeys[header.KeyID]; ok {
-					return signingKey, nil
-				}
-				return nil, fmt.Errorf("token signed by untrusted key with ID: %q", header.KeyID)
-			default:
-				return nil, ErrInvalidToken
-			}
-		}
-		return nil, err
+	if !errors.Is(err, jose.ErrMissingX5cHeader) {
+		return signingKey, err
 	}
 
-	return signingKey, nil
+	// Without a certificate chain, both header forms must resolve to a
+	// trusted key. Never use the embedded public key itself for verification.
+	id := header.KeyID
+	if jwk := header.JSONWebKey; jwk != nil {
+		if len(jwk.Certificates) != 0 {
+			return verifyJWKChain(jwk, verifyOpts.Roots)
+		}
+		id = jwk.KeyID
+	} else if id == "" {
+		return nil, ErrInvalidToken
+	}
+
+	key, ok := verifyOpts.TrustedKeys[id]
+	if !ok && id != "" && refresh != nil {
+		key, ok = refresh()[id]
+	}
+	if !ok {
+		if header.JSONWebKey != nil {
+			return nil, errors.New("untrusted JWK with no certificate chain")
+		}
+		return nil, fmt.Errorf("token signed by untrusted key with ID: %q", id)
+	}
+	return key, nil
 }
 
 func verifyCertChain(header jose.Header, roots *x509.CertPool) (signingKey crypto.PublicKey, err error) {
@@ -212,31 +227,16 @@ func verifyCertChain(header jose.Header, roots *x509.CertPool) (signingKey crypt
 	return
 }
 
-func verifyJWK(header jose.Header, verifyOpts VerifyOptions) (crypto.PublicKey, error) {
-	jwk := header.JSONWebKey
-
-	// Check to see if the key includes a certificate chain.
-	if len(jwk.Certificates) == 0 {
-		// The JWK should be one of the trusted root keys.
-		key, trusted := verifyOpts.TrustedKeys[jwk.KeyID]
-		if !trusted {
-			return nil, errors.New("untrusted JWK with no certificate chain")
-		}
-		// The JWK is one of the trusted keys.
-		return key, nil
-	}
-
+func verifyJWKChain(jwk *jose.JSONWebKey, roots *x509.CertPool) (crypto.PublicKey, error) {
 	opts := x509.VerifyOptions{
-		Roots:     verifyOpts.Roots,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		Roots:         roots,
+		Intermediates: x509.NewCertPool(),
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 	}
 
 	leaf := jwk.Certificates[0]
-	if opts.Intermediates == nil {
-		opts.Intermediates = x509.NewCertPool()
-		for _, intermediate := range jwk.Certificates[1:] {
-			opts.Intermediates.AddCert(intermediate)
-		}
+	for _, intermediate := range jwk.Certificates[1:] {
+		opts.Intermediates.AddCert(intermediate)
 	}
 
 	// TODO: this call returns certificate chains which we ignore for now, but

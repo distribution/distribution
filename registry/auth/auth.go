@@ -127,7 +127,8 @@ func Register(name string, initFunc InitFunc) error {
 }
 
 // GetAccessController constructs an AccessController
-// with the given options using the named backend.
+// with the given options using the named backend. If the controller implements
+// io.Closer, the caller must close it when finished to stop background work.
 func GetAccessController(name string, options map[string]any) (AccessController, error) {
 	if initFunc, exists := accessControllers[name]; exists {
 		return initFunc(options)
