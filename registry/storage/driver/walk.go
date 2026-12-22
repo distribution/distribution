@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -52,8 +53,14 @@ func WalkFallback(ctx context.Context, driver StorageDriver, from string, f Walk
 		// directory so that doWalkFallback doesn't have to worry about
 		// depth-first comparisons
 		base := startAfterHint
+		if walkOptions.StartAfterFile {
+			base = path.Dir(startAfterHint)
+		}
 		for strings.HasPrefix(base, from) {
-			_, err = doWalkFallback(ctx, driver, base, startAfterHint, f)
+			complete, err := doWalkFallback(ctx, driver, base, startAfterHint, f)
+			if err == nil && !complete {
+				return nil
+			}
 			switch err.(type) {
 			case nil:
 				// No error
