@@ -194,6 +194,7 @@ auth:
     issuer: registry-token-issuer
     rootcertbundle: /root/certs/bundle
     jwks: /path/to/jwks
+    jwksrefreshinterval: 1h
     signingalgorithms:
         - EdDSA
         - HS256
@@ -635,6 +636,7 @@ auth:
     issuer: registry-token-issuer
     rootcertbundle: /root/certs/bundle
     jwks: /path/to/jwks
+    jwksrefreshinterval: 1h
     signingalgorithms:
         - EdDSA
         - HS256
@@ -679,11 +681,30 @@ security.
 | `realm`              | yes      | The realm in which the registry server authenticates. |
 | `service`            | yes      | The service being authenticated.                      |
 | `issuer`             | yes      | The name of the token issuer. The issuer inserts this into the token so it must match the value configured for the issuer. |
-| `rootcertbundle`     | yes      | The absolute path to the root certificate bundle. This bundle contains the public part of the certificates used to sign authentication tokens. |
+| `rootcertbundle`     | no       | The absolute path to the root certificate bundle. This bundle contains the public part of the certificates used to sign authentication tokens. |
 | `autoredirect`       | no       | When set to `true`, `realm` will be set to the Host header of the request as the domain and a path of `/auth/token/`(or specified by `autoredirectpath`), the `realm` URL Scheme will use `X-Forwarded-Proto` header if set, otherwise it will be set to `https`. |
 | `autoredirectpath`   | no       | The path to redirect to if `autoredirect` is set to `true`, default: `/auth/token/`. |
 | `signingalgorithms`  | no       | A list of token signing algorithms to use for verifying token signatures. If left empty the default list of signing algorithms is used. Please see below for allowed values and default. |
-| `jwks`               | no       | The absolute path to the JSON Web Key Set (JWKS) file. The JWKS file contains the trusted keys used to verify the signature of authentication tokens. |
+| `jwks`               | no       | A local path or an HTTP or HTTPS URL for the JSON Web Key Set (JWKS) used to verify token signatures. |
+| `jwksrefreshinterval` | no      | How often to reload the JWKS file or URL. Defaults to `1h`. Set to `0` to disable scheduled refreshes. |
+
+Configure at least one of `rootcertbundle` and `jwks`. For a remote JWKS, use
+HTTPS, for example `https://auth.example.com/.well-known/jwks.json`. The
+registry must be able to load the configured keys at startup. Remote responses
+are limited to 1 MiB after decompression. The registry rejects redirects from
+HTTPS to HTTP.
+
+When a token has an unknown key ID, the registry reloads the JWKS and checks
+for the key again, even if scheduled refreshes are disabled. Concurrent requests
+share one refresh. After each refresh attempt, the registry waits 30 seconds
+before an unknown key ID can trigger another one. If you disable scheduled
+refreshes, removing a key or replacing it under the same ID takes effect only
+when another key ID triggers a refresh or the registry restarts.
+
+A successful refresh replaces the JWKS keys and keeps the keys from
+`rootcertbundle`. To remove all JWKS keys, publish `{"keys":[]}`. A missing or
+null `keys` array prevents startup, even if you configure a certificate bundle.
+If a refresh fails, the registry logs the error and keeps the last working set.
 
 Available `signingalgorithms`:
 - EdDSA

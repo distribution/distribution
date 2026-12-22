@@ -11,16 +11,19 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/distribution/distribution/v3/registry/auth"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/stretchr/testify/require"
 )
 
 func makeRootKeys(numKeys int) ([]*ecdsa.PrivateKey, error) {
@@ -358,54 +361,33 @@ func TestLeeway(t *testing.T) {
 	}
 }
 
-func writeTempRootCerts(rootKeys []*ecdsa.PrivateKey) (filename string, err error) {
-	rootCerts, err := makeRootCerts(rootKeys)
-	if err != nil {
-		return "", err
+func writeTempRootCerts(t *testing.T, rootKeys []*ecdsa.PrivateKey) string {
+	t.Helper()
+	certs, err := makeRootCerts(rootKeys)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "roots.pem")
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	defer file.Close()
+	for _, cert := range certs {
+		require.NoError(t, pem.Encode(file, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
 	}
-
-	tempFile, err := os.CreateTemp("", "rootCertBundle")
-	if err != nil {
-		return "", err
-	}
-	defer tempFile.Close()
-
-	for _, cert := range rootCerts {
-		if err = pem.Encode(tempFile, &pem.Block{
-			Type:  "CERTIFICATE",
-			Bytes: cert.Raw,
-		}); err != nil {
-			os.Remove(tempFile.Name())
-			return "", err
-		}
-	}
-
-	return tempFile.Name(), nil
+	return path
 }
 
-func writeTempJWKS(rootKeys []*ecdsa.PrivateKey) (filename string, err error) {
-	keys := make([]jose.JSONWebKey, len(rootKeys))
-	for i := range rootKeys {
-		jwk, err := makeSigningKeyWithChain(rootKeys[i], i)
-		if err != nil {
-			return "", err
-		}
-		keys[i] = *jwk
+func writeTempJWKS(t *testing.T, rootKeys []*ecdsa.PrivateKey) string {
+	t.Helper()
+	set := jose.JSONWebKeySet{Keys: make([]jose.JSONWebKey, len(rootKeys))}
+	for i, key := range rootKeys {
+		jwk, err := makeSigningKeyWithChain(key, i)
+		require.NoError(t, err)
+		set.Keys[i] = jwk.Public()
 	}
-	jwks := jose.JSONWebKeySet{
-		Keys: keys,
-	}
-	tempFile, err := os.CreateTemp("", "jwksBundle")
-	if err != nil {
-		return "", err
-	}
-	defer tempFile.Close()
-
-	if err := json.NewEncoder(tempFile).Encode(jwks); err != nil {
-		return "", err
-	}
-
-	return tempFile.Name(), nil
+	data, err := json.Marshal(set)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "jwks.json")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	return path
 }
 
 // TestAccessController tests complete integration of the token auth package.
@@ -422,17 +404,6 @@ func TestAccessController(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rootCertBundleFilename, err := writeTempRootCerts(rootKeys[:1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(rootCertBundleFilename)
-
-	jwksFilename, err := writeTempJWKS(rootKeys)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	realm := "https://auth.example.com/token/"
 	issuer := "test-issuer.example.com"
 	service := "test-service.example.com"
@@ -441,15 +412,17 @@ func TestAccessController(t *testing.T) {
 		"realm":          realm,
 		"issuer":         issuer,
 		"service":        service,
-		"rootcertbundle": rootCertBundleFilename,
+		"rootcertbundle": writeTempRootCerts(t, rootKeys[:1]),
 		"autoredirect":   false,
-		"jwks":           jwksFilename,
+		"jwks":           writeTempJWKS(t, rootKeys),
 	}
 
 	accessController, err := newAccessController(options)
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	defer accessController.(io.Closer).Close()
 
 	// 1. Make a mock http.Request with no token.
 	req, err := http.NewRequest(http.MethodGet, "http://example.com/foo", nil)
@@ -601,11 +574,7 @@ func TestNewAccessControllerPemBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rootCertBundleFilename, err := writeTempRootCerts(rootKeys)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(rootCertBundleFilename)
+	rootCertBundleFilename := writeTempRootCerts(t, rootKeys)
 
 	// Add something other than a certificate to the rootcertbundle
 	file, err := os.OpenFile(rootCertBundleFilename, os.O_WRONLY|os.O_APPEND, 0o666)
@@ -647,56 +616,21 @@ func TestNewAccessControllerPemBlock(t *testing.T) {
 	}
 }
 
-// This test makes sure the untrusted key can not be used in token verification.
 func TestVerifyJWKWithTrustedKey(t *testing.T) {
-	// Generate a test key pair
-	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pubKey := privKey.Public()
+	keys, err := makeRootKeys(2)
+	require.NoError(t, err)
+	jwk := &jose.JSONWebKey{KeyID: "test-key-id", Key: keys[0].Public()}
+	token := Token{JWT: &jwt.JSONWebToken{Headers: []jose.Header{{JSONWebKey: jwk}}}}
 
-	// Create a JWK with no certificates
-	jwk := &jose.JSONWebKey{
-		Key:       privKey,
-		KeyID:     "test-key-id",
-		Use:       "sig",
-		Algorithm: string(jose.ES256),
-	}
+	// Use a different key in the trusted set to check which one is returned.
+	trusted := keys[1].Public()
+	opts := VerifyOptions{TrustedKeys: map[string]crypto.PublicKey{jwk.KeyID: trusted}}
+	key, err := token.VerifySigningKey(opts)
+	require.NoError(t, err)
+	require.Equal(t, trusted, key)
 
-	// Create verify options with our public key as trusted
-	verifyOpts := VerifyOptions{
-		TrustedKeys: map[string]crypto.PublicKey{
-			"test-key-id": pubKey,
-		},
-	}
-
-	// Create test header
-	header := jose.Header{
-		JSONWebKey: jwk,
-	}
-
-	// Test the verifyJWK function
-	returnedKey, err := verifyJWK(header, verifyOpts)
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-
-	// Verify the returned key matches our trusted key
-	if returnedKey != pubKey {
-		t.Error("Returned key does not match the trusted key")
-	}
-
-	// Test with untrusted key
-	verifyOpts.TrustedKeys = map[string]crypto.PublicKey{
-		"different-key-id": pubKey,
-	}
-
-	_, err = verifyJWK(header, verifyOpts)
-	if err == nil {
-		t.Error("Expected error for untrusted key, got none")
-	}
-	if err.Error() != "untrusted JWK with no certificate chain" {
-		t.Errorf("Expected 'untrusted JWK with no certificate chain' error, got: %v", err)
-	}
+	_, err = token.VerifySigningKey(VerifyOptions{})
+	require.ErrorContains(t, err, "untrusted JWK with no certificate chain")
+	_, err = token.Verify(VerifyOptions{})
+	require.ErrorIs(t, err, ErrInvalidToken)
 }
