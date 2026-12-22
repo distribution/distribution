@@ -72,7 +72,7 @@ func NewRequestRecord(id string, r *http.Request) RequestRecord {
 }
 
 func (b *bridge) ManifestPushed(repo reference.Named, sm distribution.Manifest, options ...distribution.ManifestServiceOption) error {
-	manifestEvent, err := b.createManifestEvent(EventActionPush, repo, sm)
+	manifestEvent, err := b.createManifestEvent(EventActionPush, repo, sm, options...)
 	if err != nil {
 		return err
 	}
@@ -87,7 +87,7 @@ func (b *bridge) ManifestPushed(repo reference.Named, sm distribution.Manifest, 
 }
 
 func (b *bridge) ManifestPulled(repo reference.Named, sm distribution.Manifest, options ...distribution.ManifestServiceOption) error {
-	manifestEvent, err := b.createManifestEvent(EventActionPull, repo, sm)
+	manifestEvent, err := b.createManifestEvent(EventActionPull, repo, sm, options...)
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,18 @@ func (b *bridge) createManifestDeleteEventAndWrite(action string, repo reference
 	return b.sink.Write(*event)
 }
 
-func (b *bridge) createManifestEvent(action string, repo reference.Named, sm distribution.Manifest) (*Event, error) {
+// eventDigestOption carries the exact manifest digest already known to the
+// listener (from Get's parameter or Put's return value) so the bridge does not
+// have to re-unmarshal or re-hash the manifest payload.
+type eventDigestOption struct{ digest digest.Digest }
+
+func (eventDigestOption) Apply(distribution.ManifestService) error { return nil }
+
+func withEventDigest(dgst digest.Digest) distribution.ManifestServiceOption {
+	return eventDigestOption{digest: dgst}
+}
+
+func (b *bridge) createManifestEvent(action string, repo reference.Named, sm distribution.Manifest, options ...distribution.ManifestServiceOption) (*Event, error) {
 	event := b.createEvent(action)
 	event.Target.Repository = repo.Name()
 
@@ -158,18 +169,47 @@ func (b *bridge) createManifestEvent(action string, repo reference.Named, sm dis
 		return nil, err
 	}
 
-	// Ensure we have the canonical manifest descriptor here
-	manifest, desc, err := distribution.UnmarshalManifest(mt, p)
-	if err != nil {
-		return nil, err
+	var dgst digest.Digest
+	for _, option := range options {
+		if opt, ok := option.(eventDigestOption); ok && opt.digest != "" {
+			dgst = opt.digest
+			break
+		}
 	}
 
-	event.Target.MediaType = mt
-	event.Target.Digest = desc.Digest
-	event.Target.Size = desc.Size
-	event.Target.Length = desc.Size
-	if b.includeReferences {
-		event.Target.References = append(event.Target.References, manifest.References()...)
+	if dgst != "" {
+		event.Target.MediaType = mt
+		event.Target.Digest = dgst
+		event.Target.Size = int64(len(p))
+		event.Target.Length = int64(len(p))
+		if b.includeReferences {
+			event.Target.References = append(event.Target.References, sm.References()...)
+		}
+	} else {
+		// Ensure we have the canonical manifest descriptor here
+		manifest, desc, err := distribution.UnmarshalManifest(mt, p)
+		if err != nil {
+			return nil, err
+		}
+
+		// UnmarshalManifest always digests with the canonical algorithm; if the
+		// manifest was stored under another one, report that digest instead.
+		for _, option := range options {
+			if opt, ok := option.(distribution.WithManifestDigestAlgorithmOption); ok {
+				if alg := opt.Algorithm; alg.Available() && alg != desc.Digest.Algorithm() {
+					desc.Digest = alg.FromBytes(p)
+				}
+				break
+			}
+		}
+
+		event.Target.MediaType = mt
+		event.Target.Digest = desc.Digest
+		event.Target.Size = desc.Size
+		event.Target.Length = desc.Size
+		if b.includeReferences {
+			event.Target.References = append(event.Target.References, manifest.References()...)
+		}
 	}
 
 	ref, err := reference.WithDigest(repo, event.Target.Digest)

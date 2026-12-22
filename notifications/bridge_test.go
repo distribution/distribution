@@ -103,6 +103,54 @@ func TestEventBridgeManifestPulledWithTag(t *testing.T) {
 	}
 }
 
+func TestEventBridgeManifestSHA512(t *testing.T) {
+	sha512Digest := digest.SHA512.FromBytes(payload)
+
+	cases := []struct {
+		name   string
+		option distribution.ManifestServiceOption
+	}{
+		{name: "event digest", option: withEventDigest(sha512Digest)},
+		{name: "digest algorithm option", option: distribution.WithManifestDigestAlgorithm(digest.SHA512)},
+	}
+
+	for _, tc := range cases {
+		for _, action := range []string{EventActionPush, EventActionPull} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				l := createTestEnv(t, testSinkFn(func(event events.Event) error {
+					target := event.(Event).Target
+					if target.Digest != sha512Digest {
+						t.Fatalf("unexpected digest on event target: %q != %q", target.Digest, sha512Digest)
+					}
+
+					repoRef, _ := reference.WithName(repo)
+					ref, _ := reference.WithDigest(repoRef, sha512Digest)
+					u, err := ub.BuildManifestURL(ref)
+					if err != nil {
+						t.Fatalf("error building expected url: %v", err)
+					}
+					if target.URL != u {
+						t.Fatalf("incorrect url passed: \n%q != \n%q", target.URL, u)
+					}
+
+					return nil
+				}))
+
+				repoRef, _ := reference.WithName(repo)
+				var err error
+				if action == EventActionPush {
+					err = l.ManifestPushed(repoRef, sm, tc.option)
+				} else {
+					err = l.ManifestPulled(repoRef, sm, tc.option)
+				}
+				if err != nil {
+					t.Fatalf("unexpected error notifying manifest %s: %v", action, err)
+				}
+			})
+		}
+	}
+}
+
 func TestEventBridgeManifestDeleted(t *testing.T) {
 	l := createTestEnv(t, testSinkFn(func(event events.Event) error {
 		checkDeleted(t, EventActionDelete, event)
