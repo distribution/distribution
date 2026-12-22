@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/handlers"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
+	"go.yaml.in/yaml/v2"
 )
 
 const conformanceImage = "distribution-oci-conformance:local"
@@ -86,12 +88,43 @@ func runConformance(t *testing.T, name string, cfg *configuration.Configuration)
 	requireDocker(t, assetsDir)
 	buildConformanceImage(t, assetsDir)
 
-	app := handlers.NewApp(t.Context(), cfg)
-	t.Cleanup(func() {
-		if err := app.Shutdown(); err != nil {
-			t.Errorf("shutting down registry app: %v", err)
-		}
-	})
+	port := startRegistry(t, cfg)
+
+	resultsDir, err := createResultsDir(name)
+	if err != nil {
+		t.Fatalf("creating conformance results directory: %v", err)
+	}
+	t.Logf("OCI conformance reports: %s", resultsDir)
+
+	runID := strconv.FormatInt(time.Now().UnixNano(), 36)
+	args := []string{
+		"run", "--rm",
+		"--add-host=host.docker.internal:host-gateway",
+		"-v", filepath.Join(assetsDir, "oci-conformance.yaml") + ":/work/oci-conformance.yaml:ro,z",
+		"-v", resultsDir + ":/results:z",
+		"-e", fmt.Sprintf("OCI_REGISTRY=host.docker.internal:%d", port),
+		"-e", "OCI_REPO1=conformance/" + name + "/" + runID + "/repo1",
+		"-e", "OCI_REPO2=conformance/" + name + "/" + runID + "/repo2",
+	}
+	if currentUser, err := user.Current(); err == nil && currentUser.Uid != "" && currentUser.Gid != "" {
+		args = append(args, "--user", currentUser.Uid+":"+currentUser.Gid)
+	}
+	args = append(args, conformanceImage)
+
+	runCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	output, err := runCommand(runCtx, assetsDir, "docker", args...)
+	t.Logf("OCI conformance output for %s:\n%s", name, output)
+	if err != nil {
+		t.Fatalf("OCI conformance failed for %s: %v; reports: %s", name, err, resultsDir)
+	}
+}
+
+// startRegistry starts the registry under test and returns its TCP port.
+// If OCI_CONFORMANCE_REGISTRY_BIN is set, it runs that binary, otherwise it serves the
+// handlers in-process.
+func startRegistry(t *testing.T, cfg *configuration.Configuration) int {
+	t.Helper()
 
 	// Docker must reach this test server through the host gateway.
 	var listenConfig net.ListenConfig
@@ -99,6 +132,29 @@ func runConformance(t *testing.T, name string, cfg *configuration.Configuration)
 	if err != nil {
 		t.Fatalf("listening for registry server: %v", err)
 	}
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	if bin := os.Getenv("OCI_CONFORMANCE_REGISTRY_BIN"); bin != "" {
+		// Release the port so the external binary can bind it.
+		_ = listener.Close()
+		startRegistryBinary(t, bin, cfg, port)
+	} else {
+		startRegistryInProcess(t, cfg, listener)
+	}
+	waitForRegistry(t, fmt.Sprintf("http://127.0.0.1:%d/v2/", port))
+	return port
+}
+
+func startRegistryInProcess(t *testing.T, cfg *configuration.Configuration, listener net.Listener) {
+	t.Helper()
+
+	app := handlers.NewApp(t.Context(), cfg)
+	t.Cleanup(func() {
+		if err := app.Shutdown(); err != nil {
+			t.Errorf("shutting down registry app: %v", err)
+		}
+	})
+
 	httpServer := &http.Server{
 		Handler:           app,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -124,38 +180,32 @@ func runConformance(t *testing.T, name string, cfg *configuration.Configuration)
 			t.Error("timed out waiting for HTTP server to stop")
 		}
 	})
+}
 
-	port := listener.Addr().(*net.TCPAddr).Port
-	waitForRegistry(t, fmt.Sprintf("http://127.0.0.1:%d/v2/", port))
+// startRegistryBinary runs an installed registry binary on the given port.
+func startRegistryBinary(t *testing.T, bin string, cfg *configuration.Configuration, port int) {
+	t.Helper()
 
-	resultsDir, err := createResultsDir(name)
+	cfg.HTTP.Addr = fmt.Sprintf("0.0.0.0:%d", port)
+	data, err := yaml.Marshal(cfg)
 	if err != nil {
-		t.Fatalf("creating conformance results directory: %v", err)
+		t.Fatalf("marshaling registry configuration: %v", err)
 	}
-	t.Logf("OCI conformance reports: %s", resultsDir)
+	configPath := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatalf("writing registry configuration: %v", err)
+	}
 
-	runID := strconv.FormatInt(time.Now().UnixNano(), 36)
-	args := []string{
-		"run", "--rm",
-		"--add-host=host.docker.internal:host-gateway",
-		"-v", filepath.Join(assetsDir, "oci-conformance.yaml") + ":/work/oci-conformance.yaml:ro",
-		"-v", resultsDir + ":/results",
-		"-e", fmt.Sprintf("OCI_REGISTRY=host.docker.internal:%d", port),
-		"-e", "OCI_REPO1=conformance/" + name + "/" + runID + "/repo1",
-		"-e", "OCI_REPO2=conformance/" + name + "/" + runID + "/repo2",
+	cmd := exec.Command(bin, "serve", configPath)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting %s: %v", bin, err)
 	}
-	if currentUser, err := user.Current(); err == nil && currentUser.Uid != "" && currentUser.Gid != "" {
-		args = append(args, "--user", currentUser.Uid+":"+currentUser.Gid)
-	}
-	args = append(args, conformanceImage)
-
-	runCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	output, err := runCommand(runCtx, assetsDir, "docker", args...)
-	t.Logf("OCI conformance output for %s:\n%s", name, output)
-	if err != nil {
-		t.Fatalf("OCI conformance failed for %s: %v; reports: %s", name, err, resultsDir)
-	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+	})
 }
 
 func writeAssets(dir string) error {
