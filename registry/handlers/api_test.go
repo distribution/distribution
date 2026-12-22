@@ -1491,6 +1491,72 @@ func TestDeleteDisabled(t *testing.T) {
 	checkResponse(t, "deleting layer with delete disabled", resp, http.StatusMethodNotAllowed)
 }
 
+// Blobs and manifests of a repository share the blob descriptor cache, so a
+// lookup can succeed for a digest that is only linked as the other kind, for
+// example when a client passes an image ID to the manifest endpoint.
+func TestDeleteDigestOfOtherKind(t *testing.T) {
+	env := newTestEnvWithConfig(t, &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory":    nil,
+			"delete":      {"enabled": true},
+			"cache":       {"blobdescriptor": "inmemory"},
+			"maintenance": {"uploadpurging": map[any]any{"enabled": false}},
+		},
+		HTTP: configuration.HTTP{Headers: headerConfig},
+	})
+	defer env.Shutdown()
+
+	imageName, _ := reference.WithName("foo/bar")
+	manifestDigest := createRepository(env, t, imageName.Name(), "latest")
+
+	blob := []byte("not a manifest")
+	blobDigest := digest.FromBytes(blob)
+	uploadURLBase, _ := startPushLayer(t, env, imageName)
+	pushLayer(t, env.builder, imageName, blobDigest, uploadURLBase, bytes.NewReader(blob))
+
+	manifestURL := func(dgst digest.Digest) string {
+		ref, _ := reference.WithDigest(imageName, dgst)
+		u, err := env.builder.BuildManifestURL(ref)
+		checkErr(t, err, "building manifest URL")
+		return u
+	}
+	blobURL := func(dgst digest.Digest) string {
+		ref, _ := reference.WithDigest(imageName, dgst)
+		u, err := env.builder.BuildBlobURL(ref)
+		checkErr(t, err, "building blob URL")
+		return u
+	}
+
+	for _, tc := range []struct {
+		name      string
+		existing  string
+		deleteURL string
+		code      errcode.ErrorCode
+	}{
+		{"blob digest as manifest", blobURL(blobDigest), manifestURL(blobDigest), errcode.ErrorCodeManifestUnknown},
+		{"manifest digest as blob", manifestURL(manifestDigest), blobURL(manifestDigest), errcode.ErrorCodeBlobUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The first fetch puts the descriptor in the cache.
+			resp, err := http.Get(tc.existing)
+			checkErr(t, err, "fetching content")
+			defer resp.Body.Close()
+			checkResponse(t, "fetching content", resp, http.StatusOK)
+
+			resp, err = httpDelete(tc.deleteURL)
+			checkErr(t, err, "deleting unknown digest")
+			defer resp.Body.Close()
+			checkResponse(t, "deleting unknown digest", resp, http.StatusNotFound)
+			checkBodyHasErrorCodes(t, "deleting unknown digest", resp, tc.code)
+
+			resp, err = http.Get(tc.existing)
+			checkErr(t, err, "fetching content after the delete")
+			defer resp.Body.Close()
+			checkResponse(t, "fetching content after the delete", resp, http.StatusOK)
+		})
+	}
+}
+
 func TestReadOnlyBlobPullSkipsRedis(t *testing.T) {
 	ctx := t.Context()
 	server := miniredis.RunT(t)
