@@ -52,25 +52,28 @@ type blobHandler struct {
 func (bh *blobHandler) GetBlob(w http.ResponseWriter, r *http.Request) {
 	dcontext.GetLogger(bh).Debug("GetBlob")
 	blobs := bh.Repository.Blobs(bh)
-	desc, err := blobs.Stat(bh, bh.Digest)
-	if err != nil {
-		if err == distribution.ErrBlobUnknown {
-			bh.Errors = append(bh.Errors, errcode.ErrorCodeBlobUnknown.WithDetail(bh.Digest))
-		} else {
-			bh.Errors = append(bh.Errors, toErrcodeErrors(err)...)
+	// An LRU pull must resolve the original link under its eviction guard.
+	dgst := bh.Digest
+	if !bh.App.isCache || bh.App.Config.Proxy.EvictionPolicy.LRU.MaxSize == 0 {
+		desc, err := blobs.Stat(bh, dgst)
+		if err != nil {
+			bh.handleBlobError(err)
+			return
 		}
-		return
+		dgst = desc.Digest
 	}
+	if err := blobs.ServeBlob(bh, w, r, dgst); err != nil {
+		bh.handleBlobError(err)
+	}
+}
 
-	if err := blobs.ServeBlob(bh, w, r, desc.Digest); err != nil {
-		dcontext.GetLogger(bh).Debugf("unexpected error getting blob HTTP handler: %v", err)
-		if err == distribution.ErrBlobUnknown {
-			bh.Errors = append(bh.Errors, errcode.ErrorCodeBlobUnknown.WithDetail(bh.Digest))
-		} else {
-			bh.Errors = append(bh.Errors, toErrcodeErrors(err)...)
-		}
+func (bh *blobHandler) handleBlobError(err error) {
+	dcontext.GetLogger(bh).Debugf("unexpected error getting blob HTTP handler: %v", err)
+	if err == distribution.ErrBlobUnknown {
+		bh.Errors = append(bh.Errors, errcode.ErrorCodeBlobUnknown.WithDetail(bh.Digest))
 		return
 	}
+	bh.Errors = append(bh.Errors, toErrcodeErrors(err)...)
 }
 
 // DeleteBlob deletes a layer blob

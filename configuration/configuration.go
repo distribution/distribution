@@ -722,11 +722,25 @@ type Proxy struct {
 	// If set to zero, will never expire cache
 	TTL *time.Duration `yaml:"ttl,omitempty"`
 
+	// EvictionPolicy selects an alternative to TTL expiration.
+	EvictionPolicy EvictionPolicy `yaml:"evictionpolicy,omitempty"`
+
 	// CacheWriteTimeout is the maximum duration allowed for cache write operations
 	// to complete when pulling blobs from the remote registry. This timeout ensures
 	// that cache writes don't hang indefinitely if the storage backend is slow.
 	// If not set, defaults to 5 minutes.
 	CacheWriteTimeout *time.Duration `yaml:"cachewritetimeout,omitempty"`
+}
+
+// EvictionPolicy configures eviction for a pull-through cache.
+type EvictionPolicy struct {
+	LRU LRUConfig `yaml:"lru,omitempty"`
+}
+
+// LRUConfig configures least recently used eviction.
+type LRUConfig struct {
+	// MaxSize is the target in bytes. Zero keeps the existing TTL behavior.
+	MaxSize int64 `yaml:"maxsize,omitempty"`
 }
 
 // ExecConfig defines the configuration for executing a command as a credential helper.

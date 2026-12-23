@@ -3415,6 +3415,47 @@ func TestRegistryAsCacheMutationAPIs(t *testing.T) {
 	checkResponse(t, "deleting blob from cache", resp, errcode.ErrorCodeUnsupported.Descriptor().HTTPStatusCode)
 }
 
+func TestProxyLRUChunkedRangeFallback(t *testing.T) {
+	const data = "cached layer"
+	url := "/v2/test/blobs/" + digest.FromString(data).String()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/{$}", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc(url, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			return
+		}
+		if r.Header.Get("Range") != "bytes=0-1" || r.Header.Get("If-Range") != `"stale"` {
+			t.Errorf("missing range headers: %v", r.Header)
+		}
+		w.(http.Flusher).Flush() // The origin sends a full 200 without a length.
+		io.WriteString(w, data)
+	})
+	origin := httptest.NewServer(mux)
+	defer origin.Close()
+	cfg := &configuration.Configuration{
+		Storage: configuration.Storage{"inmemory": {}, "delete": {"enabled": true}, "cache": {"blobdescriptor": "inmemory"}},
+		Proxy:   configuration.Proxy{RemoteURL: origin.URL, RangePassthrough: true},
+	}
+	cfg.Proxy.EvictionPolicy.LRU.MaxSize = 1024
+	env := newTestEnvWithConfig(t, cfg)
+	defer env.app.Shutdown()
+	defer env.Shutdown()
+
+	// This must be the first request. A previous pull can prime the origin descriptor.
+	req, err := http.NewRequest(http.MethodGet, env.server.URL+url, nil)
+	checkErr(t, err, "creating range request")
+	req.Header.Set("Range", "bytes=0-1")
+	req.Header.Set("If-Range", `"stale"`)
+	resp, err := env.server.Client().Do(req)
+	checkErr(t, err, "pulling layer")
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != data {
+		t.Fatalf("chunked fallback: status %d, body %q, error %v", resp.StatusCode, body, err)
+	}
+}
+
 func TestProxyBlobRedirects(t *testing.T) {
 	const blob = "registry blob"
 	const canary = "unexpected destination content"

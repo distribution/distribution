@@ -655,3 +655,52 @@ func TestParseProxyTrustedRealms(t *testing.T) {
 		t.Fatalf("unexpected trusted realms after environment override: %v", cfg.Proxy.TrustedRealms)
 	}
 }
+
+func TestProxyMaxSize(t *testing.T) {
+	const config = `version: 0.1
+storage: {inmemory: {}, delete: {enabled: true}}
+proxy: {remoteurl: https://origin.example`
+	const lru = "evictionpolicy: {lru: {maxsize: 4096}}"
+	for _, tc := range []struct {
+		settings string
+		want     int64
+		invalid  bool
+	}{
+		{"", 0, false},
+		{", evictionpolicy: {lru: {maxsize: 0}}, ttl: 0", 0, false},
+		{", " + lru, 4096, false},
+		{", evictionpolicy: {lru: {maxsize: -1}}", 0, true},
+		{", " + lru + ", ttl: 0", 0, true},
+	} {
+		cfg, err := Parse(strings.NewReader(config + tc.settings + "}\n"))
+		if gotErr := err != nil; gotErr != tc.invalid {
+			t.Errorf("settings %q: want error %t, got %v", tc.settings, tc.invalid, err)
+			continue
+		}
+		if err == nil && cfg.Proxy.EvictionPolicy.LRU.MaxSize != tc.want {
+			t.Errorf("settings %q: got maxsize %d, want %d", tc.settings, cfg.Proxy.EvictionPolicy.LRU.MaxSize, tc.want)
+		}
+	}
+	for _, input := range []string{
+		"storage: {inmemory: {}}\nproxy: {remoteurl: https://origin.example, " + lru + "}",
+		"storage: {inmemory: {}, delete: {enabled: true}}\nproxy: {" + lru + "}",
+	} {
+		if _, err := Parse(strings.NewReader("version: 0.1\n" + input)); err == nil {
+			t.Errorf("accepted incomplete mirror configuration %q", input)
+		}
+	}
+	t.Setenv("REGISTRY_PROXY_EVICTIONPOLICY_LRU_MAXSIZE", "8589934592")
+	for _, settings := range []string{"", ", " + lru} {
+		cfg, err := Parse(strings.NewReader(config + settings + "}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size := cfg.Proxy.EvictionPolicy.LRU.MaxSize; size != 8589934592 || cfg.Proxy.TTL != nil {
+			t.Fatalf("unexpected maxsize %d or ttl %v", size, cfg.Proxy.TTL)
+		}
+	}
+	t.Setenv("REGISTRY_PROXY_TTL", "1h")
+	if _, err := Parse(strings.NewReader(config + "}")); err == nil {
+		t.Fatal("accepted both maxsize and ttl")
+	}
+}
