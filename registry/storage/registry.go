@@ -28,6 +28,7 @@ type registry struct {
 	blobServer                   *blobServer
 	statter                      *blobStatter // global statter service.
 	blobDescriptorCacheProvider  cache.BlobDescriptorCacheProvider
+	directAccess                 bool
 	deleteEnabled                bool
 	tagLookupConcurrencyLimit    int
 	resumableDigestEnabled       bool
@@ -151,20 +152,20 @@ func BlobDescriptorServiceFactory(factory distribution.BlobDescriptorServiceFact
 // NewRegistry. It creates a cached blob statter for use by the
 // registry.
 func BlobDescriptorCacheProvider(blobDescriptorCacheProvider cache.BlobDescriptorCacheProvider) RegistryOption {
-	// TODO(aaronl): The duplication of statter across several objects is
-	// ugly, and prevents us from using interface types in the registry
-	// struct. Ideally, blobStore and blobServer should be lazily
-	// initialized, and use the current value of
-	// blobDescriptorCacheProvider.
 	return func(registry *registry) error {
 		if blobDescriptorCacheProvider != nil {
-			statter := cache.NewCachedBlobStatter(blobDescriptorCacheProvider, registry.statter)
-			registry.blobStore.statter = statter
-			registry.blobServer.statter = statter
 			registry.blobDescriptorCacheProvider = blobDescriptorCacheProvider
 		}
 		return nil
 	}
+}
+
+// EnableDirectAccess makes the registry resolve links from storage and serve
+// data without redirects. A configured descriptor cache remains available
+// for invalidation but is bypassed on reads and writes.
+func EnableDirectAccess(registry *registry) error {
+	registry.directAccess = true
+	return nil
 }
 
 // NewRegistry creates a new registry instance from the provided driver. The
@@ -200,6 +201,15 @@ func NewRegistry(ctx context.Context, driver storagedriver.StorageDriver, option
 		}
 	}
 
+	if registry.directAccess {
+		registry.blobServer.redirect = false
+		return registry, nil
+	}
+	if provider := registry.blobDescriptorCacheProvider; provider != nil {
+		cached := cache.NewCachedBlobStatter(provider, statter)
+		registry.blobStore.statter = cached
+		registry.blobServer.statter = cached
+	}
 	return registry, nil
 }
 
@@ -214,7 +224,7 @@ func (reg *registry) Scope() distribution.Scope {
 // allocate. In general, they should be request scoped.
 func (reg *registry) Repository(ctx context.Context, canonicalName reference.Named) (distribution.Repository, error) {
 	var descriptorCache distribution.BlobDescriptorService
-	if reg.blobDescriptorCacheProvider != nil {
+	if !reg.directAccess && reg.blobDescriptorCacheProvider != nil {
 		var err error
 		descriptorCache, err = reg.blobDescriptorCacheProvider.RepositoryScoped(canonicalName.Name())
 		if err != nil {

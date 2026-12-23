@@ -19,13 +19,29 @@ func (c *Configuration) Validate() error {
 	if err := c.HTTP.validate(); err != nil {
 		return err
 	}
-	if err := c.Proxy.validate(); err != nil {
+	if err := c.Proxy.Validate(); err != nil {
 		return err
+	}
+	deleteEnabled, _ := c.Storage["delete"]["enabled"].(bool)
+	if c.Proxy.EvictionPolicy.LRU.MaxSize > 0 && !deleteEnabled {
+		return errors.New("proxy.evictionpolicy.lru.maxsize requires storage.delete.enabled")
 	}
 	return c.Auth.Validate()
 }
 
-func (p Proxy) validate() error {
+// Validate checks the mirror eviction and TLS settings.
+func (p Proxy) Validate() error {
+	limit := p.EvictionPolicy.LRU.MaxSize
+	if limit < 0 {
+		return errors.New("proxy.evictionpolicy.lru.maxsize must be non-negative")
+	}
+	if limit > 0 && p.TTL != nil {
+		return errors.New("proxy.evictionpolicy.lru.maxsize and proxy.ttl cannot both be set")
+	}
+	if limit > 0 && p.RemoteURL == "" {
+		return errors.New("proxy.evictionpolicy.lru.maxsize requires proxy.remoteurl")
+	}
+
 	hasCert, hasKey := p.TLS.Certificate != "", p.TLS.Key != ""
 	if hasCert != hasKey {
 		return errors.New("proxy.tls.certificate and proxy.tls.key must be provided together")
