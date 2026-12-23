@@ -703,6 +703,10 @@ type Proxy struct {
 	// TrustedRealms are additional HTTPS origins trusted to issue upstream Bearer tokens.
 	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
 
+	// TrustedRedirects are HTTPS origins the cache may follow upstream redirects
+	// to even when they resolve to non-public addresses.
+	TrustedRedirects []string `yaml:"trustedredirects,omitempty"`
+
 	// RangePassthrough forwards GET Range requests to the remote registry on a
 	// cache miss without populating the blob cache. Defaults to false.
 	RangePassthrough bool `yaml:"rangepassthrough,omitempty"`

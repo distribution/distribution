@@ -644,6 +644,25 @@ func TestParseNegativeHealthCheckInterval(t *testing.T) {
 	}
 }
 
+func TestParseProxyTrustedRedirects(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedredirects: [https://data.example]\n"
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Proxy.TrustedRedirects, []string{"https://data.example"}) {
+		t.Fatalf("unexpected trusted redirects: %v", cfg.Proxy.TrustedRedirects)
+	}
+	t.Setenv("REGISTRY_PROXY_TRUSTEDREDIRECTS", `["https://other.example"]`)
+	cfg, err = Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Proxy.TrustedRedirects, []string{"https://other.example"}) {
+		t.Fatalf("unexpected trusted redirects after environment override: %v", cfg.Proxy.TrustedRedirects)
+	}
+}
+
 func TestParseProxyTrustedRealms(t *testing.T) {
 	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedrealms: [https://issuer.example]\n"
 	t.Setenv("REGISTRY_PROXY_TRUSTEDREALMS", `["https://other.example"]`)
