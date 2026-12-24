@@ -164,6 +164,24 @@ func TestFilteringManager(t *testing.T) {
 	}
 }
 
+func TestTrustedRedirectOrigins(t *testing.T) {
+	const remote = "https://example.azurecr.io"
+	got, err := TrustedRedirectOrigins(remote, []string{"https://Example.EastUS.data.azurecr.io:443/", "https://data.internal:8443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{"https://example.eastus.data.azurecr.io": {}, "https://data.internal:8443": {}}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if _, err := TrustedRedirectOrigins(remote, []string{"https://data.internal", "http://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trustedredirects[1]") {
+		t.Fatalf("got %v, want error for entry 1", err)
+	}
+	if _, err := TrustedRedirectOrigins("http://registry.internal", []string{"https://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trustedredirects requires") {
+		t.Fatalf("got %v, want an HTTPS remoteurl error", err)
+	}
+}
+
 func TestTrustedRealmOrigins(t *testing.T) {
 	const remote = "https://registry.example."
 	realms := []string{

@@ -1,7 +1,6 @@
 package challenge
 
 import (
-	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -118,20 +117,30 @@ func HTTPSOrigin(u *url.URL) string {
 
 // TrustedRealmOrigins validates and normalizes the additional Bearer token origins.
 func TrustedRealmOrigins(remoteURL string, realms []string) (map[string]struct{}, error) {
-	if len(realms) == 0 {
+	return trustedHTTPSOrigins("proxy.trustedrealms", remoteURL, realms)
+}
+
+// TrustedRedirectOrigins validates and normalizes the HTTPS origins a pull-through
+// cache may follow redirects to even when they resolve to non-public addresses.
+func TrustedRedirectOrigins(remoteURL string, redirects []string) (map[string]struct{}, error) {
+	return trustedHTTPSOrigins("proxy.trustedredirects", remoteURL, redirects)
+}
+
+func trustedHTTPSOrigins(field, remoteURL string, entries []string) (map[string]struct{}, error) {
+	if len(entries) == 0 {
 		return nil, nil
 	}
 	upstream, err := url.Parse(remoteURL)
 	if err != nil || upstream.Scheme != "https" || upstream.User != nil || CanonicalOrigin(upstream) == "" {
-		return nil, errors.New("proxy.trustedrealms requires a valid HTTPS proxy.remoteurl")
+		return nil, fmt.Errorf("%s requires a valid HTTPS proxy.remoteurl", field)
 	}
-	origins := make(map[string]struct{}, len(realms))
-	for i, raw := range realms {
+	origins := make(map[string]struct{}, len(entries))
+	for i, raw := range entries {
 		u, err := url.Parse(raw)
 		origin := HTTPSOrigin(u)
 		// url.Parse discards an empty fragment, so check the raw delimiters.
 		if err != nil || origin == "" || strings.ContainsAny(raw, "?#") || (u.Path != "" && u.Path != "/") {
-			return nil, fmt.Errorf("proxy.trustedrealms[%d] must be an exact HTTPS origin without userinfo, a path, query or fragment", i)
+			return nil, fmt.Errorf("%s[%d] must be an exact HTTPS origin without userinfo, a path, query or fragment", field, i)
 		}
 		origins[origin] = struct{}{}
 	}

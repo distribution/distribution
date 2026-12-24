@@ -44,7 +44,7 @@ func TestUpstreamTransportTrustsOnlyConfiguredOrigin(t *testing.T) {
 	base := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("unexpected dial through the configured transport")
 	}}
-	tr := newUpstreamTransport(remote, base)
+	tr := newUpstreamTransport(remote, nil, base)
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr}
 	for _, target := range []string{
@@ -59,6 +59,32 @@ func TestUpstreamTransportTrustsOnlyConfiguredOrigin(t *testing.T) {
 		var urlErr *url.Error
 		if !errors.As(err, &urlErr) || urlErr.Err != errNoPublicAddress {
 			t.Errorf("HEAD %s: got %v, want a policy error without the resolved address", target, err)
+		}
+	}
+}
+
+func TestUpstreamTransportTrustsListedRedirectOrigins(t *testing.T) {
+	remote := parseTestURL(t, "https://127.0.0.1:5000")
+	errConfigured := errors.New("dialed through the configured transport")
+	base := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errConfigured
+	}}
+	trusted := map[string]struct{}{"https://127.0.0.2:5000": {}}
+	tr := newUpstreamTransport(remote, trusted, base)
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	for target, want := range map[string]error{
+		"https://127.0.0.2:5000/v2/": errConfigured,
+		"https://127.0.0.2:5001/v2/": errNoPublicAddress,
+		"http://127.0.0.2:5000/v2/":  errNoPublicAddress,
+		"https://127.0.0.3:5000/v2/": errNoPublicAddress,
+	} {
+		resp, err := client.Head(target)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if !errors.Is(err, want) {
+			t.Errorf("HEAD %s: got %v, want %v", target, err, want)
 		}
 	}
 }
@@ -173,7 +199,7 @@ func TestForwardProxyConnectsToCheckedIP(t *testing.T) {
 				return (&net.Dialer{}).DialContext(ctx, network, forward.Listener.Addr().String())
 			}
 			base.Proxy = http.ProxyURL(proxyURL)
-			tr := newUpstreamTransport(parseTestURL(t, "https://registry.invalid"), base)
+			tr := newUpstreamTransport(parseTestURL(t, "https://registry.invalid"), nil, base)
 			defer tr.CloseIdleConnections()
 			tr.lookupIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
 				if host != "example.com" {

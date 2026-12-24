@@ -146,6 +146,9 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	if _, err := challenge.TrustedRealmOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRealms); err != nil {
 		return nil, err
 	}
+	if _, err := challenge.TrustedRedirectOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRedirects); err != nil {
+		return nil, err
+	}
 
 	var err error
 	ctx, err = configureLogging(ctx, config)

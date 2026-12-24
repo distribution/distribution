@@ -23,9 +23,10 @@ import (
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 )
 
-// Only the origin selected by the operator may use internal addresses.
+// Only the origins selected by the operator may use internal addresses.
 type upstreamTransport struct {
 	origin     string
+	trusted    map[string]struct{} // proxy.trustedredirects
 	configured http.RoundTripper
 	lookupIP   func(context.Context, string, string) ([]netip.Addr, error)
 
@@ -40,9 +41,10 @@ type redirectRoute struct {
 	transport *http.Transport
 }
 
-func newUpstreamTransport(remote *url.URL, base http.RoundTripper) *upstreamTransport {
+func newUpstreamTransport(remote *url.URL, trusted map[string]struct{}, base http.RoundTripper) *upstreamTransport {
 	return &upstreamTransport{
 		origin:     challenge.CanonicalOrigin(remote),
+		trusted:    trusted,
 		configured: base,
 		lookupIP:   net.DefaultResolver.LookupNetIP,
 		redirects:  make(map[string]redirectRoute),
@@ -63,6 +65,11 @@ func (t *upstreamTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func (t *upstreamTransport) transportFor(r *http.Request) (http.RoundTripper, error) {
 	origin := challenge.CanonicalOrigin(r.URL)
 	if origin != "" && origin == t.origin {
+		return t.configured, nil
+	}
+	// Each redirect hop is checked separately, so only the exact listed origin
+	// gets the configured transport.
+	if _, ok := t.trusted[origin]; ok && origin != "" {
 		return t.configured, nil
 	}
 	base, ok := t.configured.(*http.Transport)

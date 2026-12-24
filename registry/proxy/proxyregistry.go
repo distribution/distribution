@@ -50,6 +50,10 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	if err != nil {
 		return nil, err
 	}
+	redirectOrigins, err := challenge.TrustedRedirectOrigins(config.RemoteURL, config.TrustedRedirects)
+	if err != nil {
+		return nil, err
+	}
 	remoteURL, err := url.Parse(config.RemoteURL)
 	if err != nil {
 		return nil, err
@@ -158,7 +162,7 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
-		upstream:          newUpstreamTransport(remoteURL, tr),
+		upstream:          newUpstreamTransport(remoteURL, redirectOrigins, tr),
 		authChallenger:    challenger,
 		basicAuth:         basicAuth,
 		transport:         tr,
