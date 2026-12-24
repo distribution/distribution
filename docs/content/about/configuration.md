@@ -303,6 +303,7 @@ health:
   file:
     - file: /path/to/checked/file
       interval: 10s
+      threshold: 3
   http:
     - uri: http://server.to.check/must/return/200
       headers:
@@ -1242,6 +1243,7 @@ health:
   file:
     - file: /path/to/checked/file
       interval: 10s
+      threshold: 3
   http:
     - uri: http://server.to.check/must/return/200
       headers:
@@ -1286,6 +1288,7 @@ a file.
 |-----------|----------|-------------------------------------------------------|
 | `file`    | yes      | The path to check for existence of a file.            |
 | `interval`| no       | How long to wait before repeating the check. A positive integer and an optional suffix indicating the unit of time. The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. Defaults to `10s` if the value is omitted. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `threshold`| no      | The number of times the check must fail before the state is marked as unhealthy. If this field is not specified, a single failure marks the state as unhealthy. |
 
 ### `http`
 

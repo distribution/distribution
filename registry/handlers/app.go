@@ -415,8 +415,8 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 		if interval == 0 {
 			interval = defaultCheckInterval
 		}
-		dcontext.GetLogger(app).Infof("configuring file health check path=%s, interval=%d", fileChecker.File, interval/time.Second)
-		u := health.NewStatusUpdater()
+		dcontext.GetLogger(app).Infof("configuring file health check path=%s, interval=%d, threshold=%d", fileChecker.File, interval/time.Second, fileChecker.Threshold)
+		u := health.NewThresholdStatusUpdater(fileChecker.Threshold)
 		healthRegistry.Register(fileChecker.File, u)
 		go health.Poll(app, u, checks.FileChecker(fileChecker.File), interval)
 	}
