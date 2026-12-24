@@ -359,6 +359,7 @@ func (lbs *linkedBlobStore) newBlobUpload(ctx context.Context, uuid, path string
 		fileWriter:             fw,
 		driver:                 lbs.driver,
 		path:                   path,
+		resumed:                append,
 		resumableDigestEnabled: lbs.resumableDigestEnabled,
 	}
 

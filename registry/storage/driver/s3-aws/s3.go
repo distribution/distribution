@@ -1616,7 +1616,11 @@ func (w *writer) Commit(ctx context.Context) error {
 			Parts: completedUploadedParts,
 		},
 	}); err != nil {
-		if _, aErr := w.driver.S3.AbortMultipartUploadWithContext(w.ctx, &s3.AbortMultipartUploadInput{
+		// The parts have to go even if the request was cancelled. A minute is
+		// plenty for this one call.
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), time.Minute)
+		defer cancel()
+		if _, aErr := w.driver.S3.AbortMultipartUploadWithContext(abortCtx, &s3.AbortMultipartUploadInput{
 			Bucket:   aws.String(w.driver.Bucket),
 			Key:      aws.String(w.key),
 			UploadId: aws.String(w.uploadID),

@@ -61,8 +61,9 @@ const (
 // is just a directory of layers which are "linked" into a repository. A layer
 // can only be accessed through a qualified repository name if it is linked in
 // the repository. Uploads of layers are managed in the uploads directory,
-// which is key by upload id. When all data for an upload is received, the
-// data is moved into the blob store and the upload directory is deleted.
+// which is key by upload id. When all data for an upload is received, a
+// verified copy of it is moved into the blob store and the upload directory is
+// deleted.
 // Abandoned uploads can be garbage collected by reading the startedat file
 // and removing uploads that have been active for longer than a certain time.
 //
@@ -107,6 +108,7 @@ const (
 //	uploadDataPathSpec:             <root>/v2/repositories/<name>/_uploads/<id>/data
 //	uploadStartedAtPathSpec:        <root>/v2/repositories/<name>/_uploads/<id>/startedat
 //	uploadHashStatePathSpec:        <root>/v2/repositories/<name>/_uploads/<id>/hashstates/<algorithm>/<offset>
+//	uploadVerifiedPathSpec:         <root>/v2/repositories/<name>/_uploads/<id>/verified-<copy>
 //
 //	Blob Store:
 //
@@ -248,6 +250,8 @@ func pathFor(spec pathSpec) (string, error) {
 			offset = "" // Limit to the prefix for listing offsets.
 		}
 		return path.Join(append(repoPrefix, v.name, "_uploads", v.id, "hashstates", string(v.alg), offset)...), nil
+	case uploadVerifiedPathSpec:
+		return path.Join(append(repoPrefix, v.name, "_uploads", v.id, "verified-"+v.copy)...), nil
 	case repositoriesRootPathSpec:
 		return path.Join(repoPrefix...), nil
 	default:
@@ -444,6 +448,17 @@ type uploadHashStatePathSpec struct {
 }
 
 func (uploadHashStatePathSpec) pathSpec() {}
+
+// uploadVerifiedPathSpec defines the path parameters for the copy of an upload
+// that is verified and then moved to the blob store when the upload is
+// committed. Each commit uses a copy of its own.
+type uploadVerifiedPathSpec struct {
+	name string
+	id   string
+	copy string
+}
+
+func (uploadVerifiedPathSpec) pathSpec() {}
 
 // repositoriesRootPathSpec returns the root of repositories
 type repositoriesRootPathSpec struct{}
