@@ -321,6 +321,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 				if err != nil {
 					panic(fmt.Sprintf("invalid blobdescriptorsize value %s: %s", configuredSize, err))
 				}
+				if blobDescriptorSize < 0 {
+					panic(fmt.Sprintf("invalid blobdescriptorsize value %s: must not be negative", configuredSize))
+				}
 			}
 
 			cacheProvider := memorycache.NewInMemoryBlobDescriptorCacheProvider(blobDescriptorSize)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"expvar"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -201,6 +202,21 @@ func TestNewAppRejectsConflictingAuth(t *testing.T) {
 	}()
 	NewApp(t.Context(), &configuration.Configuration{
 		Auth: configuration.Auth{"none": {}, "htpasswd": {}},
+	})
+}
+
+func TestNewAppRejectsNegativeBlobDescriptorSize(t *testing.T) {
+	defer func() {
+		got := recover()
+		if got == nil || !strings.Contains(fmt.Sprint(got), "invalid blobdescriptorsize") {
+			t.Fatalf("expected panic for negative blobdescriptorsize, got %v", got)
+		}
+	}()
+	NewApp(t.Context(), &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": nil,
+			"cache":    configuration.Parameters{"blobdescriptor": "inmemory", "blobdescriptorsize": -1},
+		},
 	})
 }
 
