@@ -15,12 +15,12 @@ import (
 // Because it's a quite expensive operation, it should only be used when building up
 // an initial set of repositories.
 func (reg *registry) Repositories(ctx context.Context, repos []string, last string) (int, error) {
-	filledBuffer := false
-	foundRepos := 0
-
 	if len(repos) == 0 {
 		return 0, errors.New("attempted to list 0 repositories")
 	}
+
+	var found int
+	var stoppedPath string
 
 	root, err := pathFor(repositoriesRootPathSpec{})
 	if err != nil {
@@ -29,42 +29,91 @@ func (reg *registry) Repositories(ctx context.Context, repos []string, last stri
 
 	startAfter := ""
 	if last != "" {
-		startAfter, err = pathFor(manifestsPathSpec{name: last})
-		if err != nil {
-			return 0, err
-		}
+		// A repository's descendants follow its name, but may precede its
+		// _manifests directory (for example, 0/0 precedes 0/_manifests).
+		// The synthetic "-" component precedes every supported child name.
+		startAfter = path.Join(root, last) + "/-"
 	}
 
 	err = reg.blobStore.driver.Walk(ctx, root, func(fileInfo driver.FileInfo) error {
 		err := handleRepository(fileInfo, root, last, func(repoPath string) error {
-			repos[foundRepos] = repoPath
-			foundRepos += 1
+			found = insertRepository(repos, found, repoPath)
 			return nil
 		})
-		if err != nil {
+		if found < len(repos) {
 			return err
 		}
 
-		// if we've filled our slice, no need to walk any further
-		if foundRepos == len(repos) {
-			filledBuffer = true
+		if found > len(repos) || err == nil {
+			stoppedPath = fileInfo.Path()
 			return driver.ErrFilledBuffer
 		}
-
-		return nil
+		return err
 	}, driver.WithStartAfterHint(startAfter))
 
 	if err != nil {
-		return foundRepos, err
+		return min(found, len(repos)), err
 	}
 
-	if filledBuffer {
+	// Complete any parent markers that the full page stopped before. Do this
+	// outside Walk: regulated drivers may not allow reentrant operations.
+	if stoppedPath != "" {
+		tail := repos[len(repos)-1]
+		stoppedRepo := stoppedPath[len(root)+1:]
+		parentPath := path.Dir(tail)
+		for end := len(parentPath); end > 0; end = strings.LastIndexByte(parentPath[:end], '/') {
+			parent := parentPath[:end]
+			if parent == "." {
+				break
+			}
+			if parent == last || isPathDescendant(last, parent) {
+				break
+			}
+			if !isPathDescendant(stoppedRepo, parent) {
+				continue
+			}
+			component, _, _ := strings.Cut(stoppedRepo[len(parent)+1:], "/")
+			if component >= "_manifests" {
+				continue
+			}
+			_, statErr := reg.blobStore.driver.Stat(ctx, path.Join(root, parent, "_manifests"))
+			if statErr != nil {
+				var missing driver.PathNotFoundError
+				if errors.As(statErr, &missing) {
+					continue
+				}
+				return len(repos), statErr
+			}
+			found = insertRepository(repos, found, parent)
+		}
+	}
+
+	if stoppedPath != "" || found > len(repos) {
 		// There are potentially more repositories to list
-		return foundRepos, nil
+		return len(repos), nil
 	}
 
 	// We didn't fill the buffer, so that's the end of the list of repos
-	return foundRepos, io.EOF
+	return found, io.EOF
+}
+
+// insertRepository keeps a late parent before its descendants in the bounded page.
+func insertRepository(repos []string, found int, name string) int {
+	at := min(found, len(repos))
+	for at > 0 && isPathDescendant(repos[at-1], name) {
+		at--
+	}
+	if at < len(repos) {
+		end := min(found, len(repos)-1)
+		copy(repos[at+1:end+1], repos[at:end])
+		repos[at] = name
+	}
+	// One extra result is enough to know another page is needed.
+	return min(found+1, len(repos)+1)
+}
+
+func isPathDescendant(name, parent string) bool {
+	return len(name) > len(parent) && name[len(parent)] == '/' && strings.HasPrefix(name, parent)
 }
 
 // Enumerate applies ingester to each repository
@@ -153,7 +202,7 @@ func handleRepository(fileInfo driver.FileInfo, root, last string, fn func(repoP
 	_, file := path.Split(repo)
 	if file == "_manifests" {
 		repo = strings.TrimSuffix(repo, "/_manifests")
-		if repo != last {
+		if repo != last && !isPathDescendant(last, repo) {
 			if err := fn(repo); err != nil {
 				return err
 			}
