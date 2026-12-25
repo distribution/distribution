@@ -43,7 +43,7 @@ const (
 type azureDriverFactory struct{}
 
 func (factory *azureDriverFactory) Create(ctx context.Context, parameters map[string]any) (storagedriver.StorageDriver, error) {
-	params, err := NewParameters(parameters)
+	params, err := parseParameters(parameters)
 	if err != nil {
 		return nil, err
 	}
@@ -72,12 +72,12 @@ type Driver struct {
 
 // New constructs a new Driver from parameters
 func New(ctx context.Context, params *DriverParameters) (*Driver, error) {
-	azClient, err := newClient(params)
+	retryDelay, err := params.validateRetrySettings()
 	if err != nil {
 		return nil, err
 	}
 
-	retryDelay, err := time.ParseDuration(params.RetryDelay)
+	azClient, err := newClient(params)
 	if err != nil {
 		return nil, err
 	}
