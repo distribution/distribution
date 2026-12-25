@@ -26,7 +26,7 @@ import (
 // Only the origins selected by the operator may use internal addresses.
 type upstreamTransport struct {
 	origin     string
-	trusted    map[string]struct{} // proxy.trustedredirects
+	trusted    map[string]struct{} // proxy.trust.redirects
 	configured http.RoundTripper
 	lookupIP   func(context.Context, string, string) ([]netip.Addr, error)
 

@@ -644,22 +644,34 @@ func TestParseNegativeHealthCheckInterval(t *testing.T) {
 	}
 }
 
-func TestParseProxyTrustedRedirects(t *testing.T) {
-	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedredirects: [https://data.example]\n"
+func TestParseProxyTrust(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trust:\n    realms: [https://issuer.example]\n    redirects: [https://data.example]\n"
 	cfg, err := Parse(strings.NewReader(config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(cfg.Proxy.TrustedRedirects, []string{"https://data.example"}) {
-		t.Fatalf("unexpected trusted redirects: %v", cfg.Proxy.TrustedRedirects)
+	want := ProxyTrust{Realms: []string{"https://issuer.example"}, Redirects: []string{"https://data.example"}}
+	if !reflect.DeepEqual(cfg.Proxy.Trust, want) {
+		t.Fatalf("got %+v, want %+v", cfg.Proxy.Trust, want)
 	}
-	t.Setenv("REGISTRY_PROXY_TRUSTEDREDIRECTS", `["https://other.example"]`)
+	if field, realms := cfg.Proxy.TrustedRealmsConfig(); field != "proxy.trust.realms" || !reflect.DeepEqual(realms, want.Realms) {
+		t.Fatalf("unexpected realms config: %s %v", field, realms)
+	}
+
+	t.Setenv("REGISTRY_PROXY_TRUST_REDIRECTS", `["https://other.example"]`)
 	cfg, err = Parse(strings.NewReader(config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(cfg.Proxy.TrustedRedirects, []string{"https://other.example"}) {
-		t.Fatalf("unexpected trusted redirects after environment override: %v", cfg.Proxy.TrustedRedirects)
+	if !reflect.DeepEqual(cfg.Proxy.Trust.Redirects, []string{"https://other.example"}) {
+		t.Fatalf("unexpected trusted redirects after environment override: %v", cfg.Proxy.Trust.Redirects)
+	}
+}
+
+func TestProxyTrustRejectsDeprecatedRealmsAlongsideNew(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedrealms: [https://old.example]\n  trust:\n    realms: [https://new.example]\n"
+	if _, err := Parse(strings.NewReader(config)); err == nil || !strings.Contains(err.Error(), "proxy.trustedrealms is deprecated") {
+		t.Fatalf("got %v, want an error for combining both realm keys", err)
 	}
 }
 
@@ -672,5 +684,9 @@ func TestParseProxyTrustedRealms(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg.Proxy.TrustedRealms, []string{"https://other.example"}) {
 		t.Fatalf("unexpected trusted realms after environment override: %v", cfg.Proxy.TrustedRealms)
+	}
+	// The 3.1 key keeps working until it is removed.
+	if field, realms := cfg.Proxy.TrustedRealmsConfig(); field != "proxy.trustedrealms" || !reflect.DeepEqual(realms, []string{"https://other.example"}) {
+		t.Fatalf("unexpected realms config: %s %v", field, realms)
 	}
 }

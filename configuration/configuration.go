@@ -695,17 +695,38 @@ type Middleware struct {
 	Options Parameters `yaml:"options"`
 }
 
+// ProxyTrust lists the origins, besides proxy.remoteurl, a pull through cache trusts.
+type ProxyTrust struct {
+	// Realms are additional HTTPS origins trusted to issue upstream Bearer tokens.
+	Realms []string `yaml:"realms,omitempty"`
+
+	// Redirects are HTTPS origins the cache may follow upstream redirects to
+	// even when they resolve to non-public addresses.
+	Redirects []string `yaml:"redirects,omitempty"`
+}
+
+// TrustedRealmsConfig returns the configured Bearer realm origins and the config key
+// they were read from. proxy.trust.realms wins; the deprecated
+// proxy.trustedrealms is used only when it is unset.
+func (p Proxy) TrustedRealmsConfig() (field string, realms []string) {
+	if len(p.Trust.Realms) == 0 && len(p.TrustedRealms) > 0 {
+		return "proxy.trustedrealms", p.TrustedRealms
+	}
+	return "proxy.trust.realms", p.Trust.Realms
+}
+
 // Proxy configures the registry as a pull through cache
 type Proxy struct {
 	// RemoteURL is the URL of the remote registry
 	RemoteURL string `yaml:"remoteurl"`
 
-	// TrustedRealms are additional HTTPS origins trusted to issue upstream Bearer tokens.
-	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
+	// Trust lists the origins, besides RemoteURL, the cache trusts.
+	Trust ProxyTrust `yaml:"trust,omitempty"`
 
-	// TrustedRedirects are HTTPS origins the cache may follow upstream redirects
-	// to even when they resolve to non-public addresses.
-	TrustedRedirects []string `yaml:"trustedredirects,omitempty"`
+	// TrustedRealms is the 3.1 spelling of Trust.Realms.
+	//
+	// Deprecated: use Trust.Realms.
+	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
 
 	// RangePassthrough forwards GET Range requests to the remote registry on a
 	// cache miss without populating the blob cache. Defaults to false.

@@ -13,7 +13,17 @@ func (c *Configuration) Validate() error {
 	if err := c.Storage.validate(); err != nil {
 		return err
 	}
+	if err := c.Proxy.validate(); err != nil {
+		return err
+	}
 	return c.Auth.Validate()
+}
+
+func (p Proxy) validate() error {
+	if len(p.Trust.Realms) > 0 && len(p.TrustedRealms) > 0 {
+		return errors.New("proxy.trustedrealms is deprecated and cannot be combined with proxy.trust.realms")
+	}
+	return nil
 }
 
 func (t Tags) validate() error {
