@@ -2,14 +2,17 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/distribution/distribution/v3"
@@ -479,8 +482,9 @@ func TestGCRevokesCachedLayerLink(t *testing.T) {
 	serving := createRegistry(t, d, BlobDescriptorCacheProvider(cache))
 	gc := createRegistry(t, d)
 
-	// GC visits a before b. Only b's manifest references the shared layer,
-	// so GC drops a's link but keeps the data.
+	// Both repositories link the shared layer but only b's manifest references
+	// it, so a's link stays while the layer is in use. A layer linked only from
+	// a and referenced by no manifest loses both its link and its data.
 	a := makeRepository(t, serving, "repo-a")
 	b := makeRepository(t, serving, "repo-b")
 	layer := []byte("shared layer")
@@ -500,6 +504,12 @@ func TestGCRevokesCachedLayerLink(t *testing.T) {
 		if _, err := makeManifestService(t, repo).Put(ctx, m); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	stale := []byte("stale layer")
+	staleDgst := digest.FromBytes(stale)
+	if _, err := a.Blobs(ctx).Put(ctx, "application/octet-stream", stale); err != nil {
+		t.Fatal(err)
 	}
 
 	// An unlinked blob can only be evicted by the global sweep.
@@ -528,7 +538,7 @@ func TestGCRevokesCachedLayerLink(t *testing.T) {
 	if err := MarkAndSweep(ctx, d, gc, opts); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cachedA.Stat(ctx, dgst); err != nil {
+	if _, err := cachedA.Stat(ctx, staleDgst); err != nil {
 		t.Fatalf("missing cache entry after dry run: %v", err)
 	}
 
@@ -542,7 +552,7 @@ func TestGCRevokesCachedLayerLink(t *testing.T) {
 		t.Fatal("expected Redis failure to stop the sweep")
 	}
 	server.SetError("")
-	if _, err := makeRepository(t, gc, "repo-a").Blobs(ctx).Stat(ctx, dgst); err != nil {
+	if _, err := makeRepository(t, gc, "repo-a").Blobs(ctx).Stat(ctx, staleDgst); err != nil {
 		t.Fatalf("link lost on Redis failure: %v", err)
 	}
 
@@ -563,8 +573,11 @@ func TestGCRevokesCachedLayerLink(t *testing.T) {
 	if _, err := b.Blobs(ctx).Get(ctx, dgst); err != nil {
 		t.Fatalf("shared layer unavailable in repo-b: %v", err)
 	}
-	if _, err := a.Blobs(ctx).Get(ctx, dgst); !errors.Is(err, distribution.ErrBlobUnknown) {
-		t.Fatalf("expected repo-a to lose access to shared layer, got %v", err)
+	if _, err := a.Blobs(ctx).Get(ctx, dgst); err != nil {
+		t.Fatalf("shared layer still in use lost its link in repo-a: %v", err)
+	}
+	if _, err := a.Blobs(ctx).Stat(ctx, staleDgst); !errors.Is(err, distribution.ErrBlobUnknown) {
+		t.Fatalf("expected repo-a to lose access to stale layer, got %v", err)
 	}
 }
 
@@ -1346,5 +1359,480 @@ func TestGCInvalidReferences(t *testing.T) {
 	}
 	if _, err := repo.Blobs(ctx).Get(ctx, layer.Digest); err != nil {
 		t.Fatalf("valid reference after invalid references was lost: %v", err)
+	}
+}
+
+func TestTwoPassGarbageCollect(t *testing.T) {
+	ctx := dcontext.Background()
+	inmemoryDriver := inmemory.New()
+
+	registry := createRegistry(t, inmemoryDriver)
+	repo := makeRepository(t, registry, "twopass")
+
+	// Create and upload two images, delete one
+	image1 := uploadRandomSchema2Image(t, repo)
+	image2 := uploadRandomSchema2Image(t, repo)
+
+	manifestService := makeManifestService(t, repo)
+	err := manifestService.Delete(ctx, image2.manifestDigest)
+	if err != nil {
+		t.Fatalf("Failed to delete manifest: %v", err)
+	}
+
+	before := allBlobs(t, registry)
+
+	// Create temp checkpoint dir
+	checkpointDir := t.TempDir()
+
+	// Phase 1: Mark-only phase
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		MarkOnly:      true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("Failed mark-only phase: %v", err)
+	}
+
+	// Verify checkpoint file was created (on filesystem, not in inmemory driver)
+	checkpointPath := checkpointDir + "/candidates.json"
+	if _, err := os.Stat(checkpointPath); err != nil {
+		t.Fatalf("Checkpoint file not created: %v", err)
+	}
+
+	// Verify no blobs deleted yet
+	afterMark := allBlobs(t, registry)
+	if len(before) != len(afterMark) {
+		t.Fatalf("Mark-only phase deleted blobs: %d != %d", len(before), len(afterMark))
+	}
+
+	// Phase 2: Sweep phase
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		SweepOnly:     true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("Failed sweep phase: %v", err)
+	}
+
+	// Verify checkpoint file was automatically deleted after successful sweep
+	if _, err := os.Stat(checkpointPath); !os.IsNotExist(err) {
+		t.Fatalf("Checkpoint file should be deleted after sweep: %v", err)
+	}
+
+	// Verify image2 layers were deleted but image1 layers remain
+	afterSweep := allBlobs(t, registry)
+	if len(afterSweep) >= len(before) {
+		t.Fatalf("Sweep phase did not delete blobs: %d >= %d", len(afterSweep), len(before))
+	}
+
+	// Verify image1 is still intact
+	if _, ok := afterSweep[image1.manifestDigest]; !ok {
+		t.Fatal("Image1 manifest was deleted")
+	}
+	for layer := range image1.layers {
+		if _, ok := afterSweep[layer]; !ok {
+			t.Fatalf("Image1 layer missing: %v", layer)
+		}
+	}
+
+	// Verify image2 layers were deleted
+	for layer := range image2.layers {
+		if _, ok := afterSweep[layer]; ok {
+			t.Fatalf("Image2 layer still exists: %v", layer)
+		}
+	}
+}
+
+func TestTwoPassWithNewReferences(t *testing.T) {
+	ctx := dcontext.Background()
+	inmemoryDriver := inmemory.New()
+
+	registry := createRegistry(t, inmemoryDriver)
+	repo := makeRepository(t, registry, "twopass_newrefs")
+
+	// Upload initial image and delete it (should be GC candidate)
+	image1 := uploadRandomSchema2Image(t, repo)
+	manifestService := makeManifestService(t, repo)
+	err := manifestService.Delete(ctx, image1.manifestDigest)
+	if err != nil {
+		t.Fatalf("Failed to delete manifest: %v", err)
+	}
+
+	checkpointDir := t.TempDir()
+
+	// Phase 1: Mark-only phase (image1 is candidate for deletion)
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		MarkOnly:      true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("Failed mark-only phase: %v", err)
+	}
+
+	// Simulate new push AFTER mark phase: upload new image with fresh layers
+	// (we can't reuse image1.layers because the ReadSeeker has been consumed)
+	newLayers, err := testutil.CreateRandomLayers(2)
+	if err != nil {
+		t.Fatalf("Failed to create layers: %v", err)
+	}
+
+	// Track one of the new layers to verify it's protected
+	newLayerDigest := getAnyKey(newLayers)
+
+	err = testutil.UploadBlobs(repo, newLayers)
+	if err != nil {
+		t.Fatalf("Failed to upload new image: %v", err)
+	}
+
+	newManifest, err := testutil.MakeSchema2Manifest(repo, getKeys(newLayers))
+	if err != nil {
+		t.Fatalf("Failed to make manifest: %v", err)
+	}
+
+	newManifestDigest, err := manifestService.Put(ctx, newManifest)
+	if err != nil {
+		t.Fatalf("Failed to put manifest: %v", err)
+	}
+
+	// Phase 2: Sweep phase (should re-mark and protect the new image)
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		SweepOnly:     true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("Failed sweep phase: %v", err)
+	}
+
+	// Verify checkpoint file was automatically deleted after successful sweep
+	checkpointPath := checkpointDir + "/candidates.json"
+	if _, err := os.Stat(checkpointPath); !os.IsNotExist(err) {
+		t.Fatalf("Checkpoint file should be deleted after sweep: %v", err)
+	}
+
+	// Verify new image and its layers were NOT deleted (protected by re-mark)
+	afterSweep := allBlobs(t, registry)
+	if _, ok := afterSweep[newManifestDigest]; !ok {
+		t.Fatalf("New manifest was deleted: %v", newManifestDigest)
+	}
+	if _, ok := afterSweep[newLayerDigest]; !ok {
+		t.Fatalf("New layer was deleted despite being pushed between mark and sweep: %v", newLayerDigest)
+	}
+}
+
+func TestGarbageCollectConcurrency(t *testing.T) {
+	ctx := dcontext.Background()
+	inmemoryDriver := inmemory.New()
+
+	registry := createRegistry(t, inmemoryDriver)
+
+	// Create multiple repositories with images
+	for i := 0; i < 10; i++ {
+		repoName := "concurrent_" + string(rune('a'+i))
+		repo := makeRepository(t, registry, repoName)
+		uploadRandomSchema2Image(t, repo)
+		image := uploadRandomSchema2Image(t, repo)
+
+		// Delete one image per repo
+		manifestService := makeManifestService(t, repo)
+		err := manifestService.Delete(ctx, image.manifestDigest)
+		if err != nil {
+			t.Fatalf("Failed to delete manifest: %v", err)
+		}
+	}
+
+	beforeSerial := allBlobs(t, registry)
+
+	// Run GC with 1 worker (serial)
+	err := MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:         false,
+		MaxConcurrency: 1,
+		Quiet:          true,
+	})
+	if err != nil {
+		t.Fatalf("Failed serial GC: %v", err)
+	}
+
+	afterSerial := allBlobs(t, registry)
+
+	// Reset registry state
+	inmemoryDriver = inmemory.New()
+	registry = createRegistry(t, inmemoryDriver)
+
+	// Recreate same data
+	for i := 0; i < 10; i++ {
+		repoName := "concurrent_" + string(rune('a'+i))
+		repo := makeRepository(t, registry, repoName)
+		uploadRandomSchema2Image(t, repo)
+		image := uploadRandomSchema2Image(t, repo)
+
+		manifestService := makeManifestService(t, repo)
+		err := manifestService.Delete(ctx, image.manifestDigest)
+		if err != nil {
+			t.Fatalf("Failed to delete manifest: %v", err)
+		}
+	}
+
+	beforeParallel := allBlobs(t, registry)
+
+	// Run GC with 8 workers (parallel)
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:         false,
+		MaxConcurrency: 8,
+		Quiet:          true,
+	})
+	if err != nil {
+		t.Fatalf("Failed parallel GC: %v", err)
+	}
+
+	afterParallel := allBlobs(t, registry)
+
+	// Verify same blobs were deleted in both modes
+	if len(beforeSerial) != len(beforeParallel) {
+		t.Fatalf("Initial state differs: %d != %d", len(beforeSerial), len(beforeParallel))
+	}
+
+	if len(afterSerial) != len(afterParallel) {
+		t.Fatalf("Results differ between serial and parallel: %d != %d", len(afterSerial), len(afterParallel))
+	}
+}
+
+func TestDistributedLock(t *testing.T) {
+	ctx := dcontext.Background()
+	inmemoryDriver := inmemory.New()
+
+	registry := createRegistry(t, inmemoryDriver)
+	repo := makeRepository(t, registry, "locktest")
+	uploadRandomSchema2Image(t, repo)
+
+	checkpointDir := t.TempDir()
+
+	// Start first GC with mark-only (acquires lock)
+	err := MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		MarkOnly:      true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("First GC failed: %v", err)
+	}
+
+	// Lock should be released after mark-only completes
+	// Try to run second GC immediately (should succeed)
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		MarkOnly:      true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("Second GC failed (lock should be released): %v", err)
+	}
+}
+
+func TestCheckpointExpiration(t *testing.T) {
+	ctx := dcontext.Background()
+	inmemoryDriver := inmemory.New()
+
+	registry := createRegistry(t, inmemoryDriver)
+	repo := makeRepository(t, registry, "expiration")
+
+	// Upload and delete an image
+	image := uploadRandomSchema2Image(t, repo)
+	manifestService := makeManifestService(t, repo)
+	err := manifestService.Delete(ctx, image.manifestDigest)
+	if err != nil {
+		t.Fatalf("Failed to delete manifest: %v", err)
+	}
+
+	checkpointDir := t.TempDir()
+
+	// Run mark-only to create checkpoint
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		MarkOnly:      true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatalf("Mark phase failed: %v", err)
+	}
+
+	// Manually modify checkpoint timestamp to be 8 days old (expired)
+	checkpointPath := checkpointDir + "/candidates.json"
+	data, err := os.ReadFile(checkpointPath)
+	if err != nil {
+		t.Fatalf("Failed to read checkpoint: %v", err)
+	}
+
+	// Unmarshal, modify timestamp, and marshal back
+	var checkpoint CheckpointState
+	if err := json.Unmarshal(data, &checkpoint); err != nil {
+		t.Fatalf("Failed to unmarshal checkpoint: %v", err)
+	}
+
+	// Set timestamp to 8 days ago (expired)
+	checkpoint.Timestamp = time.Now().Add(-8 * 24 * time.Hour)
+
+	// Write modified checkpoint back
+	modifiedData, err := json.MarshalIndent(checkpoint, "", "  ")
+	if err != nil {
+		t.Fatalf("Failed to marshal checkpoint: %v", err)
+	}
+
+	err = os.WriteFile(checkpointPath, modifiedData, 0644)
+	if err != nil {
+		t.Fatalf("Failed to write modified checkpoint: %v", err)
+	}
+
+	// Try to run sweep with expired checkpoint (should fail)
+	err = MarkAndSweep(ctx, inmemoryDriver, registry, GCOpts{
+		DryRun:        false,
+		CheckpointDir: checkpointDir,
+		SweepOnly:     true,
+		Quiet:         true,
+	})
+	if err == nil {
+		t.Fatal("Sweep phase should have failed with expired checkpoint")
+	}
+	if !strings.Contains(err.Error(), "checkpoint is too old") && !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("Expected expiration error, got: %v", err)
+	}
+}
+
+// gcSlowBlobDriver delays blob reads to widen the window between a worker
+// marking a shared manifest and marking that manifest's references.
+type gcSlowBlobDriver struct {
+	driver.StorageDriver
+	delay time.Duration
+}
+
+func (d *gcSlowBlobDriver) Reader(ctx context.Context, p string, offset int64) (io.ReadCloser, error) {
+	if strings.Contains(p, "/blobs/") && strings.HasSuffix(p, "/data") {
+		time.Sleep(d.delay)
+	}
+	return d.StorageDriver.Reader(ctx, p, offset)
+}
+
+// A worker that finds a shared manifest already marked by another worker must
+// not drop layer links its own repository still needs. With RemoveUntagged the
+// child manifest is reachable only through the tagged index, so a worker can
+// skip it while another worker is still marking its layers.
+func TestGCConcurrentSharedIndexKeepsLayerLinks(t *testing.T) {
+	ctx := dcontext.Background()
+	base := inmemory.New()
+	registry := createRegistry(t, base)
+
+	layers := [][]byte{[]byte("shared layer one"), []byte("shared layer two")}
+	var layerDigests []digest.Digest
+	for _, l := range layers {
+		layerDigests = append(layerDigests, digest.FromBytes(l))
+	}
+
+	const repos = 8
+	var names []string
+	for i := range repos {
+		name := fmt.Sprintf("shared/repo%d", i)
+		names = append(names, name)
+		repo := makeRepository(t, registry, name)
+		for _, l := range layers {
+			if _, err := repo.Blobs(ctx).Put(ctx, "application/octet-stream", l); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m, err := testutil.MakeOCIManifest(repo, layerDigests)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifests := makeManifestService(t, repo)
+		mDgst, err := manifests.Put(ctx, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		index, err := testutil.MakeManifestList(registry.BlobStatter(), []digest.Digest{mDgst})
+		if err != nil {
+			t.Fatal(err)
+		}
+		iDgst, err := manifests.Put(ctx, index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.Tags(ctx).Tag(ctx, "latest", v1.Descriptor{Digest: iDgst}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	slow := &gcSlowBlobDriver{StorageDriver: base, delay: 5 * time.Millisecond}
+	gcRegistry := createRegistry(t, slow)
+	if err := MarkAndSweep(ctx, slow, gcRegistry, GCOpts{Quiet: true, RemoveUntagged: true, MaxConcurrency: repos}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range names {
+		repo := makeRepository(t, registry, name)
+		for _, dgst := range layerDigests {
+			if _, err := repo.Blobs(ctx).Stat(ctx, dgst); err != nil {
+				t.Errorf("%s lost link to layer %s: %v", name, dgst, err)
+			}
+		}
+	}
+}
+
+// gcTagReadErrorDriver fails reads of tag links a set number of times.
+type gcTagReadErrorDriver struct {
+	driver.StorageDriver
+	failures atomic.Int64
+}
+
+func (d *gcTagReadErrorDriver) GetContent(ctx context.Context, p string) ([]byte, error) {
+	if strings.Contains(p, "/_manifests/tags/") && strings.HasSuffix(p, "/current/link") && d.failures.Add(-1) >= 0 {
+		return nil, errors.New("transient storage error")
+	}
+	return d.StorageDriver.GetContent(ctx, p)
+}
+
+// A tag that cannot be read must not make its manifest look untagged.
+func TestGCTagReadErrors(t *testing.T) {
+	attempts, backoff := tagLookupAttempts, tagLookupBackoff
+	tagLookupBackoff = time.Millisecond
+	t.Cleanup(func() { tagLookupAttempts, tagLookupBackoff = attempts, backoff })
+
+	for _, tc := range []struct {
+		name     string
+		failures int64
+		wantErr  bool
+	}{
+		{"transient error is retried", int64(tagLookupAttempts - 1), false},
+		{"persistent error stops GC", 1000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := dcontext.Background()
+			d := &gcTagReadErrorDriver{StorageDriver: inmemory.New()}
+			registry := createRegistry(t, d)
+			repo := makeRepository(t, registry, "tagged")
+			im := uploadRandomSchema2Image(t, repo)
+			if err := repo.Tags(ctx).Tag(ctx, "latest", v1.Descriptor{Digest: im.manifestDigest}); err != nil {
+				t.Fatal(err)
+			}
+
+			d.failures.Store(tc.failures)
+			err := MarkAndSweep(ctx, d, registry, GCOpts{RemoveUntagged: true, Quiet: true})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("MarkAndSweep error = %v, wantErr %v", err, tc.wantErr)
+			}
+
+			d.failures.Store(0)
+			if _, err := makeManifestService(t, repo).Get(ctx, im.manifestDigest); err != nil {
+				t.Fatalf("tagged manifest was deleted: %v", err)
+			}
+		})
 	}
 }
