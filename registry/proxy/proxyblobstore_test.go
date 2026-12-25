@@ -20,6 +20,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
+	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/distribution/reference"
@@ -116,10 +117,11 @@ func (sbs statsBlobStore) Delete(ctx context.Context, dgst digest.Digest) error 
 }
 
 type testEnv struct {
-	numUnique int
-	inRemote  []v1.Descriptor
-	store     proxyBlobStore
-	ctx       context.Context
+	numUnique   int
+	inRemote    []v1.Descriptor
+	store       proxyBlobStore
+	localDriver driver.StorageDriver
+	ctx         context.Context
 }
 
 func (te *testEnv) LocalStats() *map[string]int {
@@ -206,8 +208,9 @@ func makeTestEnv(t *testing.T, name string) *testEnv {
 	}
 
 	te := &testEnv{
-		store: proxyBlobStore,
-		ctx:   ctx,
+		store:       proxyBlobStore,
+		localDriver: localDriver,
+		ctx:         ctx,
 	}
 	return te
 }
@@ -958,5 +961,33 @@ func TestProxyStoreServeUsesWrite(t *testing.T) {
 	}
 	if w.Body.Len() != 10 {
 		t.Errorf("body length = %d, want 10", w.Body.Len())
+	}
+}
+
+func TestProxyStoreMissingLocalBlobFallback(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 32, 1)
+	dgst := te.inRemote[0].Digest
+
+	cold := httptest.NewRecorder()
+	if err := te.store.ServeBlob(te.ctx, cold, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate underlying blob data disappearing while descriptor cache stays warm.
+	if err := storage.NewVacuum(te.ctx, te.localDriver).RemoveBlob(dgst.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	proxyMetrics = &proxyMetricsCollector{}
+	warm := httptest.NewRecorder()
+	if err := te.store.ServeBlob(te.ctx, warm, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
+		t.Fatal(err)
+	}
+	if warm.Code != http.StatusOK || !bytes.Equal(warm.Body.Bytes(), cold.Body.Bytes()) {
+		t.Fatalf("fallback response status=%d len=%d, want 200 len=%d", warm.Code, warm.Body.Len(), cold.Body.Len())
+	}
+	if proxyMetrics.blobMetrics.Hits != 0 || proxyMetrics.blobMetrics.Misses != 1 {
+		t.Fatalf("unexpected fallback metrics: %+v", proxyMetrics.blobMetrics)
 	}
 }

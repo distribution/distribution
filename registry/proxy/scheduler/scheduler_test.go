@@ -2,12 +2,16 @@ package scheduler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/opencontainers/go-digest"
 
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
@@ -232,4 +236,71 @@ func TestDoubleStart(t *testing.T) {
 	if err == nil {
 		t.Fatal("Scheduler started twice without error")
 	}
+}
+
+func TestOnLastBlobExpire(t *testing.T) {
+	mustRef := func(s string) reference.Canonical {
+		r, _ := reference.Parse(s)
+		return r.(reference.Canonical)
+	}
+	const dgst = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	refA, refB := mustRef("repo-a@sha256:"+dgst), mustRef("repo-b@sha256:"+dgst)
+
+	synctest.Test(t, func(t *testing.T) {
+		fs := inmemory.New()
+		var expired, purged atomic.Int32
+		s := New(dcontext.Background(), fs, "/ttl")
+		s.OnBlobExpire(func(reference.Reference) error { expired.Add(1); return nil })
+		s.OnLastBlobExpire(func(digest.Digest) error { purged.Add(1); return nil })
+		if err := s.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_ = s.AddBlob(refA, 10*time.Second)
+		_ = s.AddBlob(refA, 10*time.Second) // refresh must not double-count
+		_ = s.AddBlob(refB, 25*time.Second)
+
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if expired.Load() != 1 || purged.Load() != 0 {
+			t.Fatalf("after first expiry: expired=%d purged=%d, want 1, 0", expired.Load(), purged.Load())
+		}
+
+		// Restart must preserve remaining refcount for refB and purge once refB expires.
+		if err := s.Stop(); err != nil {
+			t.Fatal(err)
+		}
+		s2 := New(dcontext.Background(), fs, "/ttl")
+		s2.OnBlobExpire(func(reference.Reference) error { expired.Add(1); return nil })
+		s2.OnLastBlobExpire(func(digest.Digest) error { purged.Add(1); return nil })
+		if err := s2.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer s2.Stop()
+
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if expired.Load() != 2 || purged.Load() != 1 {
+			t.Fatalf("after second expiry: expired=%d purged=%d, want 2, 1", expired.Load(), purged.Load())
+		}
+	})
+
+	t.Run("skips purge on OnBlobExpire error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var purged atomic.Int32
+			s := New(dcontext.Background(), inmemory.New(), "/ttl")
+			s.OnBlobExpire(func(reference.Reference) error { return errors.New("fail") })
+			s.OnLastBlobExpire(func(digest.Digest) error { purged.Add(1); return nil })
+			if err := s.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop()
+
+			_ = s.AddBlob(refA, 5*time.Second)
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			if purged.Load() != 0 {
+				t.Fatalf("purged = %d, want 0", purged.Load())
+			}
+		})
+	})
 }
