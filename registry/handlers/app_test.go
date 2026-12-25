@@ -279,6 +279,68 @@ func TestNewApp(t *testing.T) {
 	}
 }
 
+// TestNewAppMaintenanceFromEnv covers maintenance sections that were created by
+// environment variables, which the configuration parser stores as
+// map[string]any instead of the map[any]any decoded from yaml.
+func TestNewAppMaintenanceFromEnv(t *testing.T) {
+	ctx := dcontext.Background()
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": nil,
+			"maintenance": configuration.Parameters{
+				"uploadpurging": map[string]any{
+					"enabled": false,
+				},
+				"readonly": map[string]any{
+					"enabled": true,
+				},
+			},
+		},
+	}
+
+	app := NewApp(ctx, &config)
+	defer app.Shutdown()
+
+	select {
+	case <-app.purgerDone:
+		// upload purging is disabled, so no purger goroutine was started
+	default:
+		t.Fatal("expected upload purging to be disabled")
+	}
+	if !app.readOnly {
+		t.Fatal("expected registry to be in read-only mode")
+	}
+}
+
+// TestNewAppUploadPurgingPartialConfig checks that an uploadpurging section
+// which sets only some keys, such as one created by a single environment
+// variable, keeps the defaults for the others.
+func TestNewAppUploadPurgingPartialConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		uploadPurging any
+	}{
+		{"env", map[string]any{"age": "111168h"}},
+		{"yaml", map[any]any{"dryrun": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := NewApp(t.Context(), &configuration.Configuration{
+				Storage: configuration.Storage{
+					"inmemory":    nil,
+					"maintenance": configuration.Parameters{"uploadpurging": tc.uploadPurging},
+				},
+			})
+			defer app.Shutdown()
+
+			select {
+			case <-app.purgerDone:
+				t.Fatal("expected upload purging to be running")
+			default:
+			}
+		})
+	}
+}
+
 type testAppCloser struct {
 	distribution.Namespace
 	auth.AccessController

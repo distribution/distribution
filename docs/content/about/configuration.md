@@ -534,16 +534,16 @@ functions available.
 
 Upload purging is a background process that periodically removes orphaned files
 from the upload directories of the registry. Upload purging is enabled by
-default. To configure upload directory purging, the following parameters must
-be set.
+default. To configure upload directory purging, set any of the following
+parameters. Parameters that are not set keep their default values.
 
 
 | Parameter  | Required | Description                                                                                        |
 |------------|----------|----------------------------------------------------------------------------------------------------|
-| `enabled`  | yes      | Set to `true` to enable upload purging. Defaults to `true`.                                        |
-| `age`      | yes      | Upload directories which are older than this age will be deleted.Defaults to `168h` (1 week).      |
-| `interval` | yes      | The interval between upload directory purging. Defaults to `24h`.                                  |
-| `dryrun`   | yes      | Set `dryrun` to `true` to obtain a summary of what directories will be deleted. Defaults to `false`.|
+| `enabled`  | no       | Set to `true` to enable upload purging. Defaults to `true`.                                        |
+| `age`      | no       | Upload directories which are older than this age will be deleted.Defaults to `168h` (1 week).      |
+| `interval` | no       | The interval between upload directory purging. Defaults to `24h`.                                  |
+| `dryrun`   | no       | Set `dryrun` to `true` to obtain a summary of what directories will be deleted. Defaults to `false`.|
 
 > **Note**: `age` and `interval` are strings containing a number with optional
 fraction and a unit suffix. Some examples: `45m`, `2h10m`, `168h`.
