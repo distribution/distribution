@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/distribution/reference"
+	"github.com/opencontainers/go-digest"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
@@ -110,20 +111,12 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 				return err
 			}
 
-			blobs := repo.Blobs(ctx)
-
 			// Clear the repository reference and descriptor caches
-			err = blobs.Delete(ctx, r.Digest())
-			if err != nil {
-				return err
-			}
+			return repo.Blobs(ctx).Delete(ctx, r.Digest())
+		})
 
-			err = v.RemoveBlob(r.Digest().String())
-			if err != nil {
-				return err
-			}
-
-			return nil
+		s.OnLastBlobExpire(func(dgst digest.Digest) error {
+			return v.RemoveBlob(dgst.String())
 		})
 
 		s.OnManifestExpire(func(ref reference.Reference) error {
