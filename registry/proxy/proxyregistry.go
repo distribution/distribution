@@ -46,11 +46,12 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 }
 
 func newRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy, tr http.RoundTripper) (distribution.Namespace, error) {
-	origins, err := challenge.TrustedRealmOrigins(config.RemoteURL, config.TrustedRealms)
+	realmsField, realms := config.TrustedRealmsConfig()
+	origins, err := challenge.TrustedOrigins(realmsField, config.RemoteURL, realms)
 	if err != nil {
 		return nil, err
 	}
-	redirectOrigins, err := challenge.TrustedRedirectOrigins(config.RemoteURL, config.TrustedRedirects)
+	redirectOrigins, err := challenge.TrustedOrigins("proxy.trust.redirects", config.RemoteURL, config.Trust.Redirects)
 	if err != nil {
 		return nil, err
 	}

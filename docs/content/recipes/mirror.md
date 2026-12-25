@@ -117,7 +117,8 @@ origin on the cache.
 ```yaml
 proxy:
   remoteurl: https://registry.example.com
-  trustedrealms: ["https://auth.example.com"]
+  trust:
+    realms: ["https://auth.example.com"]
 ```
 
 Clients can pull explicitly through this cache, for example with

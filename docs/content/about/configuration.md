@@ -1342,18 +1342,19 @@ the upstream, including for anonymous pulls. Docker Hub's `registry-1.docker.io`
 also trusts `auth.docker.io` on HTTPS port 443.
 
 If the upstream advertises a separate token service, list its exact HTTPS origin
-in `trustedrealms`. Each listed origin may receive the upstream credentials.
+in `trust.realms`. Each listed origin may receive the upstream credentials.
 For example, a token endpoint at `https://auth.example.com/token` uses this configuration.
 
 ```yaml
 proxy:
   remoteurl: https://registry.example.com
-  trustedrealms: ["https://auth.example.com"]
+  trust:
+    realms: ["https://auth.example.com"]
 ```
 
 Entries accept an optional port and trailing slash. Wildcards, user information,
 paths, queries, and fragments are invalid. To replace the entire list from the
-environment, set `REGISTRY_PROXY_TRUSTEDREALMS='["https://auth.example.com"]'`.
+environment, set `REGISTRY_PROXY_TRUST_REALMS='["https://auth.example.com"]'`.
 Token requests may follow redirects only within the initial token service's origin.
 
 The registry at `remoteurl` may use a private address. When it redirects a pull
@@ -1364,7 +1365,7 @@ to the numeric destination IP and port, including port 80 for plain HTTP.
 
 Some registries serve blobs from a separate data endpoint that also resolves to
 a private address, such as Azure Container Registry over Private Link. List the
-exact HTTPS origins of those endpoints in `trustedredirects` to let the cache
+exact HTTPS origins of those endpoints in `trust.redirects` to let the cache
 follow redirects to them through the same transport it uses for `remoteurl`.
 Each redirect hop is checked separately, and every other origin keeps the
 public-address restriction. This setting doesn't change which hosts receive
@@ -1373,18 +1374,23 @@ upstream credentials or how TLS certificates are verified.
 ```yaml
 proxy:
   remoteurl: https://example.azurecr.io
-  trustedredirects: ["https://example.eastus.data.azurecr.io"]
+  trust:
+    redirects: ["https://example.eastus.data.azurecr.io"]
 ```
 
-Entries follow the same rules as `trustedrealms`. To replace the entire list
+Entries follow the same rules as `trust.realms`. To replace the entire list
 from the environment, set
-`REGISTRY_PROXY_TRUSTEDREDIRECTS='["https://example.eastus.data.azurecr.io"]'`.
+`REGISTRY_PROXY_TRUST_REDIRECTS='["https://example.eastus.data.azurecr.io"]'`.
+
+`trust.realms` replaces `trustedrealms` from 3.1. The old key is still read
+when `trust.realms` is unset, but setting both is a configuration error.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `remoteurl`| yes     | The URL of the upstream registry.                     |
-| `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
-| `trustedredirects` | no | HTTPS origins the cache may follow upstream redirects to even when they resolve to non-public addresses. Defaults to an empty list. |
+| `trust.realms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
+| `trust.redirects` | no | HTTPS origins the cache may follow upstream redirects to even when they resolve to non-public addresses. Defaults to an empty list. |
+| `trustedrealms` | no | Deprecated, use `trust.realms`. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `cachewritetimeout` | no | Maximum time to download, verify and commit a blob to the cache. Defaults to `5m`. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |

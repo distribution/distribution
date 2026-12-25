@@ -166,7 +166,7 @@ func TestFilteringManager(t *testing.T) {
 
 func TestTrustedRedirectOrigins(t *testing.T) {
 	const remote = "https://example.azurecr.io"
-	got, err := TrustedRedirectOrigins(remote, []string{"https://Example.EastUS.data.azurecr.io:443/", "https://data.internal:8443"})
+	got, err := TrustedOrigins("proxy.trust.redirects", remote, []string{"https://Example.EastUS.data.azurecr.io:443/", "https://data.internal:8443"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,10 +174,10 @@ func TestTrustedRedirectOrigins(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	if _, err := TrustedRedirectOrigins(remote, []string{"https://data.internal", "http://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trustedredirects[1]") {
+	if _, err := TrustedOrigins("proxy.trust.redirects", remote, []string{"https://data.internal", "http://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trust.redirects[1]") {
 		t.Fatalf("got %v, want error for entry 1", err)
 	}
-	if _, err := TrustedRedirectOrigins("http://registry.internal", []string{"https://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trustedredirects requires") {
+	if _, err := TrustedOrigins("proxy.trust.redirects", "http://registry.internal", []string{"https://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trust.redirects requires") {
 		t.Fatalf("got %v, want an HTTPS remoteurl error", err)
 	}
 }
@@ -188,7 +188,7 @@ func TestTrustedRealmOrigins(t *testing.T) {
 		"https://AUTH.example:443/", "https://auth.example", "https://my_registry:5443",
 		"https://ab--cd.internal", "https://bücher.example", "https://[0:0:0:0:0:0:0:1]",
 	}
-	got, err := TrustedRealmOrigins(remote, realms)
+	got, err := TrustedOrigins("proxy.trust.realms", remote, realms)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestTrustedRealmOrigins(t *testing.T) {
 		"https://auth.example?", "https://auth.example?q", "https://auth.example#", "https://auth.example#f",
 	} {
 		realms = []string{"https://valid.example", raw}
-		if _, err := TrustedRealmOrigins(remote, realms); err == nil || !strings.Contains(err.Error(), "proxy.trustedrealms[1]") {
+		if _, err := TrustedOrigins("proxy.trust.realms", remote, realms); err == nil || !strings.Contains(err.Error(), "proxy.trust.realms[1]") {
 			t.Errorf("origin %q: got %v, want error for entry 1", raw, err)
 		}
 	}

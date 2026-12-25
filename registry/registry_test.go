@@ -169,12 +169,12 @@ func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
 	}{
 		{"missing upstream", "", "https://issuer.example", "proxy.remoteurl"},
 		{"HTTP upstream", "http://registry.example", "https://issuer.example", "proxy.remoteurl"},
-		{"invalid realm", "https://registry.example", "https://issuer.example?secret", "proxy.trustedrealms[0]"},
+		{"invalid realm", "https://registry.example", "https://issuer.example?secret", "proxy.trust.realms[0]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &configuration.Configuration{
 				Storage: configuration.Storage{"inmemory": {}},
-				Proxy:   configuration.Proxy{RemoteURL: tc.remote, TrustedRealms: []string{tc.realm}},
+				Proxy:   configuration.Proxy{RemoteURL: tc.remote, Trust: configuration.ProxyTrust{Realms: []string{tc.realm}}},
 			}
 			_, err := NewRegistry(t.Context(), cfg)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || strings.Contains(err.Error(), "secret") {
