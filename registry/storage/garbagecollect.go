@@ -116,6 +116,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			}
 		}
 
+		traversedManifests := make(map[digest.Digest]struct{})
 		markManifest := func(dgst digest.Digest) error {
 			if opts.RemoveUntagged {
 				// fetch all tags where this manifest is the latest one
@@ -147,15 +148,13 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			}
 			markSet[dgst] = struct{}{}
 
-			return markManifestReferences(dgst, manifestService, manifestSet, ctx, func(d digest.Digest) bool {
-				_, marked := markSet[d]
-				if !marked {
+			return markManifestReferences(dgst, manifestService, manifestSet, traversedManifests, ctx, func(d digest.Digest) {
+				if _, marked := markSet[d]; !marked {
 					markSet[d] = struct{}{}
 					if !opts.Quiet {
 						emit("%s: marking blob %s", repoName, d)
 					}
 				}
-				return marked
 			})
 		}
 		for _, dgst := range manifests {
@@ -273,7 +272,12 @@ func unmarkReferencedManifest(manifestArr []ManifestDel, markSet map[digest.Dige
 }
 
 // markManifestReferences marks the manifest references
-func markManifestReferences(dgst digest.Digest, manifestService distribution.ManifestService, manifestSet map[digest.Digest]struct{}, ctx context.Context, ingester func(digest.Digest) bool) error {
+func markManifestReferences(dgst digest.Digest, manifestService distribution.ManifestService, manifestSet map[digest.Digest]struct{}, traversedManifests map[digest.Digest]struct{}, ctx context.Context, ingester func(digest.Digest)) error {
+	if _, traversed := traversedManifests[dgst]; traversed {
+		return nil
+	}
+	traversedManifests[dgst] = struct{}{}
+
 	manifest, err := manifestService.Get(ctx, dgst)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve manifest for digest %v: %v", dgst, err)
@@ -281,9 +285,10 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 
 	descriptors := manifest.References()
 	for _, descriptor := range descriptors {
+		ingester(descriptor.Digest)
 
-		// do not visit references if already marked
-		if ingester(descriptor.Digest) {
+		// Do not re-traverse manifests already expanded in this repository.
+		if _, traversed := traversedManifests[descriptor.Digest]; traversed {
 			continue
 		}
 
@@ -294,7 +299,7 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 			isManifest, _ = manifestService.Exists(ctx, descriptor.Digest)
 		}
 		if isManifest {
-			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, ctx, ingester)
+			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, traversedManifests, ctx, ingester)
 			if err != nil {
 				return err
 			}
