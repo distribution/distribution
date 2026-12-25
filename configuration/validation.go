@@ -29,7 +29,7 @@ func (c *Configuration) Validate() error {
 	return c.Auth.Validate()
 }
 
-// Validate checks the mirror eviction and TLS settings.
+// Validate checks the mirror eviction, trust and TLS settings.
 func (p Proxy) Validate() error {
 	limit := p.EvictionPolicy.LRU.MaxSize
 	if limit < 0 {
@@ -40,6 +40,9 @@ func (p Proxy) Validate() error {
 	}
 	if limit > 0 && p.RemoteURL == "" {
 		return errors.New("proxy.evictionpolicy.lru.maxsize requires proxy.remoteurl")
+	}
+	if len(p.Trust.Realms) > 0 && len(p.TrustedRealms) > 0 {
+		return errors.New("proxy.trustedrealms is deprecated and cannot be combined with proxy.trust.realms")
 	}
 
 	hasCert, hasKey := p.TLS.Certificate != "", p.TLS.Key != ""

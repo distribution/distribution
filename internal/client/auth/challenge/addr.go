@@ -115,18 +115,10 @@ func HTTPSOrigin(u *url.URL) string {
 	return originWithHost(u, host)
 }
 
-// TrustedRealmOrigins validates and normalizes the additional Bearer token origins.
-func TrustedRealmOrigins(remoteURL string, realms []string) (map[string]struct{}, error) {
-	return trustedHTTPSOrigins("proxy.trustedrealms", remoteURL, realms)
-}
-
-// TrustedRedirectOrigins validates and normalizes the HTTPS origins a pull-through
-// cache may follow redirects to even when they resolve to non-public addresses.
-func TrustedRedirectOrigins(remoteURL string, redirects []string) (map[string]struct{}, error) {
-	return trustedHTTPSOrigins("proxy.trustedredirects", remoteURL, redirects)
-}
-
-func trustedHTTPSOrigins(field, remoteURL string, entries []string) (map[string]struct{}, error) {
+// TrustedOrigins validates and normalizes a list of exact HTTPS origins a
+// pull-through cache trusts besides remoteURL, such as proxy.trust.realms or
+// proxy.trust.redirects. field names the config key in errors.
+func TrustedOrigins(field, remoteURL string, entries []string) (map[string]struct{}, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}

@@ -29,7 +29,7 @@ import (
 // Only the origins selected by the operator may use internal addresses.
 type upstreamTransport struct {
 	registryTransport
-	trusted  map[string]struct{} // proxy.trustedredirects
+	trusted  map[string]struct{} // proxy.trust.redirects
 	lookupIP func(context.Context, string, string) ([]netip.Addr, error)
 
 	mu        sync.Mutex
