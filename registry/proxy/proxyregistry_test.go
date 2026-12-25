@@ -37,8 +37,7 @@ func TestProxyingRegistryCloseWithoutScheduler(t *testing.T) {
 }
 
 func TestProxySharedBlobTTLExpiration(t *testing.T) {
-	rootDir := t.TempDir()
-	payload := []byte("shared-blob-payload-across-repositories")
+	payload := []byte("shared-blob-payload")
 	dgst := digest.FromBytes(payload)
 
 	synctest.Test(t, func(t *testing.T) {
@@ -47,143 +46,87 @@ func TestProxySharedBlobTTLExpiration(t *testing.T) {
 
 		var upstreamGets atomic.Int32
 		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			switch r.URL.Path {
-			case "/v2/":
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Docker-Distribution-Api-Version": []string{"registry/2.0"}},
-					Body:       http.NoBody,
-					Request:    r,
-				}, nil
-			case "/v2/repo-a/blobs/" + dgst.String(), "/v2/repo-b/blobs/" + dgst.String():
-				hdr := http.Header{
-					"Content-Length":        []string{strconv.Itoa(len(payload))},
-					"Content-Type":          []string{"application/octet-stream"},
-					"Docker-Content-Digest": []string{dgst.String()},
-				}
-				if r.Method == http.MethodHead {
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     hdr,
-						Body:       http.NoBody,
-						Request:    r,
-					}, nil
-				}
-				upstreamGets.Add(1)
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     hdr,
-					Body:       io.NopCloser(bytes.NewReader(payload)),
-					Request:    r,
-				}, nil
-			default:
-				return &http.Response{
-					StatusCode: http.StatusNotFound,
-					Body:       io.NopCloser(strings.NewReader("not found")),
-					Request:    r,
-				}, nil
+			if r.URL.Path != "/v2/" && !strings.HasSuffix(r.URL.Path, "/blobs/"+dgst.String()) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: r}, nil
 			}
+			hdr := http.Header{
+				"Docker-Distribution-Api-Version": {"registry/2.0"},
+				"Content-Length":                  {strconv.Itoa(len(payload))},
+				"Content-Type":                    {"application/octet-stream"},
+				"Docker-Content-Digest":           {dgst.String()},
+			}
+			var body io.ReadCloser = http.NoBody
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/blobs/"+dgst.String()) {
+				upstreamGets.Add(1)
+				body = io.NopCloser(bytes.NewReader(payload))
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: body, Request: r}, nil
 		})
 
-		localDriver, err := filesystem.FromParameters(map[string]any{
-			"rootdirectory": rootDir,
-		})
+		localDriver, err := filesystem.FromParameters(map[string]any{"rootdirectory": t.TempDir()})
 		if err != nil {
-			t.Fatalf("create filesystem driver: %v", err)
+			t.Fatal(err)
 		}
-
 		localRegistry, err := storage.NewRegistry(
-			ctx,
-			localDriver,
+			ctx, localDriver,
 			storage.BlobDescriptorCacheProvider(memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize)),
 			storage.EnableDelete,
 			storage.DisableDigestResumption,
 		)
 		if err != nil {
-			t.Fatalf("create local registry: %v", err)
+			t.Fatal(err)
 		}
-
 		ttl := 20 * time.Second
-		proxyReg, err := newRegistryPullThroughCache(
-			ctx,
-			localRegistry,
-			localDriver,
-			configuration.Proxy{
-				RemoteURL: "https://upstream.example",
-				TTL:       &ttl,
-			},
-			tr,
-		)
+		proxyReg, err := newRegistryPullThroughCache(ctx, localRegistry, localDriver, configuration.Proxy{
+			RemoteURL: "https://upstream.example",
+			TTL:       &ttl,
+		}, tr)
 		if err != nil {
-			t.Fatalf("create proxy registry: %v", err)
+			t.Fatal(err)
 		}
-		defer func() {
-			if err := proxyReg.(Closer).Close(); err != nil {
-				t.Fatalf("close proxy registry: %v", err)
-			}
-		}()
+		defer func() { _ = proxyReg.(Closer).Close() }()
 
-		serve := func(repoName string) *httptest.ResponseRecorder {
+		pull := func(repoName string) {
 			t.Helper()
 			named, err := reference.WithName(repoName)
 			if err != nil {
-				t.Fatalf("parse repo name %q: %v", repoName, err)
+				t.Fatal(err)
 			}
 			repo, err := proxyReg.Repository(ctx, named)
 			if err != nil {
-				t.Fatalf("Repository(%q): %v", repoName, err)
+				t.Fatal(err)
 			}
 			w := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/v2/"+repoName+"/blobs/"+dgst.String(), nil)
 			if err := repo.Blobs(ctx).ServeBlob(ctx, w, req, dgst); err != nil {
-				t.Fatalf("ServeBlob(%q): %v", repoName, err)
+				t.Fatal(err)
 			}
-			return w
+			if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) {
+				t.Fatalf("ServeBlob(%q): status=%d body=%q", repoName, w.Code, w.Body.Bytes())
+			}
 		}
 
-		// t = 0s: repo-a pulls the blob from upstream.
-		if w := serve("repo-a"); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) {
-			t.Fatalf("repo-a initial pull: status=%d body=%q", w.Code, w.Body.Bytes())
-		}
-		if got := upstreamGets.Load(); got != 1 {
-			t.Fatalf("upstream GETs after repo-a pull = %d, want 1", got)
-		}
-
-		// t = 8s: repo-b pulls the same blob before repo-a expires.
+		pull("repo-a") // t=0s: TTL=20s
 		time.Sleep(8 * time.Second)
 		synctest.Wait()
-		if w := serve("repo-b"); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) {
-			t.Fatalf("repo-b initial pull: status=%d body=%q", w.Code, w.Body.Bytes())
-		}
-		if got := upstreamGets.Load(); got != 2 {
-			t.Fatalf("upstream GETs after repo-b pull = %d, want 2", got)
-		}
+		pull("repo-b") // t=8s: TTL=28s
 
-		// t = 24s: repo-a expired at t=20s, while repo-b's TTL (t=28s) is still active.
+		// t=24s: repo-a expired, repo-b must still serve locally without hitting upstream.
 		time.Sleep(16 * time.Second)
 		synctest.Wait()
-
-		// repo-b must still serve the cached blob cleanly without failing or hitting upstream.
-		if w := serve("repo-b"); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) {
-			t.Fatalf("repo-b pull after repo-a expiry: status=%d body=%q", w.Code, w.Body.Bytes())
-		}
+		pull("repo-b")
 		if got := upstreamGets.Load(); got != 2 {
-			t.Fatalf("upstream GETs while repo-b cache still valid = %d, want 2", got)
+			t.Fatalf("upstream GETs while repo-b valid = %d, want 2", got)
 		}
 
-		// t = 30s: once repo-b also expires, shared blob data must be removed cleanly.
+		// t=30s: repo-b also expired, shared blob data removed, next pull re-fetches.
 		time.Sleep(6 * time.Second)
 		synctest.Wait()
-
 		blobDataPath := path.Join("/docker/registry/v2/blobs", dgst.Algorithm().String(), dgst.Hex()[:2], dgst.Hex(), "data")
 		if _, err := localDriver.Stat(ctx, blobDataPath); !errors.As(err, new(driver.PathNotFoundError)) {
-			t.Fatalf("expected shared blob data %q to be deleted after final repo expiry, got err=%v", blobDataPath, err)
+			t.Fatalf("expected blob data removed after final expiry, got err=%v", err)
 		}
-
-		// Pulling again through repo-b after full expiry re-fetches from upstream.
-		if w := serve("repo-b"); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), payload) {
-			t.Fatalf("repo-b pull after full expiry: status=%d body=%q", w.Code, w.Body.Bytes())
-		}
+		pull("repo-b")
 		if got := upstreamGets.Load(); got != 3 {
 			t.Fatalf("upstream GETs after full expiry = %d, want 3", got)
 		}

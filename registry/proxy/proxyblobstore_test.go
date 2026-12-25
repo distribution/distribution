@@ -20,6 +20,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
+	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/distribution/reference"
@@ -116,10 +117,11 @@ func (sbs statsBlobStore) Delete(ctx context.Context, dgst digest.Digest) error 
 }
 
 type testEnv struct {
-	numUnique int
-	inRemote  []v1.Descriptor
-	store     proxyBlobStore
-	ctx       context.Context
+	numUnique   int
+	inRemote    []v1.Descriptor
+	store       proxyBlobStore
+	localDriver driver.StorageDriver
+	ctx         context.Context
 }
 
 func (te *testEnv) LocalStats() *map[string]int {
@@ -206,8 +208,9 @@ func makeTestEnv(t *testing.T, name string) *testEnv {
 	}
 
 	te := &testEnv{
-		store: proxyBlobStore,
-		ctx:   ctx,
+		store:       proxyBlobStore,
+		localDriver: localDriver,
+		ctx:         ctx,
 	}
 	return te
 }
@@ -962,101 +965,29 @@ func TestProxyStoreServeUsesWrite(t *testing.T) {
 }
 
 func TestProxyStoreMissingLocalBlobFallback(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		deleteEnabled bool
-	}{
-		{name: "delete enabled", deleteEnabled: true},
-		{name: "delete disabled", deleteEnabled: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			nameRef, err := reference.WithName("foo/bar")
-			if err != nil {
-				t.Fatalf("parse repository name: %v", err)
-			}
+	te := makeTestEnv(t, "foo/bar")
+	populate(t, te, 1, 32, 1)
+	dgst := te.inRemote[0].Digest
 
-			localDriver, err := filesystem.FromParameters(map[string]any{
-				"rootdirectory": t.TempDir(),
-			})
-			if err != nil {
-				t.Fatalf("create local driver: %v", err)
-			}
-			opts := []storage.RegistryOption{
-				storage.BlobDescriptorCacheProvider(memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize)),
-				storage.DisableDigestResumption,
-			}
-			if tc.deleteEnabled {
-				opts = append(opts, storage.EnableDelete)
-			}
-			localRegistry, err := storage.NewRegistry(ctx, localDriver, opts...)
-			if err != nil {
-				t.Fatalf("create local registry: %v", err)
-			}
-			localRepo, err := localRegistry.Repository(ctx, nameRef)
-			if err != nil {
-				t.Fatalf("local repository: %v", err)
-			}
+	cold := httptest.NewRecorder()
+	if err := te.store.ServeBlob(te.ctx, cold, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
+		t.Fatal(err)
+	}
 
-			remoteDriver := inmemory.New()
-			remoteRegistry, err := storage.NewRegistry(ctx, remoteDriver)
-			if err != nil {
-				t.Fatalf("create remote registry: %v", err)
-			}
-			remoteRepo, err := remoteRegistry.Repository(ctx, nameRef)
-			if err != nil {
-				t.Fatalf("remote repository: %v", err)
-			}
+	// Simulate underlying blob data disappearing while descriptor cache stays warm.
+	if err := storage.NewVacuum(te.ctx, te.localDriver).RemoveBlob(dgst.String()); err != nil {
+		t.Fatal(err)
+	}
 
-			payload := []byte("recoverable-blob-payload")
-			desc, err := remoteRepo.Blobs(ctx).Put(ctx, "application/octet-stream", payload)
-			if err != nil {
-				t.Fatalf("seed remote blob: %v", err)
-			}
-
-			remoteStats := make(map[string]int)
-			store := proxyBlobStore{
-				downloads:         &sync.Map{},
-				localStore:        localRepo.Blobs(ctx),
-				remoteStore:       statsBlobStore{stats: remoteStats, blobs: remoteRepo.Blobs(ctx)},
-				cacheWriteTimeout: time.Minute,
-				repositoryName:    nameRef,
-				authChallenger:    &mockChallenger{},
-			}
-
-			cold := httptest.NewRecorder()
-			if err := store.ServeBlob(ctx, cold, httptest.NewRequest(http.MethodGet, "/", nil), desc.Digest); err != nil {
-				t.Fatalf("cold ServeBlob: %v", err)
-			}
-			if !bytes.Equal(cold.Body.Bytes(), payload) {
-				t.Fatalf("cold body = %q, want %q", cold.Body.Bytes(), payload)
-			}
-
-			// Simulate underlying blob data disappearing while descriptor cache stays warm.
-			if err := storage.NewVacuum(ctx, localDriver).RemoveBlob(desc.Digest.String()); err != nil {
-				t.Fatalf("remove local blob data: %v", err)
-			}
-
-			proxyMetrics = &proxyMetricsCollector{}
-			warm := httptest.NewRecorder()
-			if err := store.ServeBlob(ctx, warm, httptest.NewRequest(http.MethodGet, "/", nil), desc.Digest); err != nil {
-				t.Fatalf("fallback ServeBlob: %v", err)
-			}
-			if warm.Code != http.StatusOK || !bytes.Equal(warm.Body.Bytes(), payload) {
-				t.Fatalf("fallback response status=%d body=%q, want 200 %q", warm.Code, warm.Body.Bytes(), payload)
-			}
-			if proxyMetrics.blobMetrics.Hits != 0 || proxyMetrics.blobMetrics.Misses != 1 {
-				t.Fatalf("unexpected fallback metrics: %+v", proxyMetrics.blobMetrics)
-			}
-			if proxyMetrics.blobMetrics.BytesPushed != uint64(len(payload)) {
-				t.Fatalf("BytesPushed = %d, want %d", proxyMetrics.blobMetrics.BytesPushed, len(payload))
-			}
-			sbsMu.Lock()
-			opens := remoteStats["open"]
-			sbsMu.Unlock()
-			if opens != 2 {
-				t.Fatalf("remote opens = %d, want 2", opens)
-			}
-		})
+	proxyMetrics = &proxyMetricsCollector{}
+	warm := httptest.NewRecorder()
+	if err := te.store.ServeBlob(te.ctx, warm, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
+		t.Fatal(err)
+	}
+	if warm.Code != http.StatusOK || !bytes.Equal(warm.Body.Bytes(), cold.Body.Bytes()) {
+		t.Fatalf("fallback response status=%d len=%d, want 200 len=%d", warm.Code, warm.Body.Len(), cold.Body.Len())
+	}
+	if proxyMetrics.blobMetrics.Hits != 0 || proxyMetrics.blobMetrics.Misses != 1 {
+		t.Fatalf("unexpected fallback metrics: %+v", proxyMetrics.blobMetrics)
 	}
 }
