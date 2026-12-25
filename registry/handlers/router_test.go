@@ -17,6 +17,7 @@ func newTestV2Router(prefix string) *v2Router {
 		v2.RouteNameBase,
 		v2.RouteNameCatalog,
 		v2.RouteNameTags,
+		v2.RouteNameReferrers,
 		v2.RouteNameManifest,
 		v2.RouteNameBlob,
 		v2.RouteNameBlobUpload,
@@ -85,6 +86,20 @@ func TestV2RouterMatch(t *testing.T) {
 			path:      "/v2/docker.com/foo/bar/baz/tags/list",
 			routeName: v2.RouteNameTags,
 			vars:      routeVars{name: "docker.com/foo/bar/baz"},
+		},
+		{
+			path:      "/v2/foo/bar/referrers/sha256:abcdef0919234",
+			routeName: v2.RouteNameReferrers,
+			vars:      routeVars{name: "foo/bar", digest: "sha256:abcdef0919234"},
+		},
+		{
+			path:      "/v2/foo/bar/referrers/bogus",
+			routeName: v2.RouteNameReferrers,
+			vars:      routeVars{name: "foo/bar", digest: "bogus"},
+		},
+		{
+			path:         "/v2/foo/bar/referrers/sha256:abcdef0919234/",
+			redirectPath: "/v2/foo/bar/referrers/sha256:abcdef0919234",
 		},
 		{
 			path:      "/v2/foo/bar/blobs/sha256:abcdef0919234",

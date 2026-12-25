@@ -90,6 +90,7 @@ type v2Router struct {
 	base            http.Handler
 	catalog         http.Handler
 	tags            http.Handler
+	referrers       http.Handler
 	manifest        http.Handler
 	blob            http.Handler
 	blobUpload      http.Handler
@@ -110,6 +111,8 @@ func (rt *v2Router) register(routeName string, handler http.Handler) {
 		rt.catalog = handler
 	case v2.RouteNameTags:
 		rt.tags = handler
+	case v2.RouteNameReferrers:
+		rt.referrers = handler
 	case v2.RouteNameManifest:
 		rt.manifest = handler
 	case v2.RouteNameBlob:
@@ -229,6 +232,17 @@ func (rt *v2Router) matchNoTrailingSlash(rest string) (routeMatch, bool) {
 				routeName: v2.RouteNameManifest,
 				handler:   rt.manifest,
 				vars:      routeVars{name: name, reference: param},
+			}, true
+		}
+		return routeMatch{}, false
+	}
+
+	if name, ok := strings.CutSuffix(before, "/referrers"); ok {
+		if rt.referrers != nil && isValidName(name) && param != "" {
+			return routeMatch{
+				routeName: v2.RouteNameReferrers,
+				handler:   rt.referrers,
+				vars:      routeVars{name: name, digest: param},
 			}, true
 		}
 		return routeMatch{}, false
