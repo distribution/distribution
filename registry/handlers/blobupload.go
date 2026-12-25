@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
@@ -306,7 +308,9 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 		}
 
 		// Clean up the backend blob data if there was an error.
-		if err := buh.Upload.Cancel(buh); err != nil {
+		cleanupCtx, cancel := buh.cleanupContext()
+		defer cancel()
+		if err := buh.Upload.Cancel(cleanupCtx); err != nil {
 			// If the cleanup fails, all we can do is observe and report.
 			dcontext.GetLogger(buh).Errorf("error canceling upload after error: %v", err)
 		}
@@ -319,6 +323,20 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 	}
 }
 
+// uploadCleanupTimeout bounds backend cleanup that has to outlive the request.
+// Cleanup is an abort plus a directory removal, so its cost tracks the number
+// of upload parts rather than the blob size; the bound only has to cover a
+// throttled or retrying backend, not a large layer.
+const uploadCleanupTimeout = 30 * time.Second
+
+// cleanupContext detaches cleanup from the request lifecycle. A client that
+// disconnects cancels the request context, and cleanup running on it fails every
+// backend call, leaving the upload's data and its in-flight multipart writes
+// behind. Context values such as the logger are preserved.
+func (buh *blobUploadHandler) cleanupContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(buh), uploadCleanupTimeout)
+}
+
 // CancelBlobUpload cancels an in-progress upload of a blob.
 func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Request) {
 	if buh.Upload == nil {
@@ -328,7 +346,9 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 	defer buh.Upload.Close()
 
 	w.Header().Set("Docker-Upload-UUID", buh.UUID)
-	if err := buh.Upload.Cancel(buh); err != nil {
+	cleanupCtx, cancel := buh.cleanupContext()
+	defer cancel()
+	if err := buh.Upload.Cancel(cleanupCtx); err != nil {
 		dcontext.GetLogger(buh).Errorf("error encountered canceling upload: %v", err)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
 	}
