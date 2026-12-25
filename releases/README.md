@@ -7,6 +7,9 @@ by containerd's release tool. Name the file using the version, for rc add
 an `-rc` suffix.
 See https://github.com/containerd/release-tool
 
+Check [pending release notes](next.md) for upgrade instructions to
+include in the template. Remove each note once it ships.
+
 20. Update the `.mailmap` files.
 
 30. Update the version file: `https://github.com/distribution/distribution/blob/master/version/version.go`

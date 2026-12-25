@@ -23,6 +23,8 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 )
 
+const ttlStatePath = "/scheduler-state.json"
+
 var repositoryTTL = 24 * 7 * time.Hour
 
 // proxyingRegistry fetches content from a remote registry and caches it locally
@@ -30,6 +32,7 @@ type proxyingRegistry struct {
 	downloads         sync.Map               // repository and digest -> *blobDownload
 	embedded          distribution.Namespace // provides local registry functionality
 	scheduler         *scheduler.TTLExpirationScheduler
+	cache             *blobCache
 	ttl               *time.Duration
 	cacheWriteTimeout time.Duration
 	rangePassthrough  bool
@@ -46,6 +49,9 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 }
 
 func newRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy, tr http.RoundTripper) (distribution.Namespace, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
 	origins, err := challenge.TrustedRealmOrigins(config.RemoteURL, config.TrustedRealms)
 	if err != nil {
 		return nil, err
@@ -76,18 +82,28 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
-	v := storage.NewVacuum(ctx, driver)
+	limit := config.EvictionPolicy.LRU.MaxSize
+	if limit == 0 && driver != nil {
+		if err := discardCacheState(ctx, driver, lruStatePath); err != nil {
+			return nil, fmt.Errorf("invalidating proxy cache index: %w", err)
+		}
+	}
 
-	var s *scheduler.TTLExpirationScheduler
-	var ttl *time.Duration
-	if config.TTL == nil {
-		// Default TTL is 7 days
+	var (
+		s     *scheduler.TTLExpirationScheduler
+		ttl   *time.Duration
+		cache *blobCache
+	)
+	switch {
+	case limit > 0:
+		cache, err = newBlobCache(ctx, registry, driver, limit)
+		if err != nil {
+			return nil, err
+		}
+	case config.TTL == nil:
 		ttl = &repositoryTTL
-	} else if *config.TTL > 0 {
+	case *config.TTL > 0:
 		ttl = config.TTL
-	} else {
-		// TTL is disabled, never expire
-		ttl = nil
 	}
 
 	// Set default cache write timeout if not specified
@@ -97,7 +113,8 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	}
 
 	if ttl != nil {
-		s = scheduler.New(ctx, driver, "/scheduler-state.json")
+		v := storage.NewVacuum(ctx, driver)
+		s = scheduler.New(ctx, driver, ttlStatePath)
 		s.OnBlobExpire(func(ref reference.Reference) error {
 			var r reference.Canonical
 			var ok bool
@@ -158,6 +175,7 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	return &proxyingRegistry{
 		embedded:          registry,
 		scheduler:         s,
+		cache:             cache,
 		ttl:               ttl,
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
@@ -221,6 +239,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			localStore:        localRepo.Blobs(ctx),
 			remoteStore:       remoteRepo.Blobs(ctx),
 			scheduler:         pr.scheduler,
+			cache:             pr.cache,
 			ttl:               pr.ttl,
 			cacheWriteTimeout: pr.cacheWriteTimeout,
 			rangePassthrough:  pr.rangePassthrough,
@@ -233,6 +252,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			remoteManifests: remoteManifests,
 			ctx:             ctx,
 			scheduler:       pr.scheduler,
+			cache:           pr.cache,
 			ttl:             pr.ttl,
 			authChallenger:  pr.authChallenger,
 		},
@@ -261,6 +281,10 @@ type Closer interface {
 func (pr *proxyingRegistry) Close() error {
 	if pr.upstream != nil {
 		pr.upstream.CloseIdleConnections()
+	}
+	if pr.cache != nil {
+		pr.cache.stop()
+		return <-pr.cache.done
 	}
 	if pr.scheduler == nil {
 		return nil

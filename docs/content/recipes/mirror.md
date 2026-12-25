@@ -60,13 +60,58 @@ fetches and caches the latest content.
 
 ### What about my disk?
 
-In environments with high churn rates, stale data can build up in the cache.
-When running as a pull through cache the Registry periodically removes old
-content to save disk space. Subsequent requests for removed content causes a
-remote fetch and local re-caching.
+By default, the mirror expires cached content after seven days. The next
+pull fetches it from the upstream registry again.
+
+To use [least recently used eviction](../about/configuration.md#proxy),
+enable `storage.delete.enabled`, omit `proxy.ttl` and set a target in bytes.
+This example sets a 10 GiB target.
+
+```yaml
+proxy:
+  remoteurl: https://registry-1.docker.io
+  evictionpolicy:
+    lru:
+      maxsize: 10737418240
+```
+
+Allow extra disk space while pulls and evictions finish.
+Set a positive `http.draintimeout` and allow the mirror to shut down
+cleanly so it can save its index and skip the scan on the next startup.
+
+> **Plan for a full storage scan on first use and after a crash.**
+> The mirror cannot serve pulls until the scan finishes. On object storage
+> this can take hours and generate substantial request charges. Check the
+> [startup cost for your driver](../about/configuration.md#startup-cost-of-size-based-eviction)
+> and allow enough time for startup probes.
+
+> **Before enabling LRU eviction on an existing mirror**, check upstream
+> availability. At startup the mirror removes legacy layer and manifest
+> revision links that use a different digest algorithm from the SHA-256
+> data they reference. Pulling through a removed link requires a fresh download.
+> Enabling LRU eviction also discards saved TTL deadlines. Switching back to
+> TTL leaves existing content without an expiration deadline.
+> See the [mirror upgrade notes](../about/configuration.md#proxy).
 
 To ensure best performance and guarantee correctness the Registry cache should
 be configured to use the `filesystem` driver for storage.
+
+### Switching back to TTL
+
+Switching eviction policies leaves cached images in storage. To start
+with an empty cache and reclaim space, follow these steps.
+
+1. Check that the upstream registry is reachable, then stop the mirror.
+2. Remove `proxy.evictionpolicy`, configure `proxy.ttl` and point the storage
+   driver at a new, empty directory or object prefix outside the old root.
+   If you cache blob descriptors in Redis, use a fresh, dedicated Redis
+   database or instance so old descriptors cannot produce false cache hits.
+3. Start the mirror and verify that it can pull and serve an image.
+4. Once you no longer need the old cache, remove its dedicated directory
+   or object prefix. Check that no other registry uses it first.
+
+Changing the storage root alone does not free space. Allow room for both
+caches until you remove the old one.
 
 ## Run a Registry as a pull-through cache
 
@@ -75,11 +120,9 @@ Registry image.
 At least, you need to specify `proxy.remoteurl` within `/etc/distribution/config.yml`
 as described in the following subsection.
 
-Multiple registry caches can be deployed over the same back-end, but each 
-instance in a registry cache cluster is stateless, so it maintains its own 
-cache.
-
-Note that concurrent inflight pulls will make multiple requests.
+Each mirror maintains its own cache state. When using LRU eviction, give each
+mirror its own storage backend. Mirrors sharing storage cannot coordinate
+eviction or protect each other's active pulls.
 
 > **Note**
 >

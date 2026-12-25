@@ -1386,14 +1386,90 @@ from the environment, set
 | `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `trustedredirects` | no | HTTPS origins the cache may follow upstream redirects to even when they resolve to non-public addresses. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `evictionpolicy.lru.maxsize` | no | Target size of the pull-through cache in bytes. A positive value enables least recently used (LRU) eviction. Review the [startup costs](#startup-cost-of-size-based-eviction) before enabling it. |
 | `cachewritetimeout` | no | Maximum time to download, verify and commit a blob to the cache. Defaults to `5m`. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
+
+To use size-based eviction, set `proxy.evictionpolicy.lru.maxsize` in whole
+bytes or set `REGISTRY_PROXY_EVICTIONPOLICY_LRU_MAXSIZE`. Omit `proxy.ttl`,
+even if you previously set it to zero. Omitting the size limit or setting
+it to zero keeps the existing TTL behavior.
+
+> **Startup cost on object storage**
+>
+> The first startup and recovery after a crash require a storage scan
+> before the mirror can serve requests. On large object stores this can
+> take hours and incur substantial request charges. Configure a positive
+> `http.draintimeout` to allow [clean restarts without a scan](#startup-cost-of-size-based-eviction).
+
+> **Upgrading an existing mirror**
+>
+> At startup, a mirror with LRU eviction enabled removes legacy layer
+> and manifest revision links that use a different digest algorithm from
+> the SHA-256 data they reference. These include SHA-384 and SHA-512 links.
+> The cleanup preserves the SHA-256 data and links that point to data
+> stored under their own digest. Switching back to TTL eviction does
+> not restore removed links.
+>
+> Check upstream availability before enabling LRU eviction. The next
+> pull through a removed link requires a fresh download and can fail
+> offline. Both copies count toward the size limit until evicted.
+>
+> Enabling size-based eviction discards saved TTL deadlines. If you
+> switch back to TTL, the mirror schedules expiration for new downloads.
+> Content already in the cache can remain indefinitely. The mirror logs
+> a warning when it finds and removes a saved LRU index. After a crash
+> there may be no index to trigger this warning.
+>
+> To [start TTL with an empty cache](../recipes/mirror.md#switching-back-to-ttl),
+> use a new storage root. Removing the index alone leaves the blobs in place.
+
+This example sets a 10 GiB target for a single mirror.
+
+```yaml
+storage:
+  filesystem:
+    rootdirectory: /var/lib/registry
+  delete:
+    enabled: true
+http:
+  draintimeout: 30s
+proxy:
+  remoteurl: https://registry-1.docker.io
+  evictionpolicy:
+    lru:
+      maxsize: 10737418240
+```
+
+The mirror counts each stored layer, image configuration and manifest once,
+even when several repositories share it. A successful pull through any of
+those repositories makes the content recently used. When the mirror exceeds
+the target, it removes the least recently used content and its layer links
+and manifest revisions. Tag mappings are retained.
+
+Allow extra space for uploads, temporary files, metadata and tag indexes.
+Eviction runs in the background and skips content in use. A blob larger
+than the target can still be served and is removed after the pull finishes.
+Storage errors can also keep the cache above the target while deletion retries.
+
+Use a dedicated backend with one mirror process and enable
+`storage.delete.enabled`. If you change the stored content outside the
+mirror, stop it and remove `/docker/registry/v2/proxy-lru.json` from
+the storage backend. This forces a fresh inventory on the next startup.
+
+With size-based eviction, the mirror reads links and blob metadata directly
+from storage and streams content without redirects. This protects active
+pulls but adds storage lookups on cache hits, especially with notifications
+enabled. If you configure Redis for blob descriptors, the mirror still
+clears stale entries. If it cannot clear them while removing legacy links,
+startup fails. During normal operation the mirror retries failed evictions
+and may exceed the size limit until Redis recovers.
 
 Set `proxy.rangepassthrough: true` or
 `REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
 Omitting the setting or setting it to `false` preserves the existing cache-miss
 behavior. This option does not disable Range support for cached blobs: cache
-hits retain local serving or storage redirects.
+hits use local serving or, when size-based eviction is off, storage redirects.
 
 On a cache miss, the registry downloads and verifies the complete blob before
 sending it to the client. Requests for the same blob in the same repository
@@ -1413,6 +1489,52 @@ concurrent full responses. On Linux, set `TMPDIR` to choose its location.
 
 An unsatisfiable range is relayed as `416`, including its `Content-Range` and
 body. Range pass-through requests never populate the registry's blob cache.
+
+### Startup cost of size-based eviction
+
+On clean shutdown the mirror saves blob sizes, repository links and access
+order in `/docker/registry/v2/proxy-lru.json`. The next startup reads this
+index and removes it before serving pulls. This avoids listing the cache,
+even if you change the size limit. Allow time to drain requests and save the index
+before terminating the process. With the default `http.draintimeout: 0`,
+SIGTERM skips graceful shutdown.
+
+The mirror writes the index as a single object. The Azure driver limits
+this write to 256 MiB. If the index exceeds that limit, shutdown reports
+an error and the next startup must scan storage again.
+
+The mirror scans storage on first use, after an interrupted run, or if the
+index is missing or invalid. Pending pulls or failed evictions at shutdown
+can prevent a clean save. Starting the mirror without size-based eviction
+also discards any saved index because TTL mode can change the cache.
+
+A scan counts shared blobs once and finds the layer links and manifest
+revisions to remove on eviction. The mirror gets sizes and modification
+times from its own storage without downloading blob payloads or querying
+the upstream registry. Modification times determine the initial eviction
+order after a scan.
+
+The number of objects and repository links matters more than the total
+bytes stored. The built-in drivers collect this information differently.
+
+| Driver | Work performed during a full scan |
+|--------|------------------------------------|
+| Filesystem and in-memory | Traverse directories and read entry metadata. |
+| [Amazon S3](https://aws.amazon.com/s3/pricing/) | List the registry prefix in pages of up to 1,000 keys. Listings include tag and upload keys even though the mirror skips them. |
+| [Google Cloud Storage](https://cloud.google.com/storage/pricing) | List each directory separately, including each blob and repository link directory. |
+| [Azure Blob Storage](https://learn.microsoft.com/en-us/azure/storage/blobs/map-rest-apis-transaction-categories) | List directories and request properties for individual entries. |
+
+For example, on Google Cloud Storage, 100,000 distinct blobs with one
+layer link each require at least 200,000 list requests just for the digest
+directories. On all drivers, the mirror also reads each non-SHA-256 link
+to check for legacy aliases, even after migration.
+
+Measure startup time and request counts on a representative copy of your
+cache. Check your provider's request prices and allow enough time for the
+scan in your startup probe. Restarting the mirror mid-scan repeats the
+work and can incur the same charges again.
+
+### Upstream authentication
 
 To enable pulling private repositories (e.g. `batman/robin`), specify one of the
 following authentication methods for the pull-through cache to authenticate with

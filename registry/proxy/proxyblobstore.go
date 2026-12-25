@@ -24,6 +24,7 @@ type proxyBlobStore struct {
 	localStore        distribution.BlobStore
 	remoteStore       distribution.BlobStore
 	scheduler         *scheduler.TTLExpirationScheduler
+	cache             *blobCache
 	ttl               *time.Duration
 	cacheWriteTimeout time.Duration
 	rangePassthrough  bool
@@ -77,6 +78,14 @@ func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWr
 		return false, nil
 	}
 
+	// The size-based cache handler skips the preliminary Stat. The origin client needs
+	// the expected size to verify a chunked 200 when Range is ignored.
+	if pbs.cache != nil {
+		if _, err := pbs.remoteStore.Stat(ctx, dgst); err != nil {
+			return true, err
+		}
+	}
+
 	// Pass-through responses never populate the cache. The origin client
 	// verifies a full 200 fallback before writing to the response.
 	ctx, w = dcontext.WithResponseWriter(ctx, w)
@@ -91,9 +100,41 @@ func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWr
 }
 
 func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
-	if desc, err := pbs.localStore.Stat(ctx, dgst); err == nil {
-		proxyMetrics.BlobPush(uint64(desc.Size), true)
-		return pbs.localStore.ServeBlob(ctx, w, r, dgst)
+	var success bool
+	if pbs.cache == nil {
+		if desc, err := pbs.localStore.Stat(ctx, dgst); err == nil {
+			proxyMetrics.BlobPush(uint64(desc.Size), true)
+			return pbs.localStore.ServeBlob(ctx, w, r, dgst)
+		}
+	} else {
+		if err := pbs.cache.acquire(ctx, dgst); err != nil {
+			return err
+		}
+		defer func() { pbs.cache.finish(dgst, success) }()
+
+		// ServeBlob resolves the link and checks the physical file. Avoid
+		// repeating both storage lookups on every uncached descriptor.
+		tracked, dst := dcontext.WithResponseWriter(ctx, w)
+		err := pbs.localStore.ServeBlob(tracked, dst, r, dgst)
+		if err == nil {
+			status := tracked.Value("http.response.status").(int)
+			switch status {
+			case http.StatusNotModified:
+				success = true
+			case http.StatusOK, http.StatusPartialContent:
+				written := tracked.Value("http.response.written").(int64)
+				length, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
+				if r.Method != http.MethodHead && (err != nil || written != length) {
+					return nil
+				}
+				success = true
+				proxyMetrics.BlobPush(uint64(written), true)
+			}
+			return nil
+		}
+		if err != distribution.ErrBlobUnknown {
+			return err
+		}
 	}
 
 	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
@@ -118,6 +159,7 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 	}
 	if r.Method == http.MethodHead || desc.Size == 0 {
 		setResponseHeaders(w.Header(), desc, dgst)
+		success = true
 		proxyMetrics.BlobPush(uint64(desc.Size), hit)
 		return nil
 	}
@@ -143,6 +185,7 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 		}
 		return err
 	}
+	success = true
 	proxyMetrics.BlobPush(uint64(desc.Size), hit)
 	return nil
 }
@@ -215,10 +258,14 @@ func (pbs *proxyBlobStore) cacheBlob(ctx context.Context, ref reference.Canonica
 		return v1.Descriptor{}, err
 	}
 	desc.Digest = dgst
-	if _, err := bw.Commit(ctx, desc); err != nil {
+	_, err = bw.Commit(ctx, desc)
+	committed = err == nil
+	if pbs.cache != nil {
+		pbs.cache.record(ctx, dgst, storage.BlobLink{Repository: ref.Name()}, desc.Size, err)
+	}
+	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	committed = true
 	proxyMetrics.BlobPull(uint64(desc.Size))
 
 	if pbs.scheduler != nil && pbs.ttl != nil {
@@ -229,14 +276,20 @@ func (pbs *proxyBlobStore) cacheBlob(ctx context.Context, ref reference.Canonica
 	return desc, nil
 }
 
-func (pbs *proxyBlobStore) Stat(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
-	desc, err := pbs.localStore.Stat(ctx, dgst)
-	if err == nil {
-		return desc, err
+func (pbs *proxyBlobStore) statLocal(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
+	if pbs.cache != nil {
+		if err := pbs.cache.acquire(ctx, dgst); err != nil {
+			return v1.Descriptor{}, err
+		}
+		defer pbs.cache.finish(dgst, false)
 	}
+	return pbs.localStore.Stat(ctx, dgst)
+}
 
+func (pbs *proxyBlobStore) Stat(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
+	desc, err := pbs.statLocal(ctx, dgst)
 	if err != distribution.ErrBlobUnknown {
-		return v1.Descriptor{}, err
+		return desc, err
 	}
 
 	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
@@ -247,8 +300,16 @@ func (pbs *proxyBlobStore) Stat(ctx context.Context, dgst digest.Digest) (v1.Des
 }
 
 func (pbs *proxyBlobStore) Get(ctx context.Context, dgst digest.Digest) ([]byte, error) {
+	var success bool
+	if pbs.cache != nil {
+		if err := pbs.cache.acquire(ctx, dgst); err != nil {
+			return nil, err
+		}
+		defer func() { pbs.cache.finish(dgst, success) }()
+	}
 	blob, err := pbs.localStore.Get(ctx, dgst)
 	if err == nil {
+		success = true
 		return blob, nil
 	}
 
@@ -262,9 +323,13 @@ func (pbs *proxyBlobStore) Get(ctx context.Context, dgst digest.Digest) ([]byte,
 	}
 
 	_, err = pbs.localStore.Put(storage.WithPutDigestAlgorithm(ctx, dgst.Algorithm()), "", blob)
+	if pbs.cache != nil {
+		pbs.cache.record(ctx, dgst, storage.BlobLink{Repository: pbs.repositoryName.Name()}, int64(len(blob)), err)
+	}
 	if err != nil {
 		return []byte{}, err
 	}
+	success = true
 	return blob, nil
 }
 
