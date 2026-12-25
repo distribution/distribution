@@ -100,7 +100,7 @@ type Repository struct {
 type Catalog struct {
 	// Max number of entries returned by the catalog endpoint. Requesting n entries
 	// to the catalog endpoint will return at most MaxEntries entries.
-	// An empty or a negative value will set a default of 1000 maximum entries by default.
+	// An empty value will set a default of 1000 maximum entries by default.
 	MaxEntries int `yaml:"maxentries,omitempty"`
 }
 
@@ -848,7 +848,7 @@ func Parse(rd io.Reader) (*Configuration, error) {
 						v0_1.Loglevel = Loglevel("")
 					}
 
-					if v0_1.Catalog.MaxEntries <= 0 {
+					if v0_1.Catalog.MaxEntries == 0 {
 						v0_1.Catalog.MaxEntries = defaultMaxEntries
 					}
 
