@@ -385,41 +385,48 @@ func (d *driver) Move(ctx context.Context, sourcePath string, destPath string) e
 		return err
 	}
 
-	copyStatus := *resp.CopyStatus
-
-	if d.maxRetries == -1 && copyStatus == blob.CopyStatusTypePending {
-		if _, err := destBlobRef.AbortCopyFromURL(ctx, *resp.CopyID, nil); err != nil {
-			return err
+	status := resp.CopyStatus
+	for polls := 0; status != nil && *status == blob.CopyStatusTypePending; polls++ {
+		if resp.CopyID == nil {
+			return errors.New("cannot track pending blob copy without a copy ID")
 		}
-		return nil
-	}
+		if d.maxRetries == -1 || (polls > 0 && polls >= d.maxRetries) {
+			if _, err := destBlobRef.AbortCopyFromURL(ctx, *resp.CopyID, nil); err != nil {
+				return err
+			}
+			return errors.New("max retries for copy polling reached, aborting copy")
+		}
+		if polls > 0 {
+			timer := time.NewTimer(d.retryDelay * time.Duration(polls))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 
-	retryCount := 1
-	for copyStatus == blob.CopyStatusTypePending {
 		props, err := destBlobRef.GetProperties(ctx, nil)
 		if err != nil {
 			return err
 		}
-
-		if retryCount >= d.maxRetries {
-			if _, err := destBlobRef.AbortCopyFromURL(ctx, *props.CopyID, nil); err != nil {
-				return err
-			}
-			return fmt.Errorf("max retries for copy polling reached, aborting copy")
+		// GetProperties describes the destination, which may now have a different copy.
+		if props.CopyID == nil || *props.CopyID != *resp.CopyID {
+			return errors.New("destination copy ID does not match the started blob copy")
 		}
-
-		copyStatus = *props.CopyStatus
-		if copyStatus == blob.CopyStatusTypeAborted || copyStatus == blob.CopyStatusTypeFailed {
+		status = props.CopyStatus
+		if status != nil && (*status == blob.CopyStatusTypeAborted || *status == blob.CopyStatusTypeFailed) {
 			if props.CopyStatusDescription != nil {
 				return fmt.Errorf("failed to move blob: %s", *props.CopyStatusDescription)
 			}
-			return fmt.Errorf("failed to move blob with copy id %s", *props.CopyID)
+			return fmt.Errorf("failed to move blob with copy id %s", *resp.CopyID)
 		}
-
-		if copyStatus == blob.CopyStatusTypePending {
-			time.Sleep(d.retryDelay * time.Duration(retryCount))
-		}
-		retryCount++
+	}
+	if status == nil {
+		return errors.New("missing blob copy status")
+	}
+	if *status != blob.CopyStatusTypeSuccess {
+		return fmt.Errorf("failed to move blob: copy status %s", *status)
 	}
 
 	_, err = d.client.NewBlobClient(d.blobName(sourcePath)).Delete(ctx, nil)
