@@ -197,11 +197,11 @@ func (m DeserializedManifestList) Payload() (string, []byte, error) {
 }
 
 // validateManifestList returns an error if the byte slice is invalid JSON or if it
-// contains fields that belong to a manifest
+// contains fields that belong to a manifest, even if their value is null.
 func validateManifestList(b []byte) error {
 	var doc struct {
-		Config any `json:"config,omitempty"`
-		Layers any `json:"layers,omitempty"`
+		Config json.RawMessage `json:"config"`
+		Layers json.RawMessage `json:"layers"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return err
