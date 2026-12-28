@@ -644,6 +644,18 @@ func TestParseNegativeHealthCheckInterval(t *testing.T) {
 	}
 }
 
+func TestParseNegativeDrainTimeout(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nhttp: {draintimeout: -5s}\n"
+	if _, err := Parse(strings.NewReader(config)); err == nil {
+		t.Fatal("expected error for negative draintimeout")
+	}
+
+	t.Setenv("REGISTRY_HTTP_DRAINTIMEOUT", "0s")
+	if _, err := Parse(strings.NewReader(config)); err != nil {
+		t.Fatalf("zero draintimeout should be accepted: %v", err)
+	}
+}
+
 func TestParseProxyTrustedRedirects(t *testing.T) {
 	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedredirects: [https://data.example]\n"
 	cfg, err := Parse(strings.NewReader(config))
