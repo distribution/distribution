@@ -6,8 +6,16 @@ import (
 	"fmt"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
+
+// Alias records that the descriptor cached under Source points to a blob
+// stored under a different digest, Target.
+type Alias struct {
+	Source digest.Digest
+	Target digest.Digest
+}
 
 // BlobDescriptorCacheProvider provides repository scoped
 // BlobDescriptorService cache instances and a global descriptor cache.

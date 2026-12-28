@@ -812,7 +812,7 @@ func (d *driver) RedirectURL(r *http.Request, path string) (string, error) {
 		GoogleAccessID: d.email,
 		PrivateKey:     d.privateKey,
 		Method:         r.Method,
-		Expires:        time.Now().Add(20 * time.Minute),
+		Expires:        time.Now().Add(storagedriver.DefaultRedirectURLLifetime),
 	}
 	return d.bucket.SignedURL(d.pathToKey(path), opts)
 }

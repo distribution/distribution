@@ -239,6 +239,9 @@ func (d *driver) Delete(ctx context.Context, path string) error {
 	}
 }
 
+// RedirectGrace is zero because in-memory files are always streamed directly.
+func (*driver) RedirectGrace() time.Duration { return 0 }
+
 // RedirectURL returns a URL which may be used to retrieve the content stored at the given path.
 func (d *driver) RedirectURL(*http.Request, string) (string, error) {
 	return "", nil

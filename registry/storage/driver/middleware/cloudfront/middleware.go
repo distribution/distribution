@@ -117,7 +117,7 @@ func newCloudFrontStorageMiddleware(ctx context.Context, storageDriver storagedr
 	urlSigner := sign.NewURLSigner(keypairID, privateKey)
 
 	// parse duration
-	duration := 20 * time.Minute
+	duration := storagedriver.DefaultRedirectURLLifetime
 	if d, ok := options["duration"]; ok {
 		switch d := d.(type) {
 		case time.Duration:
@@ -226,6 +226,11 @@ func newCloudFrontStorageMiddleware(ctx context.Context, storageDriver storagedr
 // which should be cached by AWS CloudFront.
 type S3BucketKeyer interface {
 	S3BucketKey(path string) string
+}
+
+// RedirectGrace covers both CloudFront URLs and redirects delegated to S3.
+func (lh *cloudFrontStorageMiddleware) RedirectGrace() time.Duration {
+	return max(lh.duration, storagedriver.RedirectGrace(lh.StorageDriver))
 }
 
 // RedirectURL attempts to find a url which may be used to retrieve the file at the given path.

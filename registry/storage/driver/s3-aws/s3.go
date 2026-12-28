@@ -1058,8 +1058,6 @@ func (d *driver) Delete(ctx context.Context, path string) error {
 
 // RedirectURL returns a URL which may be used to retrieve the content stored at the given path.
 func (d *driver) RedirectURL(r *http.Request, path string) (string, error) {
-	expiresIn := 20 * time.Minute
-
 	var req *request.Request
 
 	switch r.Method {
@@ -1084,7 +1082,7 @@ func (d *driver) RedirectURL(r *http.Request, path string) (string, error) {
 		req.HTTPRequest.URL.Scheme = d.RedirectEndpoint.Scheme
 	}
 
-	return req.Presign(expiresIn)
+	return req.Presign(storagedriver.DefaultRedirectURLLifetime)
 }
 
 // Walk traverses a filesystem defined within driver, starting
