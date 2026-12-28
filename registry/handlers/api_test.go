@@ -1230,30 +1230,26 @@ func testBlobAPI(t *testing.T, env *testEnv, args blobArgs) *testEnv {
 	checkBodyHasErrorCodes(t, "sha384 layer push", resp, errcode.ErrorCodeDigestInvalid)
 
 	// -----------------------------------------
-	// Do layer push with invalid content range
-	if _, err := layerFile.Seek(0, io.SeekStart); err != nil {
-		t.Fatalf("unexpected error seeking layer: %v", err)
-	}
+	// The server can reject a range while the transport is still reading
+	// the body, so give each request its own reader.
+	chunk := make([]byte, 20)
 
 	uploadURLBase, _ = startPushLayer(t, env, imageName)
 	sizeInvalid := chunkOptions{
 		contentRange: "0-20",
 	}
-	resp, err = doPushChunk(t, uploadURLBase, layerFile, sizeInvalid)
+	resp, err = doPushChunk(t, uploadURLBase, bytes.NewReader(chunk), sizeInvalid)
 	if err != nil {
 		t.Fatalf("unexpected error doing push layer request: %v", err)
 	}
 	defer resp.Body.Close()
 	checkResponse(t, "putting size invalid chunk", resp, http.StatusBadRequest)
 
-	if _, err := layerFile.Seek(0, io.SeekStart); err != nil {
-		t.Fatalf("unexpected error seeking layer: %v", err)
-	}
 	uploadURLBase, _ = startPushLayer(t, env, imageName)
 	outOfOrder := chunkOptions{
 		contentRange: "3-22",
 	}
-	resp, err = doPushChunk(t, uploadURLBase, layerFile, outOfOrder)
+	resp, err = doPushChunk(t, uploadURLBase, bytes.NewReader(chunk), outOfOrder)
 	if err != nil {
 		t.Fatalf("unexpected error doing push layer request: %v", err)
 	}
