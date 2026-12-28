@@ -76,12 +76,15 @@ func TestCommittedBlobUnaffectedByOpenUploadWriter(t *testing.T) {
 
 	dgst := digest.FromBytes(content)
 	if _, err := resumeTestUpload(t, blobs, id).Commit(t.Context(), v1.Descriptor{Digest: dgst}); err != nil {
-		t.Fatal(err)
+		t.Fatal(errors.Join(err, late.Close()))
 	}
 	if _, err := late.Write([]byte("late bytes")); err != nil {
+		t.Fatal(errors.Join(err, late.Close()))
+	}
+	// Flush the late write before checking the published blob.
+	if err := late.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_ = late.Close()
 
 	got, err := blobs.Get(t.Context(), dgst)
 	if err != nil {
