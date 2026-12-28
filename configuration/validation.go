@@ -13,6 +13,9 @@ func (c *Configuration) Validate() error {
 	if err := c.Storage.validate(); err != nil {
 		return err
 	}
+	if err := c.HTTP.validate(); err != nil {
+		return err
+	}
 	return c.Auth.Validate()
 }
 
@@ -41,6 +44,13 @@ func (h Health) validate() error {
 	}
 	if h.StorageDriver.Interval < 0 {
 		return errors.New("health storagedriver checker interval must be a non-negative duration")
+	}
+	return nil
+}
+
+func (h HTTP) validate() error {
+	if h.DrainTimeout < 0 {
+		return errors.New("http draintimeout must be a non-negative duration")
 	}
 	return nil
 }
