@@ -338,6 +338,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		panic("could not create registry: " + err.Error())
 	}
 
+	localCache := storage.CacheFor(app.registry)
 	app.registry, err = applyRegistryMiddleware(app, app.registry, app.driver, config.Middleware["registry"])
 	if err != nil {
 		panic(err)
@@ -352,15 +353,17 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		dcontext.GetLogger(app).Debugf("configured %q access controller", authType)
 	}
 
-	// configure as a pull through cache
-	if config.Proxy.RemoteURL != "" {
-		cache, err := proxy.NewRegistryPullThroughCache(ctx, app.registry, app.driver, config.Proxy)
+	// During maintenance serve only local content. Even a pull through
+	// the proxy can write tags, manifests and blobs to storage.
+	if app.isCache && !app.readOnly {
+		cache, err := proxy.NewRegistryPullThroughCache(
+			ctx, app.registry, app.driver, config.Proxy, proxy.WithCache(localCache),
+		)
 		if err != nil {
 			app.Shutdown()
 			panic(err.Error())
 		}
 		app.registry = cache
-		app.isCache = true
 		dcontext.GetLogger(app).Info("Registry configured as a proxy cache to ", config.Proxy.RemoteURL)
 	}
 	var ok bool

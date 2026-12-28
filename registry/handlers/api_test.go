@@ -1596,6 +1596,28 @@ func TestReadOnlyBlobPullSkipsRedis(t *testing.T) {
 	}
 }
 
+func TestProxyReadOnly(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("read-only mirror contacted upstream for %s", r.URL)
+	}))
+	defer upstream.Close()
+	app := NewApp(t.Context(), &configuration.Configuration{
+		Proxy: configuration.Proxy{RemoteURL: upstream.URL},
+		Storage: configuration.Storage{
+			"inmemory":    nil,
+			"delete":      {"enabled": true},
+			"maintenance": {"readonly": map[any]any{"enabled": true}},
+		},
+	})
+	defer app.Shutdown()
+	req := httptest.NewRequest(http.MethodGet, "/v2/test/blobs/"+digest.FromString("missing").String(), nil)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("read-only cache miss returned %d: %s", rec.Code, rec.Body)
+	}
+}
+
 func TestDeleteReadOnly(t *testing.T) {
 	env := newTestEnv(t, true)
 	defer env.Shutdown()

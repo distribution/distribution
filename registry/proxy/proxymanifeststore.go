@@ -2,35 +2,42 @@ package proxy
 
 import (
 	"context"
-	"time"
 
 	"github.com/opencontainers/go-digest"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
+	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
 )
 
 type proxyManifestStore struct {
-	ctx             context.Context
 	localManifests  distribution.ManifestService
 	remoteManifests distribution.ManifestService
 	repositoryName  reference.Named
-	scheduler       *scheduler.TTLExpirationScheduler
-	ttl             *time.Duration
+	scheduler       *scheduler.Cache
 	authChallenger  authChallenger
 }
 
 var _ distribution.ManifestService = &proxyManifestStore{}
 
+func (pms proxyManifestStore) acquire(ctx context.Context, dgst digest.Digest) (*scheduler.Handle, error) {
+	return pms.scheduler.Acquire(ctx, storage.CacheLink{
+		Repository: pms.repositoryName.Name(), Digest: dgst, Manifest: true,
+	})
+}
+
 func (pms proxyManifestStore) Exists(ctx context.Context, dgst digest.Digest) (bool, error) {
-	exists, err := pms.localManifests.Exists(ctx, dgst)
+	handle, err := pms.acquire(ctx, dgst)
 	if err != nil {
 		return false, err
 	}
-	if exists {
-		return true, nil
+	defer handle.Release()
+	if handle.Local() {
+		exists, err := pms.localManifests.Exists(handle.LocalContext(ctx), dgst)
+		if err != nil || exists {
+			return exists, err
+		}
 	}
 	if err := pms.authChallenger.tryEstablishChallenges(ctx); err != nil {
 		return false, err
@@ -39,20 +46,16 @@ func (pms proxyManifestStore) Exists(ctx context.Context, dgst digest.Digest) (b
 }
 
 func (pms proxyManifestStore) Get(ctx context.Context, dgst digest.Digest, options ...distribution.ManifestServiceOption) (distribution.Manifest, error) {
-	// At this point `dgst` was either specified explicitly, or returned by the
-	// tagstore with the most recent association.
-	var fromRemote bool
-	manifest, err := pms.localManifests.Get(ctx, dgst, options...)
-	if err != nil {
+	manifest, err := pms.getLocal(ctx, dgst, options...)
+	fromRemote := err != nil
+	if fromRemote {
 		if err := pms.authChallenger.tryEstablishChallenges(ctx); err != nil {
 			return nil, err
 		}
-
 		manifest, err = pms.remoteManifests.Get(ctx, dgst, options...)
 		if err != nil {
 			return nil, err
 		}
-		fromRemote = true
 	}
 
 	_, payload, err := manifest.Payload()
@@ -64,33 +67,40 @@ func (pms proxyManifestStore) Get(ctx context.Context, dgst digest.Digest, optio
 	if fromRemote {
 		proxyMetrics.ManifestPull(uint64(len(payload)))
 
-		// Store under the digest algorithm it was requested by, so a manifest
-		// fetched by (for example) sha512 isn't cached under sha256 instead.
-		_, err = pms.localManifests.Put(ctx, manifest, distribution.WithManifestDigestAlgorithm(dgst.Algorithm()))
-		if err != nil {
-			return nil, err
-		}
-
-		// Schedule the manifest blob for removal
-		repoBlob, err := reference.WithDigest(pms.repositoryName, dgst)
-		if err != nil {
-			dcontext.GetLogger(ctx).Errorf("Error creating reference: %s", err)
-			return nil, err
-		}
-
-		if pms.scheduler != nil && pms.ttl != nil {
-			if err := pms.scheduler.AddManifest(repoBlob, *pms.ttl); err != nil {
-				dcontext.GetLogger(ctx).Errorf("Error adding manifest: %s", err)
+		// A tag may move between resolution and fetch. Protect the digest
+		// that Put will publish, using the requested digest algorithm.
+		target := dgst
+		if pms.scheduler != nil {
+			if err := dgst.Validate(); err != nil {
 				return nil, err
 			}
+			target = dgst.Algorithm().FromBytes(payload)
 		}
-
-		// Ensure the manifest blob is cleaned up
-		// pms.scheduler.AddBlob(blobRef, repositoryTTL)
-
+		handle, err := pms.acquire(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		defer handle.Release()
+		err = handle.Publish(ctx, func() (digest.Digest, error) {
+			return pms.localManifests.Put(ctx, manifest, distribution.WithManifestDigestAlgorithm(dgst.Algorithm()))
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
+	return manifest, nil
+}
 
-	return manifest, err
+func (pms proxyManifestStore) getLocal(ctx context.Context, dgst digest.Digest, options ...distribution.ManifestServiceOption) (distribution.Manifest, error) {
+	handle, err := pms.acquire(ctx, dgst)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Release()
+	if !handle.Local() {
+		return nil, distribution.ErrManifestUnknownRevision{Name: pms.repositoryName.Name(), Revision: dgst}
+	}
+	return pms.localManifests.Get(handle.LocalContext(ctx), dgst, options...)
 }
 
 func (pms proxyManifestStore) Put(ctx context.Context, manifest distribution.Manifest, options ...distribution.ManifestServiceOption) (digest.Digest, error) {
