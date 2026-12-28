@@ -30,6 +30,27 @@ func TestFilesystemDriverSuite(t *testing.T) {
 	testsuites.Driver(t, newDriverConstructor(t), false)
 }
 
+func TestDeleteWithOpenFile(t *testing.T) {
+	const dir = "/uploads/id"
+	const file = dir + "/data"
+
+	for _, target := range []string{file, dir} {
+		t.Run("delete"+target, func(t *testing.T) {
+			d := New(DriverParameters{RootDirectory: t.TempDir(), MaxThreads: minThreads})
+			w, err := d.Writer(t.Context(), file, false)
+			require.NoError(t, err)
+			defer w.Close()
+			r, err := d.Reader(t.Context(), file, 0)
+			require.NoError(t, err)
+			defer r.Close()
+
+			require.NoError(t, d.Delete(t.Context(), target))
+			_, err = d.Stat(t.Context(), target)
+			require.ErrorAs(t, err, &storagedriver.PathNotFoundError{})
+		})
+	}
+}
+
 func TestPutContent(t *testing.T) {
 	root := t.TempDir()
 	d := New(DriverParameters{RootDirectory: root, MaxThreads: minThreads})
