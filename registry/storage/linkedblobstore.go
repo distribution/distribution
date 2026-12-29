@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -253,8 +254,8 @@ func (lbs *linkedBlobStore) Delete(ctx context.Context, dgst digest.Digest) erro
 		return distribution.ErrUnsupported
 	}
 
-	// Ensure the blob is available for deletion
-	_, err := lbs.blobAccessController.Stat(ctx, dgst)
+	// Ensure the blob is available for deletion and resolve its canonical digest.
+	desc, err := lbs.blobAccessController.Stat(ctx, dgst)
 	if err != nil {
 		return err
 	}
@@ -262,6 +263,88 @@ func (lbs *linkedBlobStore) Delete(ctx context.Context, dgst digest.Digest) erro
 	err = lbs.blobAccessController.Clear(ctx, dgst)
 	if err != nil {
 		return err
+	}
+
+	return lbs.clearAliases(ctx, dgst, desc.Digest)
+}
+
+// clearAliases removes any other repository links and cache entries pointing
+// to target (for example, legacy dual links created when non-canonical digests
+// were linked to a canonical sha256 blob).
+func (lbs *linkedBlobStore) clearAliases(ctx context.Context, deleted, target digest.Digest) error {
+	if target != "" && target != deleted {
+		if err := lbs.blobAccessController.Clear(ctx, target); err != nil && !errors.Is(err, distribution.ErrBlobUnknown) {
+			return err
+		}
+	}
+
+	if target == "" || lbs.linkDirectoryPathSpec == nil {
+		return nil
+	}
+
+	rootPath, err := pathFor(lbs.linkDirectoryPathSpec)
+	if err != nil {
+		return err
+	}
+
+	algDirs, err := lbs.driver.List(ctx, rootPath)
+	if err != nil {
+		if _, ok := err.(driver.PathNotFoundError); ok {
+			return nil
+		}
+		return err
+	}
+
+	targetAlg := blobAlgorithmReplacer.Replace(string(target.Algorithm()))
+	var aliases []digest.Digest
+
+	for _, algDir := range algDirs {
+		alg := path.Base(algDir)
+		if alg == targetAlg {
+			continue
+		}
+
+		err := lbs.driver.Walk(ctx, algDir, func(fileInfo driver.FileInfo) error {
+			if fileInfo.IsDir() {
+				return nil
+			}
+			filePath := fileInfo.Path()
+			if path.Base(filePath) != "link" {
+				return nil
+			}
+
+			linkTarget, err := lbs.blobStore.readlink(ctx, filePath)
+			if err != nil {
+				if _, ok := err.(driver.PathNotFoundError); ok {
+					return nil
+				}
+				return err
+			}
+			if linkTarget != target {
+				return nil
+			}
+
+			alias := digest.NewDigestFromEncoded(digest.Algorithm(alg), path.Base(path.Dir(filePath)))
+			if err := alias.Validate(); err != nil {
+				return nil
+			}
+			if alias != deleted && alias != target {
+				aliases = append(aliases, alias)
+			}
+			return nil
+		})
+		if err != nil {
+			if _, ok := err.(driver.PathNotFoundError); ok {
+				continue
+			}
+			return err
+		}
+	}
+
+	for _, alias := range aliases {
+		if err := lbs.blobAccessController.Clear(ctx, alias); err != nil && !errors.Is(err, distribution.ErrBlobUnknown) {
+			return err
+		}
 	}
 
 	return nil

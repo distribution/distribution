@@ -155,6 +155,15 @@ func (rbds *redisBlobDescriptorService) setDescriptor(ctx context.Context, dgst 
 	if cmd.Err() != nil {
 		return cmd.Err()
 	}
+
+	// Also cache the canonical descriptor globally when an alias is cached,
+	// matching the in-memory cache without granting repository membership.
+	if desc.Digest != "" && dgst != desc.Digest && dgst.Algorithm() != desc.Digest.Algorithm() {
+		if err := rbds.setDescriptor(ctx, desc.Digest, desc); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -262,14 +271,6 @@ func (rsrbds *repositoryScopedRedisBlobDescriptorService) setDescriptor(ctx cont
 	_, err = conn.HSet(ctx, rsrbds.blobDescriptorHashKey(dgst), "mediatype", desc.MediaType).Result()
 	if err != nil {
 		return err
-	}
-
-	// Also set the values for the primary descriptor, if they differ by
-	// algorithm (ie sha256 vs sha512).
-	if desc.Digest != "" && dgst != desc.Digest && dgst.Algorithm() != desc.Digest.Algorithm() {
-		if err := rsrbds.setDescriptor(ctx, desc.Digest, desc); err != nil {
-			return err
-		}
 	}
 
 	return nil
