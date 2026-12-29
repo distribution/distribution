@@ -1,10 +1,11 @@
 package configuration
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -62,44 +63,61 @@ type VersionedParseInfo struct {
 
 type envVar struct {
 	name  string
+	path  []string
 	value string
 }
 
-type envVars []envVar
-
-func (a envVars) Len() int           { return len(a) }
-func (a envVars) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
-func (a envVars) Less(i, j int) bool { return a[i].name < a[j].name }
+// compareEnvVars orders environment variables by the components of their names.
+// List indexes are compared as numbers, so that index 2 is applied before index 10.
+// Names that differ only in how an index is written, such as 0 and 00, are ordered as text.
+func compareEnvVars(a, b envVar) int {
+	return cmp.Or(slices.CompareFunc(a.path, b.path, func(x, y string) int {
+		xIdx, xErr := strconv.Atoi(x)
+		yIdx, yErr := strconv.Atoi(y)
+		switch {
+		case xErr == nil && yErr == nil:
+			return cmp.Compare(xIdx, yIdx)
+		case xErr == nil:
+			return -1
+		case yErr == nil:
+			return 1
+		default:
+			return strings.Compare(x, y)
+		}
+	}), strings.Compare(a.name, b.name))
+}
 
 // Parser can be used to parse a configuration file and environment of a defined
 // version into a unified output structure
 type Parser struct {
-	prefix  string
 	mapping map[Version]VersionedParseInfo
-	env     envVars
+	env     []envVar
 }
 
 // NewParser returns a *Parser with the given environment prefix which handles
 // versioned configurations which match the given parseInfos
 func NewParser(prefix string, parseInfos []VersionedParseInfo) *Parser {
-	p := Parser{prefix: prefix, mapping: make(map[Version]VersionedParseInfo)}
+	p := Parser{mapping: make(map[Version]VersionedParseInfo)}
 
 	for _, parseInfo := range parseInfos {
 		p.mapping[parseInfo.Version] = parseInfo
 	}
 
+	envPrefix := strings.ToUpper(prefix) + "_"
 	for _, env := range os.Environ() {
 		k, v, _ := strings.Cut(env, "=")
-		p.env = append(p.env, envVar{k, v})
+		if path, ok := strings.CutPrefix(k, envPrefix); ok {
+			p.env = append(p.env, envVar{k, strings.Split(path, "_"), v})
+		}
 	}
 
-	// We must sort the environment variables lexically by name so that
+	// We must sort the environment variables by name so that
 	// more specific variables are applied before less specific ones
 	// (i.e. REGISTRY_STORAGE before
 	// REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY). This sucks, but it's a
 	// lot simpler and easier to get right than unmarshalling map entries
 	// into temporaries and merging with the existing entry.
-	sort.Sort(p.env)
+	slices.SortFunc(p.env, compareEnvVars)
 
 	return &p
 }
@@ -132,14 +150,9 @@ func (p *Parser) Parse(in []byte, v any) error {
 	}
 
 	for _, envVar := range p.env {
-		pathStr := envVar.name
-		if strings.HasPrefix(pathStr, strings.ToUpper(p.prefix)+"_") {
-			path := strings.Split(pathStr, "_")
-
-			err = p.overwriteFields(parseAs, pathStr, path[1:], envVar.value)
-			if err != nil {
-				return fmt.Errorf("parsing environment variable %s: %v", pathStr, err)
-			}
+		err = p.overwriteFields(parseAs, envVar.name, envVar.path, envVar.value)
+		if err != nil {
+			return fmt.Errorf("parsing environment variable %s: %v", envVar.name, err)
 		}
 	}
 
