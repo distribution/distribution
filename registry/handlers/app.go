@@ -330,7 +330,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 				// Since Parameters is not strongly typed, render to a string and convert back
 				blobDescriptorSize, err = strconv.Atoi(fmt.Sprint(configuredSize))
 				if err != nil {
-					panic(fmt.Sprintf("invalid blobdescriptorsize value %s: %s", configuredSize, err))
+					panic(fmt.Sprintf("invalid blobdescriptorsize value %v: %s", configuredSize, err))
 				}
 			}
 
