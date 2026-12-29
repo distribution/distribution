@@ -231,4 +231,21 @@ func TestValidateIndex(t *testing.T) {
 			t.Error("manifest should not be valid")
 		}
 	})
+	for _, tc := range []struct {
+		name, fields string
+	}{
+		{name: "null config", fields: `"manifests":[],"config":null`},
+		{name: "null layers", fields: `"manifests":[],"layers":null`},
+		{name: "duplicate config", fields: `"manifests":[],"config":{},"config":null`},
+		{name: "duplicate layers", fields: `"manifests":[],"layers":[],"layers":null`},
+		{name: "case folded config", fields: `"config":123,"CONFIG":null`},
+		{name: "case folded layers", fields: `"layers":123,"LAYERS":null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := []byte(`{"schemaVersion":2,` + tc.fields + `}`)
+			if _, _, err := distribution.UnmarshalManifest(v1.MediaTypeImageIndex, b); err == nil {
+				t.Errorf("accepted image index with %s", tc.fields)
+			}
+		})
+	}
 }

@@ -242,4 +242,18 @@ func TestValidateManifest(t *testing.T) {
 			t.Error("index should not be valid")
 		}
 	})
+	t.Run("null manifests", func(t *testing.T) {
+		for _, fields := range []string{
+			`"manifests":null`,
+			`"MANIFESTS":null`,
+			`"manife\u017fts":null`,
+			`"manifests":123,"manifests":null`,
+			`"manifests":123,"MANIFESTS":null`,
+		} {
+			b := []byte(`{"schemaVersion":2,"config":{},"layers":[],` + fields + `}`)
+			if _, _, err := distribution.UnmarshalManifest(v1.MediaTypeImageManifest, b); err == nil {
+				t.Errorf("accepted image manifest with %s", fields)
+			}
+		}
+	})
 }
