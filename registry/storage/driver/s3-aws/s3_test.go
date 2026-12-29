@@ -379,6 +379,48 @@ func TestWriterWriteExcludesFailedPartFromCount(t *testing.T) {
 	}
 }
 
+func TestWriterCancelToleratesMissingUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		code    string
+		wantErr bool
+	}{
+		{name: "already aborted", status: http.StatusNotFound, code: s3.ErrCodeNoSuchUpload},
+		{name: "backend failure", status: http.StatusForbidden, code: "AccessDenied", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(tc.status)
+				fmt.Fprintf(w, "<Error><Code>%s</Code><Message>abort refused</Message></Error>", tc.code)
+			}))
+			t.Cleanup(server.Close)
+
+			sess := session.Must(session.NewSession(&aws.Config{
+				Credentials:      credentials.NewStaticCredentials("access-key", "secret-key", ""),
+				DisableSSL:       aws.Bool(true),
+				Endpoint:         aws.String(server.URL),
+				Region:           aws.String("us-east-1"),
+				S3ForcePathStyle: aws.Bool(true),
+			}))
+			d := &driver{S3: s3.New(sess), Bucket: "bucket", ChunkSize: 8, pool: newBufferPool()}
+			w := d.newWriter(t.Context(), "key", "upload-id", nil).(*writer)
+
+			err := w.Cancel(t.Context())
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("Cancel() succeeded, want the backend error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Cancel() = %v, want nil for an upload that is already gone", err)
+			}
+		})
+	}
+}
+
 func BenchmarkWriterBufferGrowth(b *testing.B) {
 	const (
 		chunkSize = 10 * 1024 * 1024
