@@ -37,15 +37,10 @@ type proxyingRegistry struct {
 	upstream          *upstreamTransport
 	authChallenger    authChallenger
 	basicAuth         auth.CredentialStore
-	transport         http.RoundTripper
 }
 
 // NewRegistryPullThroughCache creates a registry acting as a pull through cache
 func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy) (distribution.Namespace, error) {
-	return newRegistryPullThroughCache(ctx, registry, driver, config, http.DefaultTransport)
-}
-
-func newRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy, tr http.RoundTripper) (distribution.Namespace, error) {
 	origins, err := challenge.TrustedRealmOrigins(config.RemoteURL, config.TrustedRealms)
 	if err != nil {
 		return nil, err
@@ -59,10 +54,15 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
+	upstream, err := newProxyTransport(config.TLS, remoteURL, redirectOrigins)
+	if err != nil {
+		return nil, err
+	}
+
 	challenger := &remoteAuthChallenger{
 		remoteURL:      *remoteURL,
 		trustedOrigins: origins,
-		transport:      tr,
+		transport:      &upstream.registryTransport,
 		cm:             challenge.NewSimpleManager(),
 	}
 	var basicAuth auth.CredentialStore
@@ -162,10 +162,9 @@ func newRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
-		upstream:          newUpstreamTransport(remoteURL, redirectOrigins, tr),
+		upstream:          upstream,
 		authChallenger:    challenger,
 		basicAuth:         basicAuth,
-		transport:         tr,
 	}, nil
 }
 
@@ -195,7 +194,8 @@ func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository s
 }
 
 func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
-	tr := transport.NewTransport(pr.upstream, pr.upstreamAuthorizer(ctx, name.Name(), pr.transport))
+	authorizer := pr.upstreamAuthorizer(ctx, name.Name(), &pr.upstream.registryTransport)
+	tr := transport.NewTransport(pr.upstream, authorizer)
 	localRepo, err := pr.embedded.Repository(ctx, name)
 	if err != nil {
 		return nil, err

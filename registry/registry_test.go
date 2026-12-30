@@ -163,6 +163,28 @@ func TestNewRegistryRejectsConflictingAuth(t *testing.T) {
 	}
 }
 
+func TestNewRegistryRejectsInvalidProxyTLS(t *testing.T) {
+	for _, tc := range []struct {
+		remote string
+		tls    configuration.ProxyTLS
+		want   string
+	}{
+		{"", configuration.ProxyTLS{RootCAs: []string{"ca.pem"}}, "proxy.remoteurl"},
+		{"https://", configuration.ProxyTLS{InsecureSkipVerify: true}, "proxy.remoteurl"},
+		{"http://registry.example", configuration.ProxyTLS{Certificate: "cert", Key: "key"}, "proxy.remoteurl"},
+		{"https://registry.example", configuration.ProxyTLS{Certificate: "cert"}, "proxy.tls.key"},
+		{"https://registry.example", configuration.ProxyTLS{Key: "key"}, "proxy.tls.certificate"},
+	} {
+		cfg := &configuration.Configuration{
+			Storage: configuration.Storage{"inmemory": {}},
+			Proxy:   configuration.Proxy{RemoteURL: tc.remote, TLS: tc.tls},
+		}
+		if _, err := NewRegistry(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("proxy %+v: expected error mentioning %s, got %v", cfg.Proxy, tc.want, err)
+		}
+	}
+}
+
 func TestNewRegistryRejectsInvalidTrustedRealms(t *testing.T) {
 	for _, tc := range []struct {
 		name, remote, realm, wantErr string

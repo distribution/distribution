@@ -1,6 +1,9 @@
 package configuration
 
-import "errors"
+import (
+	"errors"
+	"net/url"
+)
 
 // Validate checks the configuration without modifying it or applying defaults.
 func (c *Configuration) Validate() error {
@@ -16,7 +19,25 @@ func (c *Configuration) Validate() error {
 	if err := c.HTTP.validate(); err != nil {
 		return err
 	}
+	if err := c.Proxy.validate(); err != nil {
+		return err
+	}
 	return c.Auth.Validate()
+}
+
+func (p Proxy) validate() error {
+	hasCert, hasKey := p.TLS.Certificate != "", p.TLS.Key != ""
+	if hasCert != hasKey {
+		return errors.New("proxy.tls.certificate and proxy.tls.key must be provided together")
+	}
+	if !hasCert && len(p.TLS.RootCAs) == 0 && !p.TLS.InsecureSkipVerify {
+		return nil
+	}
+	remote, err := url.Parse(p.RemoteURL)
+	if err != nil || remote.Scheme != "https" || remote.Hostname() == "" {
+		return errors.New("proxy.tls requires a valid HTTPS proxy.remoteurl")
+	}
+	return nil
 }
 
 func (t Tags) validate() error {
