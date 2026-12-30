@@ -254,6 +254,28 @@ func TestNewAppRejectsConflictingAuth(t *testing.T) {
 	})
 }
 
+// TestNewApp_EnvImplicitMaintenanceMaps verifies that maintenance settings
+// configured through environment variables, which the config parser builds as
+// map[string]any maps, are accepted like their YAML map[any]any counterparts.
+func TestNewApp_EnvImplicitMaintenanceMaps(t *testing.T) {
+	config := configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory": configuration.Parameters{},
+			"maintenance": configuration.Parameters{
+				"uploadpurging": map[string]any{"enabled": false},
+				"readonly":      map[string]any{"enabled": true},
+			},
+		},
+	}
+
+	app := NewApp(t.Context(), &config)
+	defer app.Shutdown()
+
+	if !app.readOnly {
+		t.Fatal("readonly maintenance setting from an environment-style map was not applied")
+	}
+}
+
 // TestNewApp covers the creation of an application via NewApp with a
 // configuration.
 func TestNewApp(t *testing.T) {
