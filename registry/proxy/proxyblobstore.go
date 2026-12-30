@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -91,9 +92,20 @@ func (pbs *proxyBlobStore) serveBlobRange(ctx context.Context, w http.ResponseWr
 }
 
 func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter, r *http.Request, dgst digest.Digest) error {
+	var forceRefresh bool
 	if desc, err := pbs.localStore.Stat(ctx, dgst); err == nil {
-		proxyMetrics.BlobPush(uint64(desc.Size), true)
-		return pbs.localStore.ServeBlob(ctx, w, r, dgst)
+		err = pbs.localStore.ServeBlob(ctx, w, r, dgst)
+		if err == nil {
+			proxyMetrics.BlobPush(uint64(desc.Size), true)
+			return nil
+		}
+		if !errors.Is(err, distribution.ErrBlobUnknown) {
+			return err
+		}
+		// Cached metadata pointed to missing blob data; discard the stale local
+		// entry if possible and fall back to upstream.
+		_ = pbs.localStore.Delete(ctx, dgst)
+		forceRefresh = true
 	}
 
 	if err := pbs.authChallenger.tryEstablishChallenges(ctx); err != nil {
@@ -108,7 +120,7 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 	if err != nil {
 		return err
 	}
-	desc, hit, err := pbs.ensureCached(ctx, ref)
+	desc, hit, err := pbs.ensureCached(ctx, ref, forceRefresh)
 	if err != nil {
 		return err
 	}
@@ -147,7 +159,7 @@ func (pbs *proxyBlobStore) ServeBlob(ctx context.Context, w http.ResponseWriter,
 	return nil
 }
 
-func (pbs *proxyBlobStore) ensureCached(ctx context.Context, ref reference.Canonical) (v1.Descriptor, bool, error) {
+func (pbs *proxyBlobStore) ensureCached(ctx context.Context, ref reference.Canonical, forceRefresh bool) (v1.Descriptor, bool, error) {
 	key := ref.String()
 	d := &blobDownload{done: make(chan struct{})}
 	if pending, ok := pbs.downloads.LoadOrStore(key, d); ok {
@@ -163,10 +175,12 @@ func (pbs *proxyBlobStore) ensureCached(ctx context.Context, ref reference.Canon
 	defer close(d.done)
 	defer pbs.downloads.Delete(key)
 
-	// Another request may have finished between the initial miss and LoadOrStore.
-	if desc, err := pbs.localStore.Stat(ctx, ref.Digest()); err == nil {
-		d.desc = desc
-		return desc, true, nil
+	if !forceRefresh {
+		// Another request may have finished between the initial miss and LoadOrStore.
+		if desc, err := pbs.localStore.Stat(ctx, ref.Digest()); err == nil {
+			d.desc = desc
+			return desc, true, nil
+		}
 	}
 	// Other clients may be waiting for this download. Bound it by the cache
 	// timeout rather than the lifetime of the first request.
