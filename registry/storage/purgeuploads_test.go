@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"path"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/distribution/distribution/v3/internal/uuid"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
+	"github.com/distribution/distribution/v3/registry/storage/driver/base"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 )
 
@@ -161,5 +163,78 @@ func TestPurgeMissingStartedAt(t *testing.T) {
 	}
 	if len(deleted) > 0 {
 		t.Errorf("Files unexpectedly deleted: %s", deleted)
+	}
+}
+
+// purgeAbortDriver records the prefixes PurgeUploads asks to abort multipart
+// uploads under, and can be made to fail. Incomplete parts are not listable
+// objects, so a purge that only deletes the directory leaves them behind.
+type purgeAbortDriver struct {
+	driver.StorageDriver
+	aborted  []string
+	abortErr error
+}
+
+func (d *purgeAbortDriver) AbortMultipartUploads(ctx context.Context, prefix string) error {
+	d.aborted = append(d.aborted, prefix)
+	return d.abortErr
+}
+
+func TestPurgeAbortsMultipartUploads(t *testing.T) {
+	inner, ctx := testUploadFS(t, 2, "test-repo", time.Now().Add(-48*time.Hour))
+	d := &purgeAbortDriver{StorageDriver: inner}
+
+	deleted, errs := PurgeUploads(ctx, d, time.Now().Add(-24*time.Hour), true)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %q", errs)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("deleted %d directories, want 2", len(deleted))
+	}
+	if len(d.aborted) != 2 {
+		t.Fatalf("multipart aborts = %v, want one per purged upload", d.aborted)
+	}
+	for _, prefix := range d.aborted {
+		if !strings.Contains(prefix, "_uploads") {
+			t.Fatalf("abort prefix %q is not an upload directory", prefix)
+		}
+	}
+}
+
+// Drivers reach the registry wrapped in base.Base, which only promotes the
+// methods of the StorageDriver interface it embeds.
+func TestPurgeAbortsMultipartUploadsThroughWrapper(t *testing.T) {
+	inner, ctx := testUploadFS(t, 1, "test-repo", time.Now().Add(-48*time.Hour))
+	aborter := &purgeAbortDriver{StorageDriver: inner}
+	wrapped := &base.Base{StorageDriver: aborter}
+
+	deleted, errs := PurgeUploads(ctx, wrapped, time.Now().Add(-24*time.Hour), true)
+	if len(errs) != 0 {
+		t.Fatalf("unexpected errors: %q", errs)
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("deleted %d directories, want 1", len(deleted))
+	}
+	if len(aborter.aborted) != 1 {
+		t.Fatalf("multipart aborts = %v, want the wrapped driver to be asked", aborter.aborted)
+	}
+}
+
+func TestPurgeAbortFailureKeepsDirectory(t *testing.T) {
+	inner, ctx := testUploadFS(t, 1, "test-repo", time.Now().Add(-48*time.Hour))
+	d := &purgeAbortDriver{StorageDriver: inner, abortErr: errors.New("abort unavailable")}
+
+	deleted, errs := PurgeUploads(ctx, d, time.Now().Add(-24*time.Hour), true)
+	if len(deleted) != 0 {
+		t.Fatalf("directories reported as reclaimed after a failed abort: %v", deleted)
+	}
+	if len(errs) != 1 {
+		t.Fatalf("abort failure not reported: %q", errs)
+	}
+	// The parts outlive the directory, so it has to stay discoverable for the
+	// next purge to retry the abort.
+	uploads, errs := getOutstandingUploads(ctx, d)
+	if len(errs) != 0 || len(uploads) != 1 {
+		t.Fatalf("upload directory not left for a later purge: %v, %q", uploads, errs)
 	}
 }

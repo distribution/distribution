@@ -131,6 +131,15 @@ type FileWriter interface {
 	Commit(context.Context) error
 }
 
+// MultipartAborter is an optional interface for drivers that stage writes in
+// multipart uploads. The parts of an incomplete upload are not listable
+// objects, so Delete cannot reclaim them: discarding an upload has to abort
+// them explicitly or they occupy storage until a bucket lifecycle rule expires
+// them. prefix is a storage path, as accepted by the other driver methods.
+type MultipartAborter interface {
+	AbortMultipartUploads(ctx context.Context, prefix string) error
+}
+
 // PathRegexp is the regular expression which each file path must match. A
 // file path is absolute, beginning with a slash and containing a positive
 // number of path components separated by slashes, where each component is

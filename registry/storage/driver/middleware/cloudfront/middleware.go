@@ -42,6 +42,11 @@ type cloudFrontStorageMiddleware struct {
 
 var _ storagedriver.StorageDriver = &cloudFrontStorageMiddleware{}
 
+// Unwrap keeps the wrapped driver's optional interfaces reachable.
+func (lh *cloudFrontStorageMiddleware) Unwrap() storagedriver.StorageDriver {
+	return lh.StorageDriver
+}
+
 // newCloudFrontStorageMiddleware constructs and returns a new CloudFront
 // LayerHandler implementation.
 //

@@ -40,7 +40,17 @@ func PurgeUploads(ctx context.Context, driver storageDriver.StorageDriver, older
 			logrus.Infof("Upload files in %s have older date (%s) than purge date (%s).  Removing upload directory.",
 				uploadData.containingDir, uploadData.startedAt, olderThan)
 			if actuallyDelete {
-				err = driver.Delete(ctx, uploadData.containingDir)
+				// Incomplete multipart parts are not listable objects, so Delete
+				// cannot reclaim them. Abort them first, and keep the directory
+				// when the abort fails: removing it would strand the parts with
+				// no startedat left for a later purge to find them by, and the
+				// directory would be reported as reclaimed while it was not.
+				if aborter, ok := multipartAborter(driver); ok {
+					err = aborter.AbortMultipartUploads(ctx, uploadData.containingDir)
+				}
+				if err == nil {
+					err = driver.Delete(ctx, uploadData.containingDir)
+				}
 			}
 			if err == nil {
 				deleted = append(deleted, uploadData.containingDir)
@@ -52,6 +62,23 @@ func PurgeUploads(ctx context.Context, driver storageDriver.StorageDriver, older
 
 	logrus.Infof("Purge uploads finished.  Num deleted=%d, num errors=%d", len(deleted), len(errors))
 	return deleted, errors
+}
+
+// multipartAborter looks for a driver that stages writes in multipart uploads,
+// reaching through wrappers such as base.Base and the storage middlewares.
+func multipartAborter(driver storageDriver.StorageDriver) (storageDriver.MultipartAborter, bool) {
+	for {
+		if aborter, ok := driver.(storageDriver.MultipartAborter); ok {
+			return aborter, true
+		}
+		wrapper, ok := driver.(interface {
+			Unwrap() storageDriver.StorageDriver
+		})
+		if !ok {
+			return nil, false
+		}
+		driver = wrapper.Unwrap()
+	}
 }
 
 // getOutstandingUploads walks the upload directory, collecting files
