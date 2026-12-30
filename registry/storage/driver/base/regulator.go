@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"time"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 )
@@ -171,6 +172,10 @@ func (r *regulator) Delete(ctx context.Context, path string) error {
 	defer r.exit()
 
 	return r.StorageDriver.Delete(ctx, path)
+}
+
+func (r *regulator) RedirectGrace() time.Duration {
+	return storagedriver.RedirectGrace(r.StorageDriver)
 }
 
 // RedirectURL returns a URL which may be used to retrieve the content stored at

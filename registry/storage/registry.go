@@ -299,14 +299,21 @@ func (repo *repository) Manifests(ctx context.Context, options ...distribution.M
 		linkDirectoryPathSpec: manifestDirectoryPathSpec,
 	}
 
+	references := &referenceHandler{
+		blobStore: repo.blobStore,
+		name:      repo.Named().Name(),
+	}
+
 	manifestListHandler := &manifestListHandler{
 		ctx:                  ctx,
 		repository:           repo,
 		blobStore:            blobStore,
 		validateImageIndexes: repo.validateImageIndexes,
+		references:           references,
 	}
 
 	ms := &manifestStore{
+		references: references,
 		ctx:        ctx,
 		repository: repo,
 		blobStore:  blobStore,
@@ -322,6 +329,7 @@ func (repo *repository) Manifests(ctx context.Context, options ...distribution.M
 			repository:   repo,
 			blobStore:    blobStore,
 			manifestURLs: repo.registry.manifestURLs,
+			references:   references,
 		},
 		ocischemaIndexHandler: &ocischemaIndexHandler{
 			manifestListHandler: manifestListHandler,

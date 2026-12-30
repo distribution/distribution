@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/stretchr/testify/require"
@@ -94,12 +95,13 @@ func TestCloudFrontRedirectURL(t *testing.T) {
 	})
 	defer ipServer.Close()
 
-	newMW := func(trustedProxies any) storagedriver.StorageDriver {
+	newMW := func(trustedProxies any, duration time.Duration) storagedriver.StorageDriver {
 		t.Helper()
 		opts := map[string]any{
 			"baseurl":      "https://cf.example.com/",
 			"privatekey":   keyPath,
 			"keypairid":    "test",
+			"duration":     duration,
 			"ipfilteredby": "awsregion",
 			"awsregion":    "us-east-1",
 			"iprangesurl":  serverIPRanges(ipServer),
@@ -112,8 +114,12 @@ func TestCloudFrontRedirectURL(t *testing.T) {
 		return driver
 	}
 
-	directMW := newMW(nil)
-	proxiedMW := newMW("10.0.0.0/8")
+	directMW := newMW(nil, time.Hour)
+	proxiedMW := newMW("10.0.0.0/8", time.Minute)
+
+	// Either CloudFront or S3 can issue the longer-lived URL.
+	require.Equal(t, time.Hour, storagedriver.RedirectGrace(directMW))
+	require.Equal(t, storagedriver.DefaultRedirectURLLifetime, storagedriver.RedirectGrace(proxiedMW))
 
 	tests := []struct {
 		name       string

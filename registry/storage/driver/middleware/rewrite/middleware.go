@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	storagemiddleware "github.com/distribution/distribution/v3/registry/storage/driver/middleware"
@@ -57,6 +58,10 @@ func newRewriteStorageMiddleware(ctx context.Context, sd storagedriver.StorageDr
 	}
 
 	return r, nil
+}
+
+func (r *rewriteStorageMiddleware) RedirectGrace() time.Duration {
+	return storagedriver.RedirectGrace(r.StorageDriver)
 }
 
 func (r *rewriteStorageMiddleware) RedirectURL(req *http.Request, path string) (string, error) {

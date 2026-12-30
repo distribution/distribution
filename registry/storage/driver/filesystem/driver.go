@@ -335,7 +335,7 @@ func (d *driver) Move(ctx context.Context, sourcePath string, destPath string) e
 		return err
 	}
 
-	err := os.Rename(source, dest)
+	err := renameFile(ctx, source, dest)
 	return err
 }
 
@@ -353,6 +353,9 @@ func (d *driver) Delete(ctx context.Context, subPath string) error {
 	err = os.RemoveAll(fullPath)
 	return err
 }
+
+// RedirectGrace is zero because local files are always streamed directly.
+func (*driver) RedirectGrace() time.Duration { return 0 }
 
 // RedirectURL returns a URL which may be used to retrieve the content stored at the given path.
 func (d *driver) RedirectURL(*http.Request, string) (string, error) {

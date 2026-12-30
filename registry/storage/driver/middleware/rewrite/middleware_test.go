@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/base"
 	"github.com/stretchr/testify/require"
 )
@@ -12,6 +14,8 @@ import (
 type mockSD struct {
 	base.Base
 }
+
+func (*mockSD) RedirectGrace() time.Duration { return time.Hour }
 
 func (*mockSD) RedirectURL(_ *http.Request, urlPath string) (string, error) {
 	return "http://some.host/some/path/file", nil
@@ -55,6 +59,7 @@ func TestRewriteHostsScheme(t *testing.T) {
 	url, err := middleware.RedirectURL(nil, "")
 	require.NoError(t, err)
 	require.Equal(t, "https://example.com/some/path/file", url)
+	require.Equal(t, time.Hour, storagedriver.RedirectGrace(middleware))
 }
 
 func TestTrimPrefix(t *testing.T) {

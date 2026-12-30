@@ -29,17 +29,17 @@ type GCOpts struct {
 	BlobDescriptorCache cache.BlobDescriptorCacheProvider
 }
 
-// Clear the cache before removing a link or blob so a cache error leaves the
-// corresponding storage entry available for a subsequent GC run.
-func (opts GCOpts) clearDescriptor(ctx context.Context, repo string, dgst digest.Digest) error {
-	if opts.BlobDescriptorCache == nil {
+// clearDescriptor invalidates the cache before removal so a cache error
+// leaves the corresponding storage entry available for retry.
+func clearDescriptor(ctx context.Context, provider cache.BlobDescriptorCacheProvider, repo string, dgst digest.Digest) error {
+	if provider == nil {
 		return nil
 	}
 
-	var descriptors distribution.BlobDescriptorService = opts.BlobDescriptorCache
+	var descriptors distribution.BlobDescriptorService = provider
 	if repo != "" {
 		var err error
-		descriptors, err = opts.BlobDescriptorCache.RepositoryScoped(repo)
+		descriptors, err = provider.RepositoryScoped(repo)
 		if err != nil {
 			return err
 		}
@@ -68,10 +68,16 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	}
 
 	// mark
-	markSet := make(map[digest.Digest]struct{})
+	retainedDigests := make(map[digest.Digest]struct{})
 	deleteLayerSet := make(map[layerLinkPathSpec]struct{})
 	manifestArr := make([]ManifestDel, 0)
+	var repos []string
+	// Revisions are retained by global blob digest. Keep the native edges
+	// of every repository that has a retained subject revision.
+	markReferrersBySubject := make(map[digest.Digest][]func() error)
+	var newlyRetainedDigests []digest.Digest
 	err := repositoryEnumerator.Enumerate(ctx, func(repoName string) error {
+		repos = append(repos, repoName)
 		if !opts.Quiet {
 			emit(repoName)
 		}
@@ -116,7 +122,56 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			}
 		}
 
-		traversedManifests := make(map[digest.Digest]struct{})
+		var seenInRepo map[digest.Digest]struct{}
+		if opts.RemoveUntagged {
+			seenInRepo = make(map[digest.Digest]struct{})
+		}
+
+		// With native referrer retention, a manifest's dependencies still
+		// need to be visited in each repository that retains its revision.
+		markAndReportSeen := func(dgst digest.Digest) bool {
+			delete(deleteLayerSet, layerLinkPathSpec{name: repoName, digest: dgst})
+			_, marked := retainedDigests[dgst]
+			if !marked {
+				retainedDigests[dgst] = struct{}{}
+				if opts.RemoveUntagged {
+					newlyRetainedDigests = append(newlyRetainedDigests, dgst)
+				}
+				if !opts.Quiet {
+					emit("%s: marking blob %s", repoName, dgst)
+				}
+			}
+			if seenInRepo != nil {
+				_, seen := seenInRepo[dgst]
+				seenInRepo[dgst] = struct{}{}
+				return seen
+			}
+			return marked
+		}
+
+		markReachable := func(dgst digest.Digest) error {
+			if markAndReportSeen(dgst) && opts.RemoveUntagged {
+				return nil
+			}
+			return markManifestReferences(dgst, manifestService, manifestSet, ctx, markAndReportSeen)
+		}
+		if opts.RemoveUntagged {
+			edges, err := collectNativeReferrerEdges(ctx, storageDriver, repoName, manifestService, manifestSet)
+			if err != nil {
+				return err
+			}
+			for subject, referrers := range edges {
+				markReferrersBySubject[subject] = append(markReferrersBySubject[subject], func() error {
+					for _, referrer := range referrers {
+						if err := markReachable(referrer); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+		}
+
 		markManifest := func(dgst digest.Digest) error {
 			if opts.RemoveUntagged {
 				// fetch all tags where this manifest is the latest one
@@ -129,33 +184,14 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 					// all of these tags could contain manifest in history
 					// which means that we need check (and delete) those references when deleting manifest
 					allTags, err := repository.Tags(ctx).All(ctx)
-					if err != nil {
-						if _, ok := err.(distribution.ErrRepositoryUnknown); ok {
-							if !opts.Quiet {
-								emit("manifest tags path of repository %s does not exist", repoName)
-							}
-							return nil
-						}
-						return fmt.Errorf("failed to retrieve tags %v", err)
+					if _, missing := errors.AsType[distribution.ErrRepositoryUnknown](err); err != nil && !missing {
+						return fmt.Errorf("failed to retrieve tags %w", err)
 					}
 					manifestArr = append(manifestArr, ManifestDel{Name: repoName, Digest: dgst, Tags: allTags})
 					return nil
 				}
 			}
-			// Mark the manifest's blob
-			if !opts.Quiet {
-				emit("%s: marking manifest %s ", repoName, dgst)
-			}
-			markSet[dgst] = struct{}{}
-
-			return markManifestReferences(dgst, manifestService, manifestSet, traversedManifests, ctx, func(d digest.Digest) {
-				if _, marked := markSet[d]; !marked {
-					markSet[d] = struct{}{}
-					if !opts.Quiet {
-						emit("%s: marking blob %s", repoName, d)
-					}
-				}
-			})
+			return markReachable(dgst)
 		}
 		for _, dgst := range manifests {
 			if err = markManifest(dgst); err != nil {
@@ -181,7 +217,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 
 		// Multiple digest aliases can enumerate the same canonical link.
 		err = layerEnumerator.Enumerate(ctx, func(dgst digest.Digest) error {
-			if _, ok := markSet[dgst]; !ok {
+			if _, ok := retainedDigests[dgst]; !ok {
 				deleteLayerSet[layerLinkPathSpec{name: repoName, digest: dgst}] = struct{}{}
 			}
 			return nil
@@ -199,13 +235,23 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		return fmt.Errorf("failed to mark: %v", err)
 	}
 
-	manifestArr = unmarkReferencedManifest(manifestArr, markSet, opts.Quiet)
+	// A retained digest can activate reverse edges in several repositories.
+	// Follow entries appended while marking referrers and their dependencies.
+	for i := 0; i < len(newlyRetainedDigests); i++ {
+		for _, markReferrers := range markReferrersBySubject[newlyRetainedDigests[i]] {
+			if err := markReferrers(); err != nil {
+				return fmt.Errorf("failed to mark referrers of %s: %w", newlyRetainedDigests[i], err)
+			}
+		}
+	}
+
+	manifestArr = unmarkReferencedManifest(manifestArr, retainedDigests, opts.Quiet)
 
 	// sweep
 	vacuum := NewVacuum(ctx, storageDriver)
 	if !opts.DryRun {
 		for _, obj := range manifestArr {
-			if err := opts.clearDescriptor(ctx, obj.Name, obj.Digest); err != nil {
+			if err := clearDescriptor(ctx, opts.BlobDescriptorCache, obj.Name, obj.Digest); err != nil {
 				return err
 			}
 			err = vacuum.RemoveManifest(obj.Name, obj.Digest, obj.Tags)
@@ -214,11 +260,32 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			}
 		}
 	}
+	if !opts.DryRun {
+		for _, name := range repos {
+			err := walkReferrerRecords(ctx, storageDriver, name, func(key string, _, referrer digest.Digest) error {
+				revision, err := manifestRevisionLinkPath(name, referrer)
+				if err != nil {
+					return err
+				}
+				_, err = storageDriver.Stat(ctx, revision)
+				if !isMissingPath(err) {
+					return err
+				}
+				if err := storageDriver.Delete(ctx, key); !isMissingPath(err) {
+					return err
+				}
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("pruning referrers in %s: %w", name, err)
+			}
+		}
+	}
 	blobService := registry.Blobs()
 	deleteSet := make(map[digest.Digest]struct{})
 	err = blobService.Enumerate(ctx, func(dgst digest.Digest) error {
-		// check if digest is in markSet. If not, delete it!
-		if _, ok := markSet[dgst]; !ok {
+		// Only blobs outside the retained set are eligible for deletion.
+		if _, ok := retainedDigests[dgst]; !ok {
 			deleteSet[dgst] = struct{}{}
 		}
 		return nil
@@ -227,7 +294,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		return fmt.Errorf("error enumerating blobs: %v", err)
 	}
 	if !opts.Quiet {
-		emit("\n%d blobs marked, %d blobs and %d manifests eligible for deletion", len(markSet), len(deleteSet), len(manifestArr))
+		emit("\n%d blobs marked, %d blobs and %d manifests eligible for deletion", len(retainedDigests), len(deleteSet), len(manifestArr))
 	}
 	// Revoke repository membership before deleting the underlying data.
 	// A link to a missing blob is skipped by layer enumeration on retry.
@@ -238,7 +305,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		if opts.DryRun {
 			continue
 		}
-		if err := opts.clearDescriptor(ctx, link.name, link.digest); err != nil {
+		if err := clearDescriptor(ctx, opts.BlobDescriptorCache, link.name, link.digest); err != nil {
 			return err
 		}
 		if err := vacuum.RemoveLayer(link.name, link.digest); err != nil {
@@ -252,7 +319,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		if opts.DryRun {
 			continue
 		}
-		if err := opts.clearDescriptor(ctx, "", dgst); err != nil {
+		if err := clearDescriptor(ctx, opts.BlobDescriptorCache, "", dgst); err != nil {
 			return err
 		}
 		err = vacuum.RemoveBlob(string(dgst))
@@ -264,11 +331,11 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	return err
 }
 
-// unmarkReferencedManifest filters out manifest present in markSet
-func unmarkReferencedManifest(manifestArr []ManifestDel, markSet map[digest.Digest]struct{}, quietOutput bool) []ManifestDel {
+// unmarkReferencedManifest filters out revisions whose digests are retained.
+func unmarkReferencedManifest(manifestArr []ManifestDel, retainedDigests map[digest.Digest]struct{}, quietOutput bool) []ManifestDel {
 	filtered := make([]ManifestDel, 0)
 	for _, obj := range manifestArr {
-		if _, ok := markSet[obj.Digest]; !ok {
+		if _, ok := retainedDigests[obj.Digest]; !ok {
 			if !quietOutput {
 				emit("manifest eligible for deletion: %s", obj)
 			}
@@ -280,12 +347,7 @@ func unmarkReferencedManifest(manifestArr []ManifestDel, markSet map[digest.Dige
 }
 
 // markManifestReferences marks the manifest references
-func markManifestReferences(dgst digest.Digest, manifestService distribution.ManifestService, manifestSet map[digest.Digest]struct{}, traversedManifests map[digest.Digest]struct{}, ctx context.Context, ingester func(digest.Digest)) error {
-	if _, traversed := traversedManifests[dgst]; traversed {
-		return nil
-	}
-	traversedManifests[dgst] = struct{}{}
-
+func markManifestReferences(dgst digest.Digest, manifestService distribution.ManifestService, manifestSet map[digest.Digest]struct{}, ctx context.Context, ingester func(digest.Digest) bool) error {
 	manifest, err := manifestService.Get(ctx, dgst)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve manifest for digest %v: %v", dgst, err)
@@ -293,10 +355,9 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 
 	descriptors := manifest.References()
 	for _, descriptor := range descriptors {
-		ingester(descriptor.Digest)
 
-		// Do not re-traverse manifests already expanded in this repository.
-		if _, traversed := traversedManifests[descriptor.Digest]; traversed {
+		// do not visit references if already marked
+		if ingester(descriptor.Digest) {
 			continue
 		}
 
@@ -307,7 +368,7 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 			isManifest, _ = manifestService.Exists(ctx, descriptor.Digest)
 		}
 		if isManifest {
-			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, traversedManifests, ctx, ingester)
+			err := markManifestReferences(descriptor.Digest, manifestService, manifestSet, ctx, ingester)
 			if err != nil {
 				return err
 			}

@@ -281,6 +281,11 @@ func (base *Base) Delete(ctx context.Context, path string) error {
 	return err
 }
 
+// RedirectGrace preserves the underlying driver's redirect lifetime.
+func (base *Base) RedirectGrace() time.Duration {
+	return storagedriver.RedirectGrace(base.StorageDriver)
+}
+
 // RedirectURL wraps RedirectURL of the underlying storage driver.
 func (base *Base) RedirectURL(r *http.Request, path string) (string, error) {
 	ctx, span := tracer.Start(r.Context(), "RedirectURL")

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Version is a string representing the storage driver version, of the form
@@ -39,11 +40,23 @@ type WalkOptions struct {
 	// If StartAfterHint is set, the walk may start with the first item lexographically
 	// after the hint, but it is not guaranteed and drivers may start the walk from the path.
 	StartAfterHint string
+
+	// StartAfterFile indicates that StartAfterHint is a file path. The file
+	// can already have been removed when a subsequent page is requested.
+	StartAfterFile bool
 }
 
 func WithStartAfterHint(startAfterHint string) func(*WalkOptions) {
 	return func(s *WalkOptions) {
 		s.StartAfterHint = startAfterHint
+	}
+}
+
+// WithStartAfterFile resumes a walk after a leaf even if that leaf is gone.
+func WithStartAfterFile(path string) func(*WalkOptions) {
+	return func(s *WalkOptions) {
+		s.StartAfterHint = path
+		s.StartAfterFile = true
 	}
 }
 
@@ -110,6 +123,20 @@ type StorageDriver interface {
 	// will continue the traversal.
 	// If the returned error from the WalkFn is ErrFilledBuffer, processing stops.
 	Walk(ctx context.Context, path string, f WalkFn, options ...func(*WalkOptions)) error
+}
+
+// DefaultRedirectURLLifetime is how long a signed blob URL is valid by default.
+const DefaultRedirectURLLifetime = 20 * time.Minute
+
+// RedirectGrace is the time a pull-through cache should retain data after
+// issuing a redirect. Drivers can override the built-in signed URL lifetime
+// without changing the StorageDriver interface.
+func RedirectGrace(d StorageDriver) time.Duration {
+	if g, ok := d.(interface{ RedirectGrace() time.Duration }); ok {
+		return max(0, g.RedirectGrace())
+	}
+	// Keep the blob available until the signed URL expires.
+	return DefaultRedirectURLLifetime
 }
 
 // FileWriter provides an abstraction for an opened writable file-like object in
