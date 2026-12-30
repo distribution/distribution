@@ -49,12 +49,22 @@ func TestCacheSet(t *testing.T) {
 	}
 	cache.sets[dgst] = append(cache.sets[dgst], desc2)
 
-	actual, err = st.Stat(ctx, dgst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if actual.Digest != desc2.Digest {
-		t.Fatalf("Unexpected descriptor %v, expected %v", actual, desc)
+	// A mismatched target must bypass the cache without replacing the
+	// mapping used by other repositories.
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want digest.Digest
+	}{
+		{"mismatch", WithExpectedTarget(ctx, dgst, desc.Digest), desc.Digest},
+		{"no expectation", ctx, desc2.Digest},
+		{"match", WithExpectedTarget(ctx, dgst, desc2.Digest), desc2.Digest},
+		{"other digest", WithExpectedTarget(ctx, desc2.Digest, desc.Digest), desc2.Digest},
+	} {
+		got, err := st.Stat(tc.ctx, dgst)
+		if err != nil || got.Digest != tc.want {
+			t.Errorf("%s: got %q, %v, want %q", tc.name, got.Digest, err, tc.want)
+		}
 	}
 }
 

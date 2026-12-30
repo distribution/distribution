@@ -33,12 +33,29 @@ func NewCachedBlobStatter(cache distribution.BlobDescriptorService, backend dist
 	}
 }
 
+type targetKey struct{}
+
+type expectedTarget struct {
+	digest, target digest.Digest
+}
+
+// WithExpectedTarget tells the descriptor cache which physical digest a
+// verified link resolves to. Different repositories can use the same digest
+// as a legacy alias and as a native blob, sharing a global cache key.
+func WithExpectedTarget(ctx context.Context, dgst, target digest.Digest) context.Context {
+	return context.WithValue(ctx, targetKey{}, expectedTarget{dgst, target})
+}
+
 func (cbds *cachedBlobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
 	cacheRequestCount.Inc(1)
 
 	// try getting from cache
 	desc, cacheErr := cbds.cache.Stat(ctx, dgst)
 	if cacheErr == nil {
+		if want, ok := ctx.Value(targetKey{}).(expectedTarget); ok && dgst == want.digest && desc.Digest != want.target {
+			// The cached mapping can be correct for another repository.
+			return cbds.backend.Stat(ctx, dgst)
+		}
 		cacheHitCount.Inc(1)
 		return desc, nil
 	}

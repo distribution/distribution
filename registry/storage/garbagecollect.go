@@ -29,17 +29,17 @@ type GCOpts struct {
 	BlobDescriptorCache cache.BlobDescriptorCacheProvider
 }
 
-// Clear the cache before removing a link or blob so a cache error leaves the
-// corresponding storage entry available for a subsequent GC run.
-func (opts GCOpts) clearDescriptor(ctx context.Context, repo string, dgst digest.Digest) error {
-	if opts.BlobDescriptorCache == nil {
+// clearDescriptor invalidates the cache before removal so a cache error
+// leaves the corresponding storage entry available for retry.
+func clearDescriptor(ctx context.Context, provider cache.BlobDescriptorCacheProvider, repo string, dgst digest.Digest) error {
+	if provider == nil {
 		return nil
 	}
 
-	var descriptors distribution.BlobDescriptorService = opts.BlobDescriptorCache
+	var descriptors distribution.BlobDescriptorService = provider
 	if repo != "" {
 		var err error
-		descriptors, err = opts.BlobDescriptorCache.RepositoryScoped(repo)
+		descriptors, err = provider.RepositoryScoped(repo)
 		if err != nil {
 			return err
 		}
@@ -206,7 +206,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 	vacuum := NewVacuum(ctx, storageDriver)
 	if !opts.DryRun {
 		for _, obj := range manifestArr {
-			if err := opts.clearDescriptor(ctx, obj.Name, obj.Digest); err != nil {
+			if err := clearDescriptor(ctx, opts.BlobDescriptorCache, obj.Name, obj.Digest); err != nil {
 				return err
 			}
 			err = vacuum.RemoveManifest(obj.Name, obj.Digest, obj.Tags)
@@ -239,7 +239,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		if opts.DryRun {
 			continue
 		}
-		if err := opts.clearDescriptor(ctx, link.name, link.digest); err != nil {
+		if err := clearDescriptor(ctx, opts.BlobDescriptorCache, link.name, link.digest); err != nil {
 			return err
 		}
 		if err := vacuum.RemoveLayer(link.name, link.digest); err != nil {
@@ -253,7 +253,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		if opts.DryRun {
 			continue
 		}
-		if err := opts.clearDescriptor(ctx, "", dgst); err != nil {
+		if err := clearDescriptor(ctx, opts.BlobDescriptorCache, "", dgst); err != nil {
 			return err
 		}
 		err = vacuum.RemoveBlob(string(dgst))

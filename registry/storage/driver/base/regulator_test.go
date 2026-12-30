@@ -5,7 +5,28 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 )
+
+type redirectDriver struct {
+	storagedriver.StorageDriver
+	grace time.Duration
+}
+
+func (d *redirectDriver) RedirectGrace() time.Duration { return d.grace }
+
+func TestRedirectGrace(t *testing.T) {
+	d := &redirectDriver{grace: time.Hour}
+	wrapped := &Base{StorageDriver: NewRegulator(d, 1)}
+	if got := storagedriver.RedirectGrace(wrapped); got != time.Hour {
+		t.Fatalf("wrapped redirect lifetime = %v, want 1h", got)
+	}
+	d.grace = -time.Second
+	if got := storagedriver.RedirectGrace(wrapped); got != 0 {
+		t.Fatalf("negative redirect lifetime = %v, want 0", got)
+	}
+}
 
 func TestRegulatorEnterExit(t *testing.T) {
 	const limit = 500

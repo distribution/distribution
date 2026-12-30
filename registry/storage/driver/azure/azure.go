@@ -25,7 +25,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/appendblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
-	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 )
 
@@ -119,12 +118,6 @@ func (d *driver) GetContent(ctx context.Context, path string) ([]byte, error) {
 
 // PutContent stores the []byte content at a location designated by "path".
 func (d *driver) PutContent(ctx context.Context, path string, contents []byte) error {
-	// max size for block blobs uploaded via single "Put Blob" for version after "2016-05-31"
-	// https://docs.microsoft.com/en-us/rest/api/storageservices/put-blob#remarks
-	if len(contents) > blockblob.MaxUploadBlobBytes {
-		return fmt.Errorf("content size exceeds max allowed limit (%d): %d", blockblob.MaxUploadBlobBytes, len(contents))
-	}
-
 	blobName := d.blobName(path)
 
 	// Azure cannot atomically replace an existing AppendBlob with a BlockBlob.
@@ -133,17 +126,13 @@ func (d *driver) PutContent(ctx context.Context, path string, contents []byte) e
 		return err
 	}
 
-	if err := d.uploadBlockBlob(ctx, blobName, contents); err != nil {
+	// UploadBuffer stages blocks only when the payload exceeds the
+	// single-request limit, then commits them together.
+	if _, err := d.client.NewBlockBlobClient(blobName).UploadBuffer(ctx, contents, nil); err != nil {
 		return fmt.Errorf("failed to upload block blob: %w", err)
 	}
 
 	return nil
-}
-
-func (d *driver) uploadBlockBlob(ctx context.Context, blobName string, contents []byte) error {
-	blockBlobRef := d.client.NewBlockBlobClient(blobName)
-	_, err := blockBlobRef.Upload(ctx, streaming.NopCloser(bytes.NewReader(contents)), nil)
-	return err
 }
 
 func (d *driver) deleteLegacyPutContentBlob(ctx context.Context, blobName string) error {
@@ -464,7 +453,7 @@ func (d *driver) RedirectURL(req *http.Request, path string) (string, error) {
 }
 
 func (d *driver) signBlobURL(ctx context.Context, path string) (string, error) {
-	expiresTime := time.Now().UTC().Add(20 * time.Minute) // default expiration
+	expiresTime := time.Now().UTC().Add(storagedriver.DefaultRedirectURLLifetime)
 	blobName := d.blobName(path)
 	blobRef := d.client.NewBlobClient(blobName)
 	return d.azClient.SignBlobURL(ctx, blobRef.URL(), expiresTime)
