@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
@@ -498,5 +500,73 @@ func TestUploadWrite(t *testing.T) {
 		t.Fatalf("Wrong error type %T: %s", err, err)
 	} else if expected := "500 " + http.StatusText(http.StatusInternalServerError); uploadErr.Status != expected {
 		t.Fatalf("Unexpected response status: %s, expected %s", uploadErr.Status, expected)
+	}
+}
+
+func TestUploadHandleErrorResponseNotFound(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		// expectedCode is the code the caller should see; zero means
+		// distribution.ErrBlobUploadUnknown.
+		expectedCode errcode.ErrorCode
+	}{
+		{name: "no body"},
+		{name: "error without code", body: `{"errors":[{"message":"not found"}]}`},
+		{name: "empty error", body: `{"errors":[{}]}`},
+		{name: "blob upload unknown", body: `{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN"}]}`},
+		{name: "blob upload invalid", body: `{"errors":[{"code":"BLOB_UPLOAD_INVALID","message":"upload closed"}]}`, expectedCode: errcode.ErrorCodeBlobUploadInvalid},
+		{name: "unknown and invalid", body: `{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN"},{"code":"BLOB_UPLOAD_INVALID"}]}`, expectedCode: errcode.ErrorCodeBlobUploadInvalid},
+		{name: "repository name unknown", body: `{"errors":[{"code":"NAME_UNKNOWN"}]}`, expectedCode: errcode.ErrorCodeNameUnknown},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(tc.body)),
+			}
+			err := (&httpBlobUpload{}).handleErrorResponse(resp)
+
+			if tc.expectedCode == 0 {
+				if err != distribution.ErrBlobUploadUnknown {
+					t.Fatalf("Wrong error: %v, expected %s", err, distribution.ErrBlobUploadUnknown)
+				}
+				return
+			}
+			errs, ok := err.(errcode.Errors)
+			if !ok {
+				t.Fatalf("Wrong error: %T: %v, expected errcode.Errors", err, err)
+			}
+			for _, e := range errs {
+				if ec, ok := e.(errcode.ErrorCoder); ok && ec.ErrorCode() == tc.expectedCode {
+					return
+				}
+			}
+			t.Fatalf("Wrong error: %v, expected %s", err, tc.expectedCode)
+		})
+	}
+}
+
+func TestUploadCancelNotFound(t *testing.T) {
+	locationPath := "/v2/test/upload/cancel/uploads/testid"
+	for body, expectErr := range map[string]bool{
+		`{"errors":[{"code":"BLOB_UPLOAD_UNKNOWN"}]}`: false,
+		`{"errors":[{"code":"BLOB_UPLOAD_INVALID"}]}`: true,
+	} {
+		e, c := testServer(testutil.RequestResponseMap{{
+			Request: testutil.Request{Method: http.MethodDelete, Route: locationPath},
+			Response: testutil.Response{
+				StatusCode: http.StatusNotFound,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(body),
+			},
+		}})
+		blobUpload := &httpBlobUpload{ctx: context.Background(), client: &http.Client{}, location: e + locationPath}
+		if err := blobUpload.Cancel(context.Background()); (err != nil) != expectErr {
+			t.Errorf("Cancel with %s: got error %v, expected error: %t", body, err, expectErr)
+		}
+		c()
 	}
 }

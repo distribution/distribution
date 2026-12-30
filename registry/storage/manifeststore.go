@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/distribution/distribution/v3"
@@ -112,17 +113,21 @@ func (ms *manifestStore) Get(ctx context.Context, dgst digest.Digest, options ..
 		case v1.MediaTypeImageIndex:
 			return ms.ocischemaIndexHandler.Unmarshal(ctx, dgst, content)
 		case "":
-			// OCI image or image index - no media type in the content
-
-			// First see if it looks like an image index
+			// An OCI index has a manifests array, which may be empty.
 			res, err := ms.ocischemaIndexHandler.Unmarshal(ctx, dgst, content)
-			resIndex := res.(*ocischema.DeserializedImageIndex)
-			if err == nil && resIndex.Manifests != nil {
-				return resIndex, nil
+			index, _ := res.(*ocischema.DeserializedImageIndex)
+			if err != nil || index == nil {
+				return ms.ocischemaHandler.Unmarshal(ctx, dgst, content)
+			}
+			if index.Manifests != nil {
+				return index, nil
 			}
 
-			// Otherwise, assume it must be an image manifest
-			return ms.ocischemaHandler.Unmarshal(ctx, dgst, content)
+			image, err := ms.ocischemaHandler.Unmarshal(ctx, dgst, content)
+			if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && hasLegacyIndexFields(content) {
+				return index, nil
+			}
+			return image, err
 		default:
 			return nil, distribution.ErrManifestVerification{fmt.Errorf("unrecognized manifest content type %s", versioned.MediaType)}
 		}
@@ -131,8 +136,34 @@ func (ms *manifestStore) Get(ctx context.Context, dgst digest.Digest, options ..
 	return nil, fmt.Errorf("unrecognized manifest schema version %d", versioned.SchemaVersion)
 }
 
+// Older registries accepted indexes without a manifests array when the last
+// config and layers values were null or absent. Only consider this after a
+// successful index decode and a type error decoding the same bytes as an image.
+func hasLegacyIndexFields(content []byte) bool {
+	// Pointers intentionally treat null like an absent field, as the old validator did.
+	var doc struct {
+		Config *json.RawMessage `json:"config"`
+		Layers *json.RawMessage `json:"layers"`
+	}
+	if err := json.Unmarshal(content, &doc); err != nil {
+		return false
+	}
+	return doc.Config == nil && doc.Layers == nil
+}
+
 func (ms *manifestStore) Put(ctx context.Context, manifest distribution.Manifest, options ...distribution.ManifestServiceOption) (digest.Digest, error) {
 	dcontext.GetLogger(ms.ctx).Debug("(*manifestStore).Put")
+
+	for _, option := range options {
+		if opt, ok := option.(distribution.WithManifestDigestAlgorithmOption); ok {
+			if opt.Algorithm != "" {
+				if !opt.Algorithm.Available() {
+					return "", digest.ErrDigestUnsupported
+				}
+				ctx = WithPutDigestAlgorithm(ctx, opt.Algorithm)
+			}
+		}
+	}
 
 	switch manifest.(type) {
 	case *schema2.DeserializedManifest:

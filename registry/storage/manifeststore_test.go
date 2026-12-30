@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"testing"
@@ -396,13 +397,33 @@ func testOCIManifestStorage(t *testing.T, testname string, includeMediaTypes boo
 		t.Fatalf("%s: unexpected schema version for result, %d", testname, fetchedManifest.SchemaVersion)
 	}
 
-	payloadMediaType, _, err := fromStore.Payload()
+	payloadMediaType, payload, err := fromStore.Payload()
 	if err != nil {
 		t.Fatalf("%s: error getting payload %v", testname, err)
 	}
 
 	if payloadMediaType != v1.MediaTypeImageManifest {
 		t.Fatalf("%s: unexpected MediaType for manifest payload, %s", testname, payloadMediaType)
+	}
+
+	if !includeMediaTypes {
+		// Older registries accepted this image even though it fails to decode as an index.
+		raw := bytes.Replace(payload, []byte("{"), []byte(`{"manifests":123,"MANIFESTS":null,`), 1)
+		rev, err := ms.(*manifestStore).blobStore.Put(ctx, payloadMediaType, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := ms.Get(ctx, rev.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		image, ok := m.(*ocischema.DeserializedManifest)
+		if !ok {
+			t.Fatalf("expected an image after index decoding failed, got %T", m)
+		}
+		if !reflect.DeepEqual(image.Manifest, fetchedManifest.Manifest) {
+			t.Errorf("image changed after index decoding failed: got %+v, want %+v", image.Manifest, fetchedManifest.Manifest)
+		}
 	}
 
 	// and the image index
@@ -428,6 +449,56 @@ func testOCIManifestStorage(t *testing.T, testname string, includeMediaTypes boo
 
 	if payloadMediaType != v1.MediaTypeImageIndex {
 		t.Fatalf("%s: unexpected MediaType for index payload, %s", testname, payloadMediaType)
+	}
+}
+
+func TestOCIIndexStorageWithoutMediaType(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr bool
+	}{
+		{name: "empty index", content: `{"schemaVersion":2,"manifests":[]}`},
+		{name: "legacy config", content: `{"schemaVersion":2,"config":123,"CONFIG":null}`},
+		{name: "legacy layers", content: `{"schemaVersion":2,"manifests":null,"layers":123,"LAYERS":null}`},
+		{name: "invalid config", content: `{"schemaVersion":2,"config":123}`, wantErr: true},
+		{name: "invalid layers", content: `{"schemaVersion":2,"config":{},"layers":123,"LAYERS":null}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			repoName, _ := reference.WithName("foo/bar")
+			env := newManifestStoreTestEnv(t, repoName, "thetag")
+			ms := makeManifestService(t, env.repository).(*manifestStore)
+			// Write the original bytes directly to simulate an existing registry.
+			rev, err := ms.blobStore.Put(ctx, v1.MediaTypeImageIndex, []byte(tc.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := ms.Get(ctx, rev.Digest)
+			if tc.wantErr {
+				if _, ok := errors.AsType[*json.UnmarshalTypeError](err); !ok {
+					t.Fatalf("expected a JSON type error, got %T, %v", m, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := m.(*ocischema.DeserializedImageIndex); !ok {
+				t.Fatalf("expected OCI index, got %T", m)
+			}
+			// GC must retain the index and sweep unreferenced blobs.
+			if _, err := env.repository.Blobs(ctx).Put(ctx, v1.MediaTypeImageLayer, []byte("orphan")); err != nil {
+				t.Fatal(err)
+			}
+			if err := MarkAndSweep(ctx, env.driver, env.registry, GCOpts{Quiet: true}); err != nil {
+				t.Fatal(err)
+			}
+			blobs := allBlobs(t, env.registry)
+			if _, ok := blobs[rev.Digest]; !ok || len(blobs) != 1 {
+				t.Errorf("expected only index %s after GC, got %v", rev.Digest, blobs)
+			}
+		})
 	}
 }
 
@@ -591,6 +662,82 @@ func TestIndexManifestStorageWithSelectivePlatforms(t *testing.T) {
 	}
 }
 
+func TestIndexManifestStorageWithSelectivePlatformsAndNoPlatform(t *testing.T) {
+	for _, validateEmptyPlatform := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validateEmptyPlatform=%t", validateEmptyPlatform), func(t *testing.T) {
+			testIndexManifestStorageWithNoPlatform(t, validateEmptyPlatform)
+		})
+	}
+}
+
+func testIndexManifestStorageWithNoPlatform(t *testing.T, validateEmptyPlatform bool) {
+	imageMediaType := v1.MediaTypeImageManifest
+	indexMediaType := v1.MediaTypeImageIndex
+
+	options := []RegistryOption{
+		BlobDescriptorCacheProvider(memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize)),
+		EnableDelete, EnableRedirect, EnableValidateImageIndexImagesExist,
+		AddValidateImageIndexImagesExistPlatform("amd64", "linux"),
+	}
+	if validateEmptyPlatform {
+		options = append(options, EnableValidateImageIndexEmptyPlatform)
+	}
+
+	repoName, _ := reference.WithName("foo/bar")
+	env := newManifestStoreTestEnv(t, repoName, "thetag", options...)
+
+	ctx := context.Background()
+	ms, err := env.repository.Manifests(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blobStore := env.repository.Blobs(ctx)
+	amdManifest, err := createRandomImage(t, t.Name(), imageMediaType, blobStore)
+	if err != nil {
+		t.Fatalf("%s: unexpected error generating random image: %v", t.Name(), err)
+	}
+	artifactManifest, err := createRandomImage(t, t.Name(), imageMediaType, blobStore)
+	if err != nil {
+		t.Fatalf("%s: unexpected error generating random image: %v", t.Name(), err)
+	}
+
+	// The platform field is optional in an OCI index, e.g. for attached artifacts.
+	manifestDescriptors := []v1.Descriptor{
+		createOciManifestDescriptor(t, t.Name(), amdManifest, &v1.Platform{Architecture: "amd64", OS: "linux"}),
+		createOciManifestDescriptor(t, t.Name(), artifactManifest, nil),
+	}
+
+	imageIndex, err := ociIndexFromDesriptorsWithMediaType(manifestDescriptors, indexMediaType)
+	if err != nil {
+		t.Fatalf("unexpected error creating image index: %v", err)
+	}
+
+	if _, err := ms.Put(ctx, amdManifest); err != nil {
+		t.Fatalf("unexpected error putting manifest: %v", err)
+	}
+
+	// The entry without a platform is only validated when configured to be.
+	_, err = ms.Put(ctx, imageIndex)
+	if validateEmptyPlatform && err == nil {
+		t.Fatal("expected error putting image index without the platform-less image")
+	}
+	if !validateEmptyPlatform && err != nil {
+		t.Fatalf("unexpected error putting image index: %v", err)
+	}
+
+	if !validateEmptyPlatform {
+		return
+	}
+
+	if _, err := ms.Put(ctx, artifactManifest); err != nil {
+		t.Fatalf("unexpected error putting manifest: %v", err)
+	}
+	if _, err := ms.Put(ctx, imageIndex); err != nil {
+		t.Fatalf("unexpected error putting image index: %v", err)
+	}
+}
+
 // createRandomImage builds an image manifest and store it and its layers in the registry
 func createRandomImage(t *testing.T, testname string, imageMediaType string, blobStore distribution.BlobStore) (distribution.Manifest, error) {
 	builder := ocischema.NewManifestBuilder(blobStore, []byte{}, map[string]string{})
@@ -637,15 +784,20 @@ func createOciManifestDescriptor(t *testing.T, testname string, manifest distrib
 	}
 	manifestDigest := digest.FromBytes(manifestPayload)
 
-	return v1.Descriptor{
+	descriptor := v1.Descriptor{
 		Digest:    manifestDigest,
 		Size:      int64(len(manifestPayload)),
 		MediaType: manifestMediaType,
-		Platform: &v1.Platform{
+	}
+
+	if platformSpec != nil {
+		descriptor.Platform = &v1.Platform{
 			Architecture: platformSpec.Architecture,
 			OS:           platformSpec.OS,
-		},
+		}
 	}
+
+	return descriptor
 }
 
 // createManifestListDescriptor builds a manifest descriptor from a manifest and a platform descriptor
@@ -870,5 +1022,57 @@ func TestManifestStorageCache(t *testing.T) {
 	}
 	if !errors.Is(err, distribution.ErrBlobUnknown) {
 		t.Errorf("Unexpected error getting cached manifest: %v", err)
+	}
+}
+
+func TestManifestPutWithDigestAlgorithm(t *testing.T) {
+	ctx := context.Background()
+	name, err := reference.WithName("foo/bar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := newManifestStoreTestEnv(t, name, "thetag")
+	ms, err := env.repository.Manifests(ctx, SkipLayerVerification())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sm, err := schema2.FromStruct(schema2.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: schema2.MediaTypeManifest,
+		Config: v1.Descriptor{
+			MediaType: schema2.MediaTypeImageConfig,
+			Digest:    digest.FromBytes([]byte("{}")),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := sm.Payload()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty algorithm defaults to canonical (sha256) without panicking.
+	dgst, err := ms.Put(ctx, sm, distribution.WithManifestDigestAlgorithm(""))
+	if err != nil {
+		t.Fatalf("unexpected error putting manifest with empty algorithm: %v", err)
+	}
+	if want := digest.SHA256.FromBytes(payload); dgst != want {
+		t.Fatalf("got digest %q, want %q", dgst, want)
+	}
+
+	// SHA-512 stores under sha512.
+	dgst, err = ms.Put(ctx, sm, distribution.WithManifestDigestAlgorithm(digest.SHA512))
+	if err != nil {
+		t.Fatalf("unexpected error putting manifest with sha512: %v", err)
+	}
+	if want := digest.SHA512.FromBytes(payload); dgst != want {
+		t.Fatalf("got digest %q, want %q", dgst, want)
+	}
+
+	// Unsupported algorithm returns ErrDigestUnsupported instead of silently falling back.
+	if _, err := ms.Put(ctx, sm, distribution.WithManifestDigestAlgorithm("sha257")); !errors.Is(err, digest.ErrDigestUnsupported) {
+		t.Fatalf("expected ErrDigestUnsupported, got %v", err)
 	}
 }

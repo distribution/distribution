@@ -1,17 +1,18 @@
 package token
 
 import (
+	"context"
 	"crypto"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/distribution/distribution/v3/registry/auth"
 	"github.com/go-jose/go-jose/v4"
@@ -158,8 +159,19 @@ type accessController struct {
 	issuer            string
 	service           string
 	rootCerts         *x509.CertPool
-	trustedKeys       map[string]crypto.PublicKey
 	signingAlgorithms []jose.SignatureAlgorithm
+
+	jwks       string
+	jwksClient *http.Client
+	jwksCtx    context.Context
+	pollDone   chan struct{}
+	rootKeys   map[string]crypto.PublicKey
+	cancel     context.CancelFunc
+
+	mu          sync.Mutex
+	trustedKeys map[string]crypto.PublicKey
+	refreshing  chan struct{}
+	lastRefresh time.Time
 }
 
 const (
@@ -175,14 +187,16 @@ type tokenAccessOptions struct {
 	issuer            string
 	service           string
 	rootCertBundle    string
-	jwks              string
 	signingAlgorithms []string
+
+	jwks                string
+	jwksRefreshInterval time.Duration
 }
 
 // checkOptions gathers the necessary options
 // for an accessController from the given map.
 func checkOptions(options map[string]any) (tokenAccessOptions, error) {
-	var opts tokenAccessOptions
+	opts := tokenAccessOptions{jwksRefreshInterval: time.Hour}
 
 	keys := []string{"realm", "issuer", "service", "rootcertbundle", "jwks"}
 	vals := make([]string, 0, len(keys))
@@ -204,6 +218,15 @@ func checkOptions(options map[string]any) (tokenAccessOptions, error) {
 	}
 
 	opts.realm, opts.issuer, opts.service, opts.rootCertBundle, opts.jwks = vals[0], vals[1], vals[2], vals[3], vals[4]
+
+	if v, ok := options["jwksrefreshinterval"]; ok {
+		// YAML decodes a bare 0 as an integer.
+		interval, err := time.ParseDuration(fmt.Sprint(v))
+		if err != nil || interval < 0 {
+			return tokenAccessOptions{}, errors.New("jwksrefreshinterval must be a non-negative duration")
+		}
+		opts.jwksRefreshInterval = interval
+	}
 
 	autoRedirectVal, ok := options["autoredirect"]
 	if ok {
@@ -247,21 +270,10 @@ func checkOptions(options map[string]any) (tokenAccessOptions, error) {
 	return opts, nil
 }
 
-var (
-	rootCertFetcher func(string) ([]*x509.Certificate, error) = getRootCerts
-	jwkFetcher      func(string) (*jose.JSONWebKeySet, error) = getJwks
-)
-
 func getRootCerts(path string) ([]*x509.Certificate, error) {
-	fp, err := os.Open(path)
+	rawCertBundle, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("unable to open token auth root certificate bundle file %q: %s", path, err)
-	}
-	defer fp.Close()
-
-	rawCertBundle, err := io.ReadAll(fp)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read token auth root certificate bundle file %q: %s", path, err)
+		return nil, fmt.Errorf("reading token auth root certificate bundle: %w", err)
 	}
 
 	var rootCerts []*x509.Certificate
@@ -280,28 +292,6 @@ func getRootCerts(path string) ([]*x509.Certificate, error) {
 	}
 
 	return rootCerts, nil
-}
-
-func getJwks(path string) (*jose.JSONWebKeySet, error) {
-	// TODO(milosgajdos): we should consider providing a JWKS
-	// URL from which the JWKS could be fetched
-	jp, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("unable to open jwks file %q: %s", path, err)
-	}
-	defer jp.Close()
-
-	rawJWKS, err := io.ReadAll(jp)
-	if err != nil {
-		return nil, fmt.Errorf("unable to read token jwks file %q: %s", path, err)
-	}
-
-	var jwks jose.JSONWebKeySet
-	if err := json.Unmarshal(rawJWKS, &jwks); err != nil {
-		return nil, fmt.Errorf("failed to parse jwks: %v", err)
-	}
-
-	return &jwks, nil
 }
 
 func getSigningAlgorithms(algos []string) ([]jose.SignatureAlgorithm, error) {
@@ -323,47 +313,23 @@ func newAccessController(options map[string]any) (auth.AccessController, error) 
 		return nil, err
 	}
 
-	var (
-		rootCerts []*x509.Certificate
-		jwks      *jose.JSONWebKeySet
-		signAlgos []jose.SignatureAlgorithm
-	)
-
-	if config.rootCertBundle != "" {
-		rootCerts, err = rootCertFetcher(config.rootCertBundle)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if config.jwks != "" {
-		jwks, err = jwkFetcher(config.jwks)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if (len(rootCerts) == 0 && jwks == nil) || // no certs bundle and no jwks
-		(len(rootCerts) == 0 && jwks != nil && len(jwks.Keys) == 0) { // no certs bundle and empty jwks
-		return nil, errors.New("token auth requires at least one token signing key")
-	}
-
-	trustedKeys := make(map[string]crypto.PublicKey)
 	rootPool := x509.NewCertPool()
-	for _, rootCert := range rootCerts {
-		rootPool.AddCert(rootCert)
-		if key := GetJWKThumbprint(rootCert.PublicKey); key != "" {
-			trustedKeys[key] = rootCert.PublicKey
+	var rootCerts []*x509.Certificate
+	rootKeys := make(map[string]crypto.PublicKey)
+	if config.rootCertBundle != "" {
+		rootCerts, err = getRootCerts(config.rootCertBundle)
+		if err != nil {
+			return nil, err
+		}
+		for _, cert := range rootCerts {
+			rootPool.AddCert(cert)
+			if id := GetJWKThumbprint(cert.PublicKey); id != "" {
+				rootKeys[id] = cert.PublicKey
+			}
 		}
 	}
 
-	if jwks != nil {
-		for _, key := range jwks.Keys {
-			trustedKeys[key.KeyID] = key.Public()
-		}
-	}
-
-	signAlgos, err = getSigningAlgorithms(config.signingAlgorithms)
+	signAlgos, err := getSigningAlgorithms(config.signingAlgorithms)
 	if err != nil {
 		return nil, err
 	}
@@ -373,16 +339,39 @@ func newAccessController(options map[string]any) (auth.AccessController, error) 
 		signAlgos = defaultSigningAlgorithms
 	}
 
-	return &accessController{
+	ac := &accessController{
 		realm:             config.realm,
 		autoRedirect:      config.autoRedirect,
 		autoRedirectPath:  config.autoRedirectPath,
 		issuer:            config.issuer,
 		service:           config.service,
 		rootCerts:         rootPool,
-		trustedKeys:       trustedKeys,
+		jwks:              config.jwks,
+		rootKeys:          rootKeys,
+		trustedKeys:       rootKeys,
 		signingAlgorithms: signAlgos,
-	}, nil
+	}
+
+	if ac.jwks != "" {
+		ac.jwksCtx, ac.cancel = context.WithCancel(context.Background())
+		if strings.Contains(ac.jwks, "://") {
+			ac.jwksClient = &http.Client{Timeout: 10 * time.Second, CheckRedirect: checkJWKSRedirect}
+		}
+		ac.trustedKeys, err = ac.loadJWKS()
+		if err != nil {
+			ac.Close()
+			return nil, err
+		}
+	}
+	if len(rootCerts) == 0 && len(ac.trustedKeys) == 0 {
+		ac.Close()
+		return nil, errors.New("token auth requires at least one token signing key")
+	}
+	if ac.jwks != "" && config.jwksRefreshInterval > 0 {
+		ac.pollDone = make(chan struct{})
+		go ac.refreshPeriodically(config.jwksRefreshInterval)
+	}
+	return ac, nil
 }
 
 // Authorized handles checking whether the given request is authorized
@@ -412,10 +401,13 @@ func (ac *accessController) Authorized(req *http.Request, accessItems ...auth.Ac
 		TrustedIssuers:    []string{ac.issuer},
 		AcceptedAudiences: []string{ac.service},
 		Roots:             ac.rootCerts,
-		TrustedKeys:       ac.trustedKeys,
+		TrustedKeys:       ac.keys(),
 	}
 
-	claims, err := token.Verify(verifyOpts)
+	claims, err := token.verify(verifyOpts, func() map[string]crypto.PublicKey {
+		ac.refresh(req.Context(), 30*time.Second)
+		return ac.keys()
+	})
 	if err != nil {
 		challenge.err = err
 		return nil, challenge

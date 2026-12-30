@@ -2,16 +2,14 @@
 
 ## Supported Versions
 
-These versions are currently receiving security updates.
-
-| Version      | Supported          | Notes |
-| ------------ | ------------------ | ----- |
-| 3.0.x (main) | :white_check_mark: | This is the next major version and has not yet been released. |
-| 2.8.x        | :white_check_mark: | This is the latest released version. |
-| < 2.8        | :x:                | |
+Distribution v3 is the only maintained major version. All v2 releases, including
+v2.8.x, are unmaintained and no longer receive security updates.
 
 ## Reporting a Vulnerability
 
 The maintainers take security seriously. If you discover a security issue, please bring it to their attention right away!
 
-Please DO NOT file a public issue, instead send your report privately to cncf-distribution-security@lists.cncf.io.
+To report a vulnerability privately, select **Report a vulnerability** on the
+[GitHub Security page](https://github.com/distribution/distribution/security).
+You can also email your report to <cncf-distribution-security@lists.cncf.io>.
+Please keep vulnerability reports out of public issues.

@@ -414,6 +414,22 @@ func TestTagLookup(t *testing.T) {
 	}
 }
 
+func TestTagLookupCancellation(t *testing.T) {
+	env := testTagStore(t)
+	desc := v1.Descriptor{Digest: digest.FromString("manifest")}
+	if err := env.ts.Tag(env.ctx, "latest", desc); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(env.ctx)
+	cancel()
+
+	tags, err := env.ts.Lookup(ctx, desc)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Lookup with canceled context = %v, %v; want context.Canceled", tags, err)
+	}
+}
+
 func TestTagIndexes(t *testing.T) {
 	env := testTagStore(t)
 	tagStore := env.ts

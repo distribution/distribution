@@ -3,10 +3,10 @@ package handlers
 import (
 	"context"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
+	"errors"
 	"expvar"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net"
@@ -42,7 +42,6 @@ import (
 	"github.com/distribution/reference"
 	events "github.com/docker/go-events"
 	"github.com/docker/go-metrics"
-	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
@@ -63,7 +62,7 @@ type App struct {
 
 	Config *configuration.Configuration
 
-	router           *mux.Router                    // main application router, configured with dispatchers
+	router           *v2Router                      // main application router, configured with dispatchers
 	driver           storagedriver.StorageDriver    // driver maintains the app global storage driver instance.
 	registry         distribution.Namespace         // registry is the primary registry backend for the app instance.
 	repoRemover      distribution.RepositoryRemover // repoRemover provides ability to delete repos
@@ -97,14 +96,15 @@ type App struct {
 
 // NewApp takes a configuration and returns a configured app, ready to serve
 // requests. The app only implements ServeHTTP and can be wrapped in other
-// handlers accordingly.
+// handlers accordingly. NewApp panics if multiple auth providers are configured.
 func NewApp(ctx context.Context, config *configuration.Configuration) *App {
+	authType := config.Auth.Type()
 	ctx, cancel := context.WithCancel(ctx)
 	app := &App{
 		Config:  config,
 		Context: ctx,
 		cancel:  cancel,
-		router:  v2.RouterWithPrefix(config.HTTP.Prefix),
+		router:  newV2Router(config.HTTP.Prefix),
 		isCache: config.Proxy.RemoteURL != "",
 	}
 
@@ -274,6 +274,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			for _, platform := range config.Validation.Manifests.Indexes.PlatformList {
 				options = append(options, storage.AddValidateImageIndexImagesExistPlatform(platform.Architecture, platform.OS))
 			}
+			if config.Validation.Manifests.Indexes.ValidateEmptyPlatform {
+				options = append(options, storage.EnableValidateImageIndexEmptyPlatform)
+			}
 			fallthrough
 		case "none":
 			dcontext.GetLogger(app).Warn("Image index completeness validation has been disabled, which is an experimental option because other container tooling might expect all image indexes to be complete")
@@ -300,12 +303,14 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			if _, ok := cc["blobdescriptorsize"]; ok {
 				dcontext.GetLogger(app).Warnf("blobdescriptorsize parameter is not supported with redis cache")
 			}
-			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
-			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			app.registry, err = storage.NewRegistry(app, app.driver, localOptions...)
-			if err != nil {
-				panic("could not create registry: " + err.Error())
+			// Reads during GC must not repopulate entries between cache
+			// invalidation and removal of the corresponding storage links.
+			if app.readOnly {
+				dcontext.GetLogger(app).Info("redis blob descriptor cache disabled in read-only mode")
+				break
 			}
+			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
+			options = append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
 			dcontext.GetLogger(app).Infof("using redis blob descriptor cache")
 		case "inmemory":
 			blobDescriptorSize := memorycache.DefaultSize
@@ -319,11 +324,7 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 			}
 
 			cacheProvider := memorycache.NewInMemoryBlobDescriptorCacheProvider(blobDescriptorSize)
-			localOptions := append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			app.registry, err = storage.NewRegistry(app, app.driver, localOptions...)
-			if err != nil {
-				panic("could not create registry: " + err.Error())
-			}
+			options = append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
 			dcontext.GetLogger(app).Infof("using inmemory blob descriptor cache")
 		default:
 			if v != "" {
@@ -332,12 +333,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 
-	if app.registry == nil {
-		// configure the registry if no cache section is available.
-		app.registry, err = storage.NewRegistry(app.Context, app.driver, options...)
-		if err != nil {
-			panic("could not create registry: " + err.Error())
-		}
+	app.registry, err = storage.NewRegistry(app.Context, app.driver, options...)
+	if err != nil {
+		panic("could not create registry: " + err.Error())
 	}
 
 	app.registry, err = applyRegistryMiddleware(app, app.registry, app.driver, config.Middleware["registry"])
@@ -345,10 +343,8 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		panic(err)
 	}
 
-	authType := config.Auth.Type()
-
 	if authType != "" && !strings.EqualFold(authType, "none") {
-		accessController, err := auth.GetAccessController(config.Auth.Type(), config.Auth.Parameters())
+		accessController, err := auth.GetAccessController(authType, config.Auth[authType])
 		if err != nil {
 			panic(fmt.Sprintf("unable to configure authorization (%s): %v", authType, err))
 		}
@@ -358,10 +354,12 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 
 	// configure as a pull through cache
 	if config.Proxy.RemoteURL != "" {
-		app.registry, err = proxy.NewRegistryPullThroughCache(ctx, app.registry, app.driver, config.Proxy)
+		cache, err := proxy.NewRegistryPullThroughCache(ctx, app.registry, app.driver, config.Proxy)
 		if err != nil {
+			app.Shutdown()
 			panic(err.Error())
 		}
+		app.registry = cache
 		app.isCache = true
 		dcontext.GetLogger(app).Info("Registry configured as a proxy cache to ", config.Proxy.RemoteURL)
 	}
@@ -417,8 +415,8 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 		if interval == 0 {
 			interval = defaultCheckInterval
 		}
-		dcontext.GetLogger(app).Infof("configuring file health check path=%s, interval=%d", fileChecker.File, interval/time.Second)
-		u := health.NewStatusUpdater()
+		dcontext.GetLogger(app).Infof("configuring file health check path=%s, interval=%d, threshold=%d", fileChecker.File, interval/time.Second, fileChecker.Threshold)
+		u := health.NewThresholdStatusUpdater(fileChecker.Threshold)
 		healthRegistry.Register(fileChecker.File, u)
 		go health.Poll(app, u, checks.FileChecker(fileChecker.File), interval)
 	}
@@ -457,22 +455,26 @@ func (app *App) RegisterHealthChecks(healthRegistries ...*health.Registry) {
 	}
 }
 
-// Shutdown close the underlying registry
+// Shutdown closes the access controller and the underlying registry.
 func (app *App) Shutdown() error {
 	if app.cancel != nil {
 		defer app.cancel()
 	}
-	if r, ok := app.registry.(proxy.Closer); ok {
-		return r.Close()
+	var err error
+	if c, ok := app.accessController.(io.Closer); ok {
+		err = c.Close()
 	}
-	return nil
+	if r, ok := app.registry.(proxy.Closer); ok {
+		return errors.Join(err, r.Close())
+	}
+	return err
 }
 
 // register a handler with the application, by route name. The handler will be
 // passed through the application filters and context will be constructed at
 // request time.
 func (app *App) register(routeName string, dispatch dispatchFunc) {
-	handler := app.dispatcher(dispatch)
+	handler := app.dispatcher(routeName, dispatch)
 
 	// Chain the handler with prometheus instrumented handler
 	if app.Config.HTTP.Debug.Prometheus.Enabled {
@@ -482,13 +484,7 @@ func (app *App) register(routeName string, dispatch dispatchFunc) {
 		handler = metrics.InstrumentHandler(httpMetrics, handler)
 	}
 
-	// TODO(stevvooe): This odd dispatcher/route registration is by-product of
-	// some limitations in the gorilla/mux router. We are using it to keep
-	// routing consistent between the client and server, but we may want to
-	// replace it with manual routing and structure-based dispatch for better
-	// control over the request execution.
-
-	app.router.GetRoute(routeName).Handler(handler)
+	app.router.register(routeName, handler)
 }
 
 // configureEvents prepares the event sink for action.
@@ -506,17 +502,8 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 			continue
 		}
 
-		dcontext.GetLogger(app).Infof("configuring endpoint %v (%v), timeout=%s, headers=%v", endpoint.Name, endpoint.URL, endpoint.Timeout, endpoint.Headers)
-		endpoint := notifications.NewEndpoint(endpoint.Name, endpoint.URL, notifications.EndpointConfig{
-			Timeout:           endpoint.Timeout,
-			Threshold:         endpoint.Threshold,
-			Backoff:           endpoint.Backoff,
-			Headers:           endpoint.Headers,
-			IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
-			Ignore:            endpoint.Ignore,
-		})
-
-		sinks = append(sinks, endpoint)
+		cfg := app.notificationEndpointConfig(endpoint)
+		sinks = append(sinks, notifications.NewEndpoint(endpoint.Name, endpoint.URL, cfg))
 	}
 
 	if len(sinks) == 0 {
@@ -547,81 +534,34 @@ func (app *App) configureEvents(configuration *configuration.Configuration) {
 	}
 }
 
+func (app *App) notificationEndpointConfig(endpoint configuration.Endpoint) notifications.EndpointConfig {
+	dcontext.GetLogger(app).Infof("configuring endpoint %s, timeout=%s", endpoint.Name, endpoint.Timeout)
+	return notifications.EndpointConfig{
+		Timeout:           endpoint.Timeout,
+		Threshold:         endpoint.Threshold,
+		Backoff:           endpoint.Backoff,
+		Headers:           endpoint.Headers,
+		IgnoredMediaTypes: endpoint.IgnoredMediaTypes,
+		Ignore:            endpoint.Ignore,
+		PropagateBaggage:  endpoint.PropagateBaggage,
+	}
+}
+
 func (app *App) configureRedis(cfg *configuration.Configuration) {
 	if len(cfg.Redis.Options.Addrs) == 0 {
 		dcontext.GetLogger(app).Infof("redis not configured")
 		return
 	}
 
-	opts := redis.UniversalOptions{
-		Addrs:                 cfg.Redis.Options.Addrs,
-		ClientName:            cfg.Redis.Options.ClientName,
-		DB:                    cfg.Redis.Options.DB,
-		Protocol:              cfg.Redis.Options.Protocol,
-		Username:              cfg.Redis.Options.Username,
-		Password:              cfg.Redis.Options.Password,
-		SentinelUsername:      cfg.Redis.Options.SentinelUsername,
-		SentinelPassword:      cfg.Redis.Options.SentinelPassword,
-		MaxRetries:            cfg.Redis.Options.MaxRetries,
-		MinRetryBackoff:       cfg.Redis.Options.MinRetryBackoff,
-		MaxRetryBackoff:       cfg.Redis.Options.MaxRetryBackoff,
-		DialTimeout:           cfg.Redis.Options.DialTimeout,
-		ReadTimeout:           cfg.Redis.Options.ReadTimeout,
-		WriteTimeout:          cfg.Redis.Options.WriteTimeout,
-		ContextTimeoutEnabled: cfg.Redis.Options.ContextTimeoutEnabled,
-		PoolFIFO:              cfg.Redis.Options.PoolFIFO,
-		PoolSize:              cfg.Redis.Options.PoolSize,
-		PoolTimeout:           cfg.Redis.Options.PoolTimeout,
-		MinIdleConns:          cfg.Redis.Options.MinIdleConns,
-		MaxIdleConns:          cfg.Redis.Options.MaxIdleConns,
-		MaxActiveConns:        cfg.Redis.Options.MaxActiveConns,
-		ConnMaxIdleTime:       cfg.Redis.Options.ConnMaxIdleTime,
-		ConnMaxLifetime:       cfg.Redis.Options.ConnMaxLifetime,
-		MaxRedirects:          cfg.Redis.Options.MaxRedirects,
-		ReadOnly:              cfg.Redis.Options.ReadOnly,
-		RouteByLatency:        cfg.Redis.Options.RouteByLatency,
-		RouteRandomly:         cfg.Redis.Options.RouteRandomly,
-		MasterName:            cfg.Redis.Options.MasterName,
-		DisableIdentity:       cfg.Redis.Options.DisableIdentity,
-		IdentitySuffix:        cfg.Redis.Options.IdentitySuffix,
-		UnstableResp3:         cfg.Redis.Options.UnstableResp3,
+	client, err := rediscache.NewClient(app, cfg.Redis)
+	if err != nil {
+		if errors.Is(err, rediscache.ErrClientCertificate) {
+			panic(err)
+		}
+		dcontext.GetLogger(app).Errorf("failed to configure redis: %v", err)
+		return
 	}
-
-	// redis TLS config
-	if cfg.Redis.TLS.Certificate != "" || cfg.Redis.TLS.Key != "" || len(cfg.Redis.TLS.RootCAs) != 0 {
-		if (cfg.Redis.TLS.Certificate == "") != (cfg.Redis.TLS.Key == "") {
-			dcontext.GetLogger(app).Warn("redis TLS client certificate configuration is incomplete; both redis.tls.certificate and redis.tls.key must be set to enable mTLS, continuing without client certificates")
-		}
-
-		var err error
-		tlsConf := &tls.Config{}
-		if cfg.Redis.TLS.Certificate != "" && cfg.Redis.TLS.Key != "" {
-			tlsConf.Certificates = make([]tls.Certificate, 1)
-			tlsConf.Certificates[0], err = tls.LoadX509KeyPair(cfg.Redis.TLS.Certificate, cfg.Redis.TLS.Key)
-			if err != nil {
-				panic(err)
-			}
-		}
-		if len(cfg.Redis.TLS.RootCAs) != 0 {
-			pool := x509.NewCertPool()
-			for _, ca := range cfg.Redis.TLS.RootCAs {
-				caPem, err := os.ReadFile(ca)
-				if err != nil {
-					dcontext.GetLogger(app).Errorf("failed reading redis client CA: %v", err)
-					return
-				}
-
-				if ok := pool.AppendCertsFromPEM(caPem); !ok {
-					dcontext.GetLogger(app).Error("could not add CA to pool")
-					return
-				}
-			}
-			tlsConf.RootCAs = pool
-		}
-		opts.TLSConfig = tlsConf
-	}
-
-	app.redis = app.createPool(opts)
+	app.redis = client
 
 	// Enable metrics instrumentation.
 	if err := redisotel.InstrumentMetrics(app.redis); err != nil {
@@ -636,19 +576,8 @@ func (app *App) configureRedis(cfg *configuration.Configuration) {
 
 	registry.(*expvar.Map).Set("redis", expvar.Func(func() any {
 		stats := app.redis.PoolStats()
-		return map[string]any{
-			"Config": cfg,
-			"Active": stats.TotalConns - stats.IdleConns,
-		}
+		return struct{ Active uint32 }{Active: stats.TotalConns - stats.IdleConns}
 	}))
-}
-
-func (app *App) createPool(cfg redis.UniversalOptions) redis.UniversalClient {
-	cfg.OnConnect = func(ctx context.Context, cn *redis.Conn) error {
-		res := cn.Ping(ctx)
-		return res.Err()
-	}
-	return redis.NewUniversalClient(&cfg)
 }
 
 // configureLogHook prepares logging hook parameters.
@@ -696,16 +625,37 @@ func (app *App) configureSecret(configuration *configuration.Configuration) {
 }
 
 func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Set a header with the Docker Distribution API Version for all responses.
+	w.Header().Add("Docker-Distribution-API-Version", "registry/2.0")
+
+	match, redirectPath, ok := app.router.match(r.URL.Path)
+	if redirectPath != "" {
+		if !isSafeRedirectPath(redirectPath) {
+			http.NotFound(w, r)
+			return
+		}
+		u := url.URL{
+			Path:     redirectPath,
+			RawQuery: r.URL.RawQuery,
+		}
+		w.Header().Set("Location", u.String())
+		w.WriteHeader(http.StatusMovedPermanently)
+		return
+	}
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
 	// Prepare the context with our own little decorations.
 	ctx := r.Context()
 	ctx = dcontext.WithRequest(ctx, r)
 	ctx, w = dcontext.WithResponseWriter(ctx, w)
+	ctx = &routeVarsContext{Context: ctx, routeVars: match.vars}
 	ctx = dcontext.WithLogger(ctx, dcontext.GetRequestLogger(ctx))
 	r = r.WithContext(ctx)
 
-	// Set a header with the Docker Distribution API Version for all responses.
-	w.Header().Add("Docker-Distribution-API-Version", "registry/2.0")
-	app.router.ServeHTTP(w, r)
+	match.handler.ServeHTTP(w, r)
 }
 
 // dispatchFunc handles a routed request using the prepared request context.
@@ -716,7 +666,8 @@ type dispatchFunc func(ctx *Context, r *http.Request, w http.ResponseWriter)
 
 // dispatcher returns a handler that constructs a request specific context and
 // handler, using the dispatch factory function.
-func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
+func (app *App) dispatcher(routeName string, dispatch dispatchFunc) http.Handler {
+	requireName := nameRequired(routeName)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for headerName, headerValues := range app.Config.HTTP.Headers {
 			for _, value := range headerValues {
@@ -744,7 +695,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 			}
 		}()
 
-		if err := app.authorized(w, r, context); err != nil {
+		if err := app.authorized(w, r, context, routeName); err != nil {
 			dcontext.GetLogger(context).Warnf("error authorizing context: %v", err)
 			return
 		}
@@ -755,7 +706,7 @@ func (app *App) dispatcher(dispatch dispatchFunc) http.Handler {
 		// sync up context on the request.
 		r = r.WithContext(context)
 
-		if app.nameRequired(r) {
+		if requireName {
 			nameRef, err := reference.WithName(getName(context))
 			if err != nil {
 				dcontext.GetLogger(context).Errorf("error parsing reference from context: %v", err)
@@ -847,7 +798,6 @@ func (app *App) logError(ctx context.Context, errors errcode.Errors) {
 // called once per request.
 func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 	ctx := r.Context()
-	ctx = dcontext.WithVars(ctx, r)
 	ctx = dcontext.WithLogger(ctx, dcontext.GetLogger(ctx,
 		"vars.name",
 		"vars.reference",
@@ -863,7 +813,7 @@ func (app *App) context(w http.ResponseWriter, r *http.Request) *Context {
 // authorized checks if the request can proceed with access to the requested
 // repository. If it succeeds, the context may access the requested
 // repository. An error will be returned if access is not available.
-func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Context) error {
+func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Context, routeName string) error {
 	dcontext.GetLogger(context).Debug("authorizing request")
 	repo := getName(context)
 
@@ -882,7 +832,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 		}
 	} else {
 		// Only allow the name not to be set on the base route.
-		if app.nameRequired(r) {
+		if nameRequired(routeName) {
 			// For this to be properly secured, repo must always be set for a
 			// resource that may make a modification. The only condition under
 			// which name is not set and we still allow access is when the
@@ -894,7 +844,7 @@ func (app *App) authorized(w http.ResponseWriter, r *http.Request, context *Cont
 			}
 			return fmt.Errorf("forbidden: no repository name")
 		}
-		accessRecords = appendCatalogAccessRecord(accessRecords, r)
+		accessRecords = appendCatalogAccessRecord(accessRecords, routeName)
 	}
 
 	grant, err := app.accessController.Authorized(r.WithContext(context.Context), accessRecords...)
@@ -941,16 +891,11 @@ func (app *App) eventBridge(ctx *Context, r *http.Request) notifications.Listene
 	}
 	request := notifications.NewRequestRecord(dcontext.GetRequestID(ctx), r)
 
-	return notifications.NewBridge(ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
+	return notifications.NewBridgeWithContext(ctx, ctx.getURLBuilder(r), app.events.source, actor, request, app.events.sink, app.Config.Notifications.EventConfig.IncludeReferences)
 }
 
 // nameRequired returns true if the route requires a name.
-func (app *App) nameRequired(r *http.Request) bool {
-	route := mux.CurrentRoute(r)
-	if route == nil {
-		return true
-	}
-	routeName := route.GetName()
+func nameRequired(routeName string) bool {
 	return routeName != v2.RouteNameBase && routeName != v2.RouteNameCatalog
 }
 
@@ -1000,10 +945,7 @@ func appendAccessRecords(records []auth.Access, method string, repo string) []au
 }
 
 // Add the access record for the catalog if it's our current route
-func appendCatalogAccessRecord(accessRecords []auth.Access, r *http.Request) []auth.Access {
-	route := mux.CurrentRoute(r)
-	routeName := route.GetName()
-
+func appendCatalogAccessRecord(accessRecords []auth.Access, routeName string) []auth.Access {
 	if routeName == v2.RouteNameCatalog {
 		resource := auth.Resource{
 			Type: "registry",

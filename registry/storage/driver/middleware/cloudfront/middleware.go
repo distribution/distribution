@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -32,10 +33,11 @@ func init() {
 // then issues HTTP Temporary Redirects to this CloudFront content URL.
 type cloudFrontStorageMiddleware struct {
 	storagedriver.StorageDriver
-	awsIPs    *awsIPs
-	urlSigner *sign.URLSigner
-	baseURL   string
-	duration  time.Duration
+	awsIPs         *awsIPs
+	trustedProxies []netip.Prefix
+	urlSigner      *sign.URLSigner
+	baseURL        string
+	duration       time.Duration
 }
 
 var _ storagedriver.StorageDriver = &cloudFrontStorageMiddleware{}
@@ -51,12 +53,13 @@ var _ storagedriver.StorageDriver = &cloudFrontStorageMiddleware{}
 //
 // Optional options:
 //
-//   - ipFilteredBy
-//   - awsregion
 //   - ipfilteredby: valid value "none|aws|awsregion". "none", do not filter any IP,
 //     default value. "aws", only aws IP goes to S3 directly. "awsregion", only
 //     regions listed in awsregion options goes to S3 directly
 //   - awsregion: a comma separated string of AWS regions.
+//   - trustedproxies: a list or comma-separated string of trusted proxy IP addresses
+//     or CIDR ranges. Only requests from these peers will have X-Forwarded-For headers
+//     evaluated for IP filtering.
 func newCloudFrontStorageMiddleware(ctx context.Context, storageDriver storagedriver.StorageDriver, options map[string]any) (storagedriver.StorageDriver, error) {
 	// parse baseurl
 	base, ok := options["baseurl"]
@@ -158,6 +161,16 @@ func newCloudFrontStorageMiddleware(ctx context.Context, storageDriver storagedr
 		}
 	}
 
+	// parse trustedproxies before ipfilteredby so invalid config fails fast
+	// without triggering AWS IP range fetches or starting the updater goroutine.
+	var trustedProxies []netip.Prefix
+	if tp, ok := options["trustedproxies"]; ok {
+		trustedProxies, err = parseTrustedProxies(tp)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// parse ipfilteredby
 	var awsIPs *awsIPs
 	if i, ok := options["ipfilteredby"]; ok {
@@ -195,12 +208,17 @@ func newCloudFrontStorageMiddleware(ctx context.Context, storageDriver storagedr
 		}
 	}
 
+	if awsIPs != nil && len(trustedProxies) == 0 {
+		dcontext.GetLogger(ctx).Warn("cloudfront ipfilteredby is enabled without trustedproxies; X-Forwarded-For headers will be ignored and only the direct peer address will be checked")
+	}
+
 	return &cloudFrontStorageMiddleware{
-		StorageDriver: storageDriver,
-		urlSigner:     urlSigner,
-		baseURL:       baseURL,
-		duration:      duration,
-		awsIPs:        awsIPs,
+		StorageDriver:  storageDriver,
+		urlSigner:      urlSigner,
+		baseURL:        baseURL,
+		duration:       duration,
+		awsIPs:         awsIPs,
+		trustedProxies: trustedProxies,
 	}, nil
 }
 
@@ -220,7 +238,7 @@ func (lh *cloudFrontStorageMiddleware) RedirectURL(r *http.Request, path string)
 		return lh.StorageDriver.RedirectURL(r, path)
 	}
 
-	if eligibleForS3(r, lh.awsIPs) {
+	if eligibleForS3(r, lh.awsIPs, lh.trustedProxies) {
 		return lh.StorageDriver.RedirectURL(r, path)
 	}
 

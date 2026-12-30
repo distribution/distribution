@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect" // used as a replacement for testify
 	"sync"
 	"testing"
@@ -314,7 +315,7 @@ func TestEligibleForS3(t *testing.T) {
 		t.Run(fmt.Sprintf("Client IP = %v", tc.RemoteAddr), func(t *testing.T) {
 			t.Parallel()
 			req := &http.Request{RemoteAddr: tc.RemoteAddr}
-			assertEqual(t, tc.Expected, eligibleForS3(req, ips))
+			assertEqual(t, tc.Expected, eligibleForS3(req, ips, nil))
 		})
 	}
 }
@@ -342,7 +343,108 @@ func TestEligibleForS3WithAWSIPNotInitialized(t *testing.T) {
 		t.Run(fmt.Sprintf("Client IP = %v", tc.RemoteAddr), func(t *testing.T) {
 			t.Parallel()
 			req := &http.Request{RemoteAddr: tc.RemoteAddr}
-			assertEqual(t, tc.Expected, eligibleForS3(req, ips))
+			assertEqual(t, tc.Expected, eligibleForS3(req, ips, nil))
+		})
+	}
+}
+
+func TestParseTrustedProxies(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		input     any
+		want      []string
+		expectErr bool
+	}{
+		{"empty", "", nil, false},
+		{"comma separated CIDRs and IPs", "10.0.0.0/8, 172.16.0.1, 2001:db8::/32, ::1", []string{"10.0.0.0/8", "172.16.0.1/32", "2001:db8::/32", "::1/128"}, false},
+		{"yaml any slice with ipv4-mapped ipv6", []any{"10.0.0.1/8", "::ffff:192.168.1.1", "::ffff:10.0.0.0/104"}, []string{"10.0.0.0/8", "192.168.1.1/32", "10.0.0.0/8"}, false},
+		{"trailing comma", "10.0.0.0/8,", nil, true},
+		{"invalid entry", "not-an-ip", nil, true},
+		{"ipv6 zone", "fe80::1%eth0", nil, true},
+		{"unsupported type", 42, nil, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseTrustedProxies(tc.input)
+			if tc.expectErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (prefixes=%v)", got)
+				}
+				return
+			}
+			assertEqual(t, nil, err)
+			if tc.want == nil {
+				assertEqual(t, 0, len(got))
+				return
+			}
+			gotStrings := make([]string, len(got))
+			for i, p := range got {
+				gotStrings[i] = p.String()
+			}
+			assertEqual(t, tc.want, gotStrings)
+		})
+	}
+}
+
+func TestEligibleForS3ProxyHeaders(t *testing.T) {
+	t.Parallel()
+
+	_, allowedV4, err := net.ParseCIDR("3.5.140.0/22")
+	assertEqual(t, nil, err)
+	_, allowedV6, err := net.ParseCIDR("2600:1f00::/24")
+	assertEqual(t, nil, err)
+
+	ips := &awsIPs{
+		ipv4:        []net.IPNet{*allowedV4},
+		ipv6:        []net.IPNet{*allowedV6},
+		initialized: true,
+	}
+
+	trusted, err := parseTrustedProxies([]string{"10.0.0.0/8", "2001:db8::/32"})
+	assertEqual(t, nil, err)
+
+	tests := []struct {
+		name           string
+		remoteAddr     string
+		xff            []string
+		xRealIP        string
+		trustedProxies []netip.Prefix
+		expected       bool
+	}{
+		{"default ignores spoofed XFF", "127.0.0.1:12345", []string{"3.5.140.10"}, "", nil, false},
+		{"default ignores spoofed X-Real-Ip", "127.0.0.1:12345", nil, "3.5.140.10", nil, false},
+		{"default ignores out-of-region spoofed XFF", "52.95.1.1:54321", []string{"3.5.140.10"}, "", nil, false},
+		{"default allows direct AWS peer", "[::ffff:3.5.140.10]:54321", nil, "", nil, true},
+		{"untrusted peer ignored with trustedproxies", "127.0.0.1:12345", []string{"3.5.140.10"}, "", trusted, false},
+		{"trusted proxy allows AWS client", "[::ffff:10.0.1.5]:12345", []string{"3.5.140.10"}, "", trusted, true},
+		{"trusted proxy ignores X-Real-Ip", "10.0.1.5:12345", nil, "3.5.140.10", trusted, false},
+		{"trusted proxy rejects spoofed left XFF", "10.0.1.5:12345", []string{"3.5.140.10, 198.51.100.9"}, "", trusted, false},
+		{"multiple XFF headers checked right-to-left (reject)", "10.0.1.5:12345", []string{"3.5.140.10", "198.51.100.9"}, "", trusted, false},
+		{"multiple XFF headers checked right-to-left (allow)", "10.0.1.5:12345", []string{"198.51.100.9", "3.5.140.10"}, "", trusted, true},
+		{"multi-hop trusted proxies allow AWS client", "10.0.2.5:443", []string{"3.5.140.10, 10.0.1.5"}, "", trusted, true},
+		{"multi-hop trusted proxies reject spoofed left hop", "10.0.2.5:443", []string{"3.5.140.10, 198.51.100.9, 10.0.1.5"}, "", trusted, false},
+		{"malformed rightmost XFF fails closed", "10.0.1.5:12345", []string{"3.5.140.10, garbage"}, "", trusted, false},
+		{"empty XFF fails closed", "10.0.1.5:12345", []string{""}, "", trusted, false},
+		{"missing XFF falls back to peer", "10.0.1.5:12345", nil, "", trusted, false},
+		{"all-trusted XFF falls back to leftmost hop", "10.0.1.5:12345", []string{"10.0.0.2, 10.0.0.3"}, "", trusted, false},
+		{"ipv6 trusted proxy allows ipv6 AWS client", "[2001:db8::1]:443", []string{"2600:1f00::1"}, "", trusted, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := &http.Request{RemoteAddr: tc.remoteAddr, Header: make(http.Header)}
+			for _, v := range tc.xff {
+				req.Header.Add("X-Forwarded-For", v)
+			}
+			if tc.xRealIP != "" {
+				req.Header.Set("X-Real-Ip", tc.xRealIP)
+			}
+			assertEqual(t, tc.expected, eligibleForS3(req, ips, tc.trustedProxies))
 		})
 	}
 }

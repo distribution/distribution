@@ -7,11 +7,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/health"
-	"github.com/distribution/distribution/v3/internal/dcontext"
 )
 
 func TestFileHealthCheck(t *testing.T) {
@@ -42,9 +42,10 @@ func TestFileHealthCheck(t *testing.T) {
 		},
 	}
 
-	ctx := dcontext.Background()
+	ctx := t.Context()
 
 	app := NewApp(ctx, config)
+	defer app.Shutdown()
 	healthRegistry := health.NewRegistry()
 	app.RegisterHealthChecks(healthRegistry)
 
@@ -108,9 +109,10 @@ func TestTCPHealthCheck(t *testing.T) {
 		},
 	}
 
-	ctx := dcontext.Background()
+	ctx := t.Context()
 
 	app := NewApp(ctx, config)
+	defer app.Shutdown()
 	healthRegistry := health.NewRegistry()
 	app.RegisterHealthChecks(healthRegistry)
 
@@ -170,9 +172,10 @@ func TestHTTPHealthCheck(t *testing.T) {
 		},
 	}
 
-	ctx := dcontext.Background()
+	ctx := t.Context()
 
 	app := NewApp(ctx, config)
+	defer app.Shutdown()
 	healthRegistry := health.NewRegistry()
 	app.RegisterHealthChecks(healthRegistry)
 
@@ -211,4 +214,58 @@ func TestHTTPHealthCheck(t *testing.T) {
 	if len(healthRegistry.CheckStatus(ctx)) != 0 {
 		t.Fatal("expected 0 items in health check results")
 	}
+}
+
+func TestFileHealthCheckThreshold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interval := 100 * time.Millisecond
+		threshold := 5
+
+		tmpfile, err := os.CreateTemp(t.TempDir(), "healthcheck")
+		if err != nil {
+			t.Fatalf("could not create temporary file: %v", err)
+		}
+		if err := tmpfile.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		config := &configuration.Configuration{
+			Storage: configuration.Storage{
+				"inmemory": configuration.Parameters{},
+				"maintenance": configuration.Parameters{"uploadpurging": map[any]any{
+					"enabled": false,
+				}},
+			},
+			Health: configuration.Health{
+				FileCheckers: []configuration.FileChecker{
+					{
+						Interval:  interval,
+						File:      tmpfile.Name(),
+						Threshold: threshold,
+					},
+				},
+			},
+		}
+
+		ctx := t.Context()
+
+		app := NewApp(ctx, config)
+		defer app.Shutdown()
+		healthRegistry := health.NewRegistry()
+		app.RegisterHealthChecks(healthRegistry)
+
+		// The file exists, so every check fails, but the failure must not be
+		// reported until it has happened threshold times.
+		time.Sleep(time.Duration(threshold-1) * interval)
+		synctest.Wait()
+		if status := healthRegistry.CheckStatus(ctx); len(status) != 0 {
+			t.Fatalf("expected no failure before threshold %d is reached, got %v", threshold, status)
+		}
+
+		time.Sleep(interval)
+		synctest.Wait()
+		if status := healthRegistry.CheckStatus(ctx); len(status) == 0 {
+			t.Fatalf("expected failure after threshold %d is reached", threshold)
+		}
+	})
 }

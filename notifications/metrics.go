@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	prometheus "github.com/distribution/distribution/v3/metrics"
 	events "github.com/docker/go-events"
@@ -43,30 +44,29 @@ func init() {
 		endpoints.mu.Lock()
 		defer endpoints.mu.Unlock()
 
-		var names []any
+		// Publish only operational fields. Endpoint URLs and headers can contain credentials.
+		type endpointStats struct {
+			Name      string `json:"name"`
+			Timeout   time.Duration
+			Threshold int
+			Backoff   time.Duration
+			Metrics   EndpointMetrics
+		}
+
 		if len(endpoints.registered) == 0 {
-			return names
+			return nil
 		}
-		names = make([]any, 0, len(endpoints.registered))
-		for _, v := range endpoints.registered {
-			var epjson struct {
-				Name string `json:"name"`
-				URL  string `json:"url"`
-				EndpointConfig
-
-				Metrics EndpointMetrics
+		stats := make([]endpointStats, len(endpoints.registered))
+		for i, endpoint := range endpoints.registered {
+			stats[i] = endpointStats{
+				Name:      endpoint.Name(),
+				Timeout:   endpoint.Timeout,
+				Threshold: endpoint.Threshold,
+				Backoff:   endpoint.Backoff,
 			}
-
-			epjson.Name = v.Name()
-			epjson.URL = v.URL()
-			epjson.EndpointConfig = v.EndpointConfig
-
-			v.ReadMetrics(&epjson.Metrics)
-
-			names = append(names, epjson)
+			endpoint.ReadMetrics(&stats[i].Metrics)
 		}
-
-		return names
+		return stats
 	}))
 
 	registry.(*expvar.Map).Set("notifications", &notifications)

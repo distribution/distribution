@@ -54,6 +54,7 @@ var configStruct = Configuration{
 					MediaTypes: []string{"application/octet-stream"},
 					Actions:    []string{"pull"},
 				},
+				PropagateBaggage: true,
 			},
 		},
 	},
@@ -142,6 +143,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: true
 tags:
   maxtags: 1000
 http:
@@ -197,6 +199,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: true
 tags:
   maxtags: 1000
 http:
@@ -219,6 +222,12 @@ func TestConfigSuite(t *testing.T) {
 
 func (suite *ConfigSuite) SetupTest() {
 	suite.expectedConfig = copyConfig(configStruct)
+}
+
+func (suite *ConfigSuite) TestValidateDoesNotApplyDefaults() {
+	cfg := Configuration{Storage: Storage{"inmemory": {}}}
+	suite.Require().NoError(cfg.Validate())
+	suite.Require().Equal(Configuration{Storage: Storage{"inmemory": {}}}, cfg)
 }
 
 // TestMarshalRoundtrip validates that configStruct can be marshaled and
@@ -260,7 +269,7 @@ func (suite *ConfigSuite) TestParseInmemory() {
 func (suite *ConfigSuite) TestParseIncomplete() {
 	incompleteConfigYaml := "version: 0.1"
 	_, err := Parse(bytes.NewReader([]byte(incompleteConfigYaml)))
-	suite.Require().Error(err)
+	suite.Require().EqualError(err, "no storage configuration provided")
 
 	suite.expectedConfig.Log.Fields = nil
 	suite.expectedConfig.Storage = Storage{"filesystem": Parameters{"rootdirectory": "/tmp/testroot"}}
@@ -282,6 +291,41 @@ func (suite *ConfigSuite) TestParseIncomplete() {
 	config, err := Parse(bytes.NewReader([]byte(incompleteConfigYaml)))
 	suite.Require().NoError(err)
 	suite.Require().Equal(suite.expectedConfig, config)
+}
+
+func (suite *ConfigSuite) TestConflictingAuthProviders() {
+	const want = "multiple auth providers configured: [htpasswd silly]"
+	var auth Auth
+	err := yaml.Unmarshal([]byte("htpasswd: {}\nsilly: {}"), &auth)
+	suite.Require().EqualError(err, want)
+
+	auth = Auth{"htpasswd": {}, "silly": {}}
+	_, err = yaml.Marshal(auth)
+	suite.Require().EqualError(err, want)
+	suite.Require().PanicsWithError(want, func() { auth.Type() })
+
+	const base = "version: 0.1\nstorage: inmemory\n"
+	suite.T().Setenv("REGISTRY_AUTH_SILLY_REALM", "test")
+	_, err = Parse(strings.NewReader(base + "auth:\n  htpasswd:\n    path: /etc/htpasswd"))
+	suite.Require().EqualError(err, want)
+
+	suite.T().Setenv("REGISTRY_AUTH_HTPASSWD_PATH", "/etc/htpasswd")
+	_, err = Parse(strings.NewReader(base))
+	suite.Require().EqualError(err, want)
+}
+
+func (suite *ConfigSuite) TestParseAuthOverride() {
+	const config = "version: 0.1\nstorage: inmemory\nauth: none"
+	suite.T().Setenv("REGISTRY_AUTH_HTPASSWD_PATH", "/etc/htpasswd")
+
+	_, err := Parse(strings.NewReader(config))
+	suite.Require().ErrorContains(err, "multiple auth")
+
+	// Replacing the auth section explicitly selects a single provider.
+	suite.T().Setenv("REGISTRY_AUTH", "htpasswd")
+	cfg, err := Parse(strings.NewReader(config))
+	suite.Require().NoError(err)
+	suite.Require().Equal(Auth{"htpasswd": {"path": "/etc/htpasswd"}}, cfg.Auth)
 }
 
 // TestParseWithSameEnvStorage validates that providing environment variables
@@ -334,9 +378,12 @@ func (suite *ConfigSuite) TestParseWithDifferentEnvStorageTypeAndParams() {
 	suite.expectedConfig.Storage = Storage{"filesystem": Parameters{}}
 	suite.expectedConfig.Storage.setParameter("rootdirectory", "/tmp/testroot")
 
-	suite.T().Setenv("REGISTRY_STORAGE", "filesystem")
 	suite.T().Setenv("REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY", "/tmp/testroot")
+	_, err := Parse(strings.NewReader(configYamlV0_1))
+	suite.Require().EqualError(err, "must provide exactly one storage type. Provided: [filesystem somedriver]")
 
+	// Replacing the storage section explicitly selects a single driver.
+	suite.T().Setenv("REGISTRY_STORAGE", "filesystem")
 	config, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
 	suite.Require().NoError(err)
 	suite.Require().Equal(suite.expectedConfig, config)
@@ -456,9 +503,8 @@ func (suite *ConfigSuite) TestParseEnvMany() {
 	suite.T().Setenv("REGISTRY_LOG_HOOKS", "- type: asdf")
 	suite.T().Setenv("REGISTRY_LOGLEVEL", "debug")
 	suite.T().Setenv("REGISTRY_STORAGE", "somedriver")
-	suite.T().Setenv("REGISTRY_AUTH_PARAMS", "param1: value1")
-	suite.T().Setenv("REGISTRY_AUTH_PARAMS_VALUE2", "value2")
-	suite.T().Setenv("REGISTRY_AUTH_PARAMS_VALUE2", "value2")
+	suite.T().Setenv("REGISTRY_AUTH_SILLY", "param1: value1")
+	suite.T().Setenv("REGISTRY_AUTH_SILLY_VALUE2", "value2")
 
 	_, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
 	suite.Require().NoError(err)
@@ -475,6 +521,42 @@ func (suite *ConfigSuite) TestParseEnvInlinedStruct() {
 	suite.T().Setenv("REGISTRY_REDIS_OPTIONS_PASSWORD", "password123")
 
 	config, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
+	suite.Require().NoError(err)
+	suite.Require().Equal(suite.expectedConfig, config)
+}
+
+// TestParseEnvSliceElement validates that environment variables can replace
+// and append slice elements by index.
+func (suite *ConfigSuite) TestParseEnvSliceElement() {
+	suite.expectedConfig.HTTP.TLS.ClientCAs = []string{"/path/to/other-ca.pem", "/path/to/new-ca.pem"}
+	suite.expectedConfig.Redis.Options.Addrs = []string{"redis-0:6379"}
+	suite.expectedConfig.Notifications.Endpoints = append(suite.expectedConfig.Notifications.Endpoints, Endpoint{
+		Name: "endpoint-2",
+		URL:  "http://example.org",
+	})
+
+	suite.T().Setenv("REGISTRY_HTTP_TLS_CLIENTCAS_0", "/path/to/other-ca.pem")
+	suite.T().Setenv("REGISTRY_HTTP_TLS_CLIENTCAS_1", "/path/to/new-ca.pem")
+	suite.T().Setenv("REGISTRY_REDIS_ADDRS_0", "redis-0:6379")
+	suite.T().Setenv("REGISTRY_NOTIFICATIONS_ENDPOINTS_1", "{name: endpoint-2, url: http://example.org}")
+
+	config, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
+	suite.Require().NoError(err)
+	suite.Require().Equal(suite.expectedConfig, config)
+}
+
+// TestParseEnvSliceElementEmptySlice validates that environment variables can
+// populate a slice that is not set in the yaml configuration.
+func (suite *ConfigSuite) TestParseEnvSliceElementEmptySlice() {
+	suite.expectedConfig.Storage = Storage{"inmemory": Parameters{}}
+	suite.expectedConfig.Log.Fields = nil
+	suite.expectedConfig.HTTP.TLS.ClientCAs = []string{"/path/to/ca.pem"}
+	suite.expectedConfig.HTTP.TLS.ClientAuth = ""
+	suite.expectedConfig.Redis = Redis{}
+
+	suite.T().Setenv("REGISTRY_HTTP_TLS_CLIENTCAS_0", "/path/to/ca.pem")
+
+	config, err := Parse(bytes.NewReader([]byte(inmemoryConfigYamlV0_1)))
 	suite.Require().NoError(err)
 	suite.Require().Equal(suite.expectedConfig, config)
 }
@@ -500,10 +582,9 @@ func checkStructs(tt *testing.T, t reflect.Type, structsChecked map[string]struc
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 
-		// Check that the yaml tag does not contain an _.
-		yamlTag := sf.Tag.Get("yaml")
-		if strings.Contains(yamlTag, "_") {
-			tt.Fatalf("yaml field name includes _ character: %s", yamlTag)
+		name, _, _ := strings.Cut(sf.Tag.Get("yaml"), ",")
+		if name != "-" && strings.ContainsAny(name, "_-") {
+			tt.Fatalf("yaml field name contains an underscore or hyphen: %s", name)
 		}
 		upper := strings.ToUpper(sf.Name)
 		if _, present := byUpperCase[upper]; present {
@@ -569,4 +650,100 @@ func copyConfig(config Configuration) *Configuration {
 	configCopy.Tags = config.Tags
 
 	return configCopy
+}
+
+func (suite *ConfigSuite) TestParseMaxTags() {
+	const config = "version: 0.1\nstorage: inmemory\ntags: {maxtags: -1}\n"
+	_, err := Parse(strings.NewReader(config))
+	suite.Require().EqualError(err, "maxtags limit must be a non-negative integer value")
+
+	suite.T().Setenv("REGISTRY_TAGS_MAXTAGS", "0")
+	cfg, err := Parse(strings.NewReader(config))
+	suite.Require().NoError(err)
+	suite.Require().Equal(defaultMaxTags, cfg.Tags.MaxTags)
+}
+
+func TestParseNegativeHealthCheckInterval(t *testing.T) {
+	for name, health := range map[string]string{
+		"file":          "health:\n  file:\n    - interval: -5s\n      file: /tmp/x\n",
+		"http":          "health:\n  http:\n    - interval: -5s\n      uri: http://example.com\n",
+		"tcp":           "health:\n  tcp:\n    - interval: -5s\n      addr: localhost:80\n",
+		"storagedriver": "health:\n  storagedriver:\n    enabled: true\n    interval: -5s\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			y := "version: 0.1\nstorage:\n  inmemory: {}\n" + health
+			if _, err := Parse(strings.NewReader(y)); err == nil {
+				t.Fatal("expected error for negative health check interval")
+			}
+		})
+	}
+}
+
+func TestParseNegativeDrainTimeout(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nhttp: {draintimeout: -5s}\n"
+	if _, err := Parse(strings.NewReader(config)); err == nil {
+		t.Fatal("expected error for negative draintimeout")
+	}
+
+	t.Setenv("REGISTRY_HTTP_DRAINTIMEOUT", "0s")
+	if _, err := Parse(strings.NewReader(config)); err != nil {
+		t.Fatalf("zero draintimeout should be accepted: %v", err)
+	}
+}
+
+func TestParseProxyTLS(t *testing.T) {
+	const config = `version: 0.1
+storage: {inmemory: {}}
+proxy:
+  remoteurl: https://registry.example
+  tls:
+    rootcas: [ca.pem]
+    insecureskipverify: true
+`
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Proxy.TLS.InsecureSkipVerify || !reflect.DeepEqual(cfg.Proxy.TLS.RootCAs, []string{"ca.pem"}) {
+		t.Fatalf("unexpected proxy TLS settings: %+v", cfg.Proxy.TLS)
+	}
+	t.Setenv("REGISTRY_PROXY_TLS_INSECURESKIPVERIFY", "false")
+	cfg, err = Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.TLS.InsecureSkipVerify {
+		t.Fatal("environment override did not disable insecureskipverify")
+	}
+}
+
+func TestParseProxyTrustedRedirects(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedredirects: [https://data.example]\n"
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Proxy.TrustedRedirects, []string{"https://data.example"}) {
+		t.Fatalf("unexpected trusted redirects: %v", cfg.Proxy.TrustedRedirects)
+	}
+	t.Setenv("REGISTRY_PROXY_TRUSTEDREDIRECTS", `["https://other.example"]`)
+	cfg, err = Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Proxy.TrustedRedirects, []string{"https://other.example"}) {
+		t.Fatalf("unexpected trusted redirects after environment override: %v", cfg.Proxy.TrustedRedirects)
+	}
+}
+
+func TestParseProxyTrustedRealms(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nproxy:\n  trustedrealms: [https://issuer.example]\n"
+	t.Setenv("REGISTRY_PROXY_TRUSTEDREALMS", `["https://other.example"]`)
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.Proxy.TrustedRealms, []string{"https://other.example"}) {
+		t.Fatalf("unexpected trusted realms after environment override: %v", cfg.Proxy.TrustedRealms)
+	}
 }

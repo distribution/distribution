@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,12 +23,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
+	"github.com/distribution/distribution/v3/registry/storage"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/factory"
 	_ "github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
@@ -1147,30 +1150,106 @@ func testBlobAPI(t *testing.T, env *testEnv, args blobArgs) *testEnv {
 	finishUpload(t, env.builder, imageName, uploadURLBase, dgst)
 
 	// -----------------------------------------
-	// Do layer push with invalid content range
+	// Push the layer in chunks as sha512, declaring the algorithm up front,
+	// and fetch it back by its sha512 digest
 	if _, err := layerFile.Seek(0, io.SeekStart); err != nil {
 		t.Fatalf("unexpected error seeking layer: %v", err)
 	}
+	sha512Digest, err := digest.SHA512.FromReader(layerFile)
+	if err != nil {
+		t.Fatalf("error copying to digest: %v", err)
+	}
+	if _, err := layerFile.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("unexpected error seeking layer: %v", err)
+	}
+
+	uploadURLBase, _ = startPushLayerWithAlgorithm(t, env, imageName, digest.SHA512)
+	// Querying upload status must preserve the declared digest-algorithm in
+	// the returned Location's _state token.
+	statusResp, err := http.Get(uploadURLBase)
+	if err != nil {
+		t.Fatalf("unexpected error getting sha512 upload status: %v", err)
+	}
+	defer statusResp.Body.Close()
+	checkResponse(t, "getting sha512 upload status", statusResp, http.StatusNoContent)
+	statusLoc, err := url.Parse(statusResp.Header.Get("Location"))
+	if err != nil {
+		t.Fatalf("error parsing upload status Location: %v", err)
+	}
+	statusState, err := hmacKey(env.config.HTTP.Secret).unpackUploadState(statusLoc.Query().Get("_state"))
+	if err != nil {
+		t.Fatalf("error unpacking upload status state: %v", err)
+	}
+	if statusState.DigestAlgorithm != digest.SHA512 {
+		t.Fatalf("upload status lost digest-algorithm: got %q, want %q", statusState.DigestAlgorithm, digest.SHA512)
+	}
+	uploadURLBase = statusResp.Header.Get("Location")
+	uploadURLBase, _ = pushChunk(t, env.builder, imageName, uploadURLBase, layerFile, layerLength)
+	sha512LayerURL := finishUpload(t, env.builder, imageName, uploadURLBase, sha512Digest)
+
+	resp, err = http.Get(sha512LayerURL)
+	if err != nil {
+		t.Fatalf("unexpected error fetching layer by sha512 digest: %v", err)
+	}
+	defer resp.Body.Close()
+	checkResponse(t, "fetching layer by sha512 digest", resp, http.StatusOK)
+	checkHeaders(t, resp, http.Header{
+		"Content-Length":        []string{fmt.Sprint(layerLength)},
+		"Docker-Content-Digest": []string{sha512Digest.String()},
+	})
+	sha512Verifier := sha512Digest.Verifier()
+	if _, err := io.Copy(sha512Verifier, resp.Body); err != nil {
+		t.Fatalf("unexpected error reading response body: %v", err)
+	}
+	if !sha512Verifier.Verified() {
+		t.Fatal("response body did not pass sha512 verification")
+	}
+
+	// Only sha256 and sha512 are supported, whether declared up front or
+	// when completing the upload (sha384 is registered, but not defined by
+	// the spec).
+	for _, alg := range []digest.Algorithm{"sha257", digest.SHA384} {
+		resp, err = http.Post(layerUploadStartURL(t, env, imageName, alg), "", nil)
+		if err != nil {
+			t.Fatalf("unexpected error starting layer push: %v", err)
+		}
+		defer resp.Body.Close()
+		checkResponse(t, "starting layer push with unsupported digest-algorithm "+string(alg), resp, http.StatusBadRequest)
+		// nolint:errcheck
+		checkBodyHasErrorCodes(t, "starting layer push with unsupported digest-algorithm "+string(alg), resp, errcode.ErrorCodeDigestInvalid)
+	}
+
+	uploadURLBase, _ = startPushLayer(t, env, imageName)
+	resp, err = doPushLayer(t, env.builder, imageName, digest.SHA384.FromBytes(emptyTar), uploadURLBase, bytes.NewReader(emptyTar))
+	if err != nil {
+		t.Fatalf("unexpected error doing sha384 layer push: %v", err)
+	}
+	defer resp.Body.Close()
+	checkResponse(t, "sha384 layer push", resp, http.StatusBadRequest)
+	// nolint:errcheck
+	checkBodyHasErrorCodes(t, "sha384 layer push", resp, errcode.ErrorCodeDigestInvalid)
+
+	// -----------------------------------------
+	// The server can reject a range while the transport is still reading
+	// the body, so give each request its own reader.
+	chunk := make([]byte, 20)
 
 	uploadURLBase, _ = startPushLayer(t, env, imageName)
 	sizeInvalid := chunkOptions{
 		contentRange: "0-20",
 	}
-	resp, err = doPushChunk(t, uploadURLBase, layerFile, sizeInvalid)
+	resp, err = doPushChunk(t, uploadURLBase, bytes.NewReader(chunk), sizeInvalid)
 	if err != nil {
 		t.Fatalf("unexpected error doing push layer request: %v", err)
 	}
 	defer resp.Body.Close()
 	checkResponse(t, "putting size invalid chunk", resp, http.StatusBadRequest)
 
-	if _, err := layerFile.Seek(0, io.SeekStart); err != nil {
-		t.Fatalf("unexpected error seeking layer: %v", err)
-	}
 	uploadURLBase, _ = startPushLayer(t, env, imageName)
 	outOfOrder := chunkOptions{
 		contentRange: "3-22",
 	}
-	resp, err = doPushChunk(t, uploadURLBase, layerFile, outOfOrder)
+	resp, err = doPushChunk(t, uploadURLBase, bytes.NewReader(chunk), outOfOrder)
 	if err != nil {
 		t.Fatalf("unexpected error doing push layer request: %v", err)
 	}
@@ -1406,6 +1485,115 @@ func TestDeleteDisabled(t *testing.T) {
 	defer resp.Body.Close()
 
 	checkResponse(t, "deleting layer with delete disabled", resp, http.StatusMethodNotAllowed)
+}
+
+// Blobs and manifests of a repository share the blob descriptor cache, so a
+// lookup can succeed for a digest that is only linked as the other kind, for
+// example when a client passes an image ID to the manifest endpoint.
+func TestDeleteDigestOfOtherKind(t *testing.T) {
+	env := newTestEnvWithConfig(t, &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory":    nil,
+			"delete":      {"enabled": true},
+			"cache":       {"blobdescriptor": "inmemory"},
+			"maintenance": {"uploadpurging": map[any]any{"enabled": false}},
+		},
+		HTTP: configuration.HTTP{Headers: headerConfig},
+	})
+	defer env.Shutdown()
+
+	imageName, _ := reference.WithName("foo/bar")
+	manifestDigest := createRepository(env, t, imageName.Name(), "latest")
+
+	blob := []byte("not a manifest")
+	blobDigest := digest.FromBytes(blob)
+	uploadURLBase, _ := startPushLayer(t, env, imageName)
+	pushLayer(t, env.builder, imageName, blobDigest, uploadURLBase, bytes.NewReader(blob))
+
+	manifestURL := func(dgst digest.Digest) string {
+		ref, _ := reference.WithDigest(imageName, dgst)
+		u, err := env.builder.BuildManifestURL(ref)
+		checkErr(t, err, "building manifest URL")
+		return u
+	}
+	blobURL := func(dgst digest.Digest) string {
+		ref, _ := reference.WithDigest(imageName, dgst)
+		u, err := env.builder.BuildBlobURL(ref)
+		checkErr(t, err, "building blob URL")
+		return u
+	}
+
+	for _, tc := range []struct {
+		name      string
+		existing  string
+		deleteURL string
+		code      errcode.ErrorCode
+	}{
+		{"blob digest as manifest", blobURL(blobDigest), manifestURL(blobDigest), errcode.ErrorCodeManifestUnknown},
+		{"manifest digest as blob", manifestURL(manifestDigest), blobURL(manifestDigest), errcode.ErrorCodeBlobUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The first fetch puts the descriptor in the cache.
+			resp, err := http.Get(tc.existing)
+			checkErr(t, err, "fetching content")
+			defer resp.Body.Close()
+			checkResponse(t, "fetching content", resp, http.StatusOK)
+
+			resp, err = httpDelete(tc.deleteURL)
+			checkErr(t, err, "deleting unknown digest")
+			defer resp.Body.Close()
+			checkResponse(t, "deleting unknown digest", resp, http.StatusNotFound)
+			checkBodyHasErrorCodes(t, "deleting unknown digest", resp, tc.code)
+
+			resp, err = http.Get(tc.existing)
+			checkErr(t, err, "fetching content after the delete")
+			defer resp.Body.Close()
+			checkResponse(t, "fetching content after the delete", resp, http.StatusOK)
+		})
+	}
+}
+
+func TestReadOnlyBlobPullSkipsRedis(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+	cfg := &configuration.Configuration{
+		Storage: configuration.Storage{
+			"inmemory":    nil,
+			"cache":       {"blobdescriptor": "redis"},
+			"maintenance": {"readonly": map[any]any{"enabled": true}},
+		},
+	}
+	cfg.Redis.Options.Addrs = []string{server.Addr()}
+	vars := expvar.Get("registry").(*expvar.Map)
+	if previous := vars.Get("redis"); previous != nil {
+		defer vars.Set("redis", previous)
+	} else {
+		defer vars.Delete("redis")
+	}
+	app := NewApp(ctx, cfg)
+	defer app.Shutdown()
+	defer app.redis.Close()
+
+	name, _ := reference.WithName("test")
+	repo, err := app.registry.Repository(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := repo.Blobs(ctx).Put(ctx, "application/octet-stream", []byte("layer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate eviction just before a pull during garbage collection.
+	server.FlushAll()
+	req := httptest.NewRequest(http.MethodGet, "/v2/test/blobs/"+desc.Digest.String(), nil)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "layer" {
+		t.Fatalf("blob pull returned %d: %q", rec.Code, rec.Body.String())
+	}
+	if keys := server.Keys(); len(keys) != 0 {
+		t.Fatalf("read-only pull repopulated Redis: %v", keys)
+	}
 }
 
 func TestDeleteReadOnly(t *testing.T) {
@@ -1859,6 +2047,66 @@ func TestManifestDelete(t *testing.T) {
 	testManifestDelete(t, env, schema2Args)
 }
 
+type cancelAfterRevisionDeleteDriver struct {
+	storagedriver.StorageDriver
+	cancel context.CancelFunc
+}
+
+func (d cancelAfterRevisionDeleteDriver) Delete(ctx context.Context, p string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.Contains(p, "/_manifests/tags/") {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("tag cleanup context has no deadline")
+		}
+	}
+	if err := d.StorageDriver.Delete(ctx, p); err != nil {
+		return err
+	}
+	if strings.Contains(p, "/_manifests/revisions/") {
+		d.cancel()
+	}
+	return nil
+}
+
+func TestManifestDeleteCleansUpTagsAfterRequestCancellation(t *testing.T) {
+	env := newTestEnv(t, true)
+	defer env.Shutdown()
+
+	const tag = "latest"
+	image, err := reference.WithName("foo/bar")
+	checkErr(t, err, "building image name")
+	dgst := createRepository(env, t, image.Name(), tag)
+
+	ctx, cancel := context.WithCancel(env.ctx)
+	defer cancel()
+	d := cancelAfterRevisionDeleteDriver{StorageDriver: env.app.driver, cancel: cancel}
+	reg, err := storage.NewRegistry(env.ctx, d, storage.EnableDelete)
+	checkErr(t, err, "opening registry")
+	repo, err := reg.Repository(env.ctx, image)
+	checkErr(t, err, "opening repository")
+
+	handler := &manifestHandler{
+		Context: &Context{App: env.app, Context: ctx, Repository: repo},
+		Digest:  dgst,
+	}
+	recorder := httptest.NewRecorder()
+	handler.DeleteManifest(recorder, httptest.NewRequestWithContext(ctx, http.MethodDelete, "/", nil))
+
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal("manifest deletion did not cancel the request")
+	}
+	_, err = repo.Tags(env.ctx).Get(env.ctx, tag)
+	var unknownTag distribution.ErrTagUnknown
+	if !errors.As(err, &unknownTag) {
+		t.Fatalf("Get(%q) = %v, want ErrTagUnknown (handler errors: %v)", tag, err, handler.Errors)
+	}
+	if len(handler.Errors) != 0 || recorder.Code != http.StatusAccepted {
+		t.Fatalf("DeleteManifest returned HTTP %d with errors %v, want HTTP %d with no errors", recorder.Code, handler.Errors, http.StatusAccepted)
+	}
+}
+
 func TestManifestDeleteDisabled(t *testing.T) {
 	schema2Repo, _ := reference.WithName("foo/schema2")
 	deleteEnabled := false
@@ -2073,6 +2321,49 @@ func testManifestAPISchema2(t *testing.T, env *testEnv, imageName reference.Name
 		"Location":              []string{manifestDigestURL},
 		"Docker-Content-Digest": []string{dgst.String()},
 	})
+
+	// --------------------
+	// Push by sha512 digest, and fetch it back that way
+	sha512Dgst := digest.SHA512.FromBytes(canonical)
+	sha512Ref, _ := reference.WithDigest(imageName, sha512Dgst)
+	manifestSha512URL, err := env.builder.BuildManifestURL(sha512Ref)
+	checkErr(t, err, "building sha512 manifest url")
+
+	resp = putManifest(t, "putting manifest by sha512 digest", manifestSha512URL, schema2.MediaTypeManifest, manifest)
+	defer resp.Body.Close()
+	checkResponse(t, "putting manifest by sha512 digest", resp, http.StatusCreated)
+	checkHeaders(t, resp, http.Header{
+		"Location":              []string{manifestSha512URL},
+		"Docker-Content-Digest": []string{sha512Dgst.String()},
+	})
+
+	sha512Req, err := http.NewRequest(http.MethodGet, manifestSha512URL, nil)
+	if err != nil {
+		t.Fatalf("Error constructing request: %s", err)
+	}
+	sha512Req.Header.Set("Accept", schema2.MediaTypeManifest)
+	resp, err = http.DefaultClient.Do(sha512Req)
+	checkErr(t, err, "fetching manifest by sha512 digest")
+	defer resp.Body.Close()
+	checkResponse(t, "fetching manifest by sha512 digest", resp, http.StatusOK)
+	checkHeaders(t, resp, http.Header{
+		"Docker-Content-Digest": []string{sha512Dgst.String()},
+	})
+	fetchedBySha512, err := io.ReadAll(resp.Body)
+	checkErr(t, err, "reading manifest fetched by sha512 digest")
+	if !bytes.Equal(fetchedBySha512, canonical) {
+		t.Fatal("manifest fetched by sha512 digest does not match")
+	}
+
+	// sha384 is registered, but not defined by the spec
+	sha384Ref, _ := reference.WithDigest(imageName, digest.SHA384.FromBytes(canonical))
+	manifestSha384URL, err := env.builder.BuildManifestURL(sha384Ref)
+	checkErr(t, err, "building sha384 manifest url")
+	resp = putManifest(t, "putting manifest by sha384 digest", manifestSha384URL, schema2.MediaTypeManifest, manifest)
+	defer resp.Body.Close()
+	checkResponse(t, "putting manifest by sha384 digest", resp, http.StatusBadRequest)
+	// nolint:errcheck
+	checkBodyHasErrorCodes(t, "putting manifest by sha384 digest", resp, errcode.ErrorCodeDigestInvalid)
 
 	// ------------------
 	// Fetch by tag name
@@ -2695,6 +2986,12 @@ func putManifest(t *testing.T, msg, url, contentType string, v any) *http.Respon
 }
 
 func startPushLayer(t *testing.T, env *testEnv, name reference.Named) (location string, uuid string) {
+	return startPushLayerWithAlgorithm(t, env, name, "")
+}
+
+// layerUploadStartURL returns the URL to POST to in order to start a layer
+// upload, optionally declaring the digest algorithm it will be pushed with.
+func layerUploadStartURL(t *testing.T, env *testEnv, name reference.Named, alg digest.Algorithm) string {
 	layerUploadURL, err := env.builder.BuildBlobUploadURL(name)
 	if err != nil {
 		t.Fatalf("unexpected error building layer upload url: %v", err)
@@ -2704,13 +3001,22 @@ func startPushLayer(t *testing.T, env *testEnv, name reference.Named) (location 
 	if err != nil {
 		t.Fatalf("error parsing layer upload URL: %v", err)
 	}
+	if alg != "" {
+		u.RawQuery = url.Values{"digest-algorithm": []string{string(alg)}}.Encode()
+	}
 
 	base, err := url.Parse(env.server.URL)
 	if err != nil {
 		t.Fatalf("error parsing server URL: %v", err)
 	}
 
-	layerUploadURL = base.ResolveReference(u).String()
+	return base.ResolveReference(u).String()
+}
+
+// startPushLayerWithAlgorithm is startPushLayer, declaring the digest
+// algorithm the layer will be pushed with if alg is not empty.
+func startPushLayerWithAlgorithm(t *testing.T, env *testEnv, name reference.Named, alg digest.Algorithm) (location string, uuid string) {
+	layerUploadURL := layerUploadStartURL(t, env, name, alg)
 	resp, err := http.Post(layerUploadURL, "", nil)
 	if err != nil {
 		t.Fatalf("unexpected error starting layer push: %v", err)
@@ -2720,7 +3026,7 @@ func startPushLayer(t *testing.T, env *testEnv, name reference.Named) (location 
 
 	checkResponse(t, fmt.Sprintf("pushing starting layer push %v", name.String()), resp, http.StatusAccepted)
 
-	u, err = url.Parse(resp.Header.Get("Location"))
+	u, err := url.Parse(resp.Header.Get("Location"))
 	if err != nil {
 		t.Fatalf("error parsing location header: %v", err)
 	}
@@ -3171,12 +3477,79 @@ func TestRegistryAsCacheMutationAPIs(t *testing.T) {
 	checkResponse(t, "deleting blob from cache", resp, errcode.ErrorCodeUnsupported.Descriptor().HTTPStatusCode)
 }
 
+func TestProxyBlobRedirects(t *testing.T) {
+	const blob = "registry blob"
+	const canary = "unexpected destination content"
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("off-origin server received %s %s", r.Method, r.URL.Path)
+		io.WriteString(w, canary)
+	}))
+	defer other.Close()
+
+	blobPath := "/v2/test/blobs/" + digest.FromString(blob).String()
+	for _, tc := range []struct{ name, blockedMethod string }{
+		{"same origin", ""},
+		{"off-origin stat", http.MethodHead},
+		{"off-origin stream", http.MethodGet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v2/{$}", func(http.ResponseWriter, *http.Request) {})
+			mux.HandleFunc(blobPath, func(w http.ResponseWriter, r *http.Request) {
+				target := "/data"
+				if r.Method == tc.blockedMethod {
+					target = other.URL
+				}
+				http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+			})
+			mux.HandleFunc("/data", func(w http.ResponseWriter, r *http.Request) {
+				http.ServeContent(w, r, "layer", time.Time{}, strings.NewReader(blob))
+			})
+			origin := httptest.NewServer(mux)
+			defer origin.Close()
+
+			config := &configuration.Configuration{
+				Storage: configuration.Storage{
+					"inmemory":    {},
+					"maintenance": {"uploadpurging": map[any]any{"enabled": false}},
+				},
+				Proxy: configuration.Proxy{RemoteURL: origin.URL, TTL: new(time.Duration)},
+			}
+			config.HTTP.Headers = headerConfig
+			env := newTestEnvWithConfig(t, config)
+			defer env.app.Shutdown()
+			defer env.Shutdown()
+
+			resp, err := env.server.Client().Get(env.server.URL + blobPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if tc.blockedMethod != "" {
+				checkResponse(t, tc.name, resp, http.StatusInternalServerError)
+				_, body, _ := checkBodyHasErrorCodes(t, tc.name, resp, errcode.ErrorCodeUnknown)
+				if bytes.Contains(body, []byte(canary)) {
+					t.Errorf("error response contains off-origin blob data: %s", body)
+				}
+				return
+			}
+			checkResponse(t, tc.name, resp, http.StatusOK)
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != blob {
+				t.Fatalf("reading blob returned %q, %v", body, err)
+			}
+		})
+	}
+}
+
 func TestProxyBlobReadError(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		size int
+		body string
 	}{
 		{name: "first read fails", size: 4096},
+		{name: "wrong content with correct length", size: 4096, body: strings.Repeat("y", 4096)},
 		{name: "empty body fails digest verification", size: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3190,10 +3563,12 @@ func TestProxyBlobReadError(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
-				// The origin has metadata for the blob but sends an empty body.
 				w.Header().Set("Content-Length", strconv.Itoa(tc.size))
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Docker-Content-Digest", dgst.String())
+				if r.Method == http.MethodGet {
+					_, _ = io.WriteString(w, tc.body)
+				}
 			}))
 			defer origin.Close()
 

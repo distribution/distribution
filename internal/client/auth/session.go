@@ -6,15 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
-
-	"golang.org/x/net/idna"
 
 	"github.com/distribution/distribution/v3/internal/client"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
@@ -258,46 +254,11 @@ func checkAuthRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("stopped after 10 redirects")
 	}
-	target := CanonicalOrigin(req.URL)
-	if req.URL.User != nil || target == "" || target != CanonicalOrigin(via[0].URL) {
+	target := challenge.CanonicalOrigin(req.URL)
+	if req.URL.User != nil || target == "" || target != challenge.CanonicalOrigin(via[0].URL) {
 		return errors.New("refusing authentication redirect outside the initial origin or with userinfo")
 	}
 	return nil
-}
-
-// CanonicalOrigin returns the normalized HTTP(S) origin, or "" for an invalid origin.
-func CanonicalOrigin(u *url.URL) string {
-	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return ""
-	}
-
-	host := u.Hostname()
-	switch {
-	case strings.HasPrefix(u.Host, "["):
-		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is6() {
-			return ""
-		}
-		host = "[" + addr.String() + "]"
-	case strings.Contains(host, ":"):
-		return ""
-	case strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }):
-		name, err := idna.Lookup.ToASCII(host)
-		if err != nil || name == "" {
-			return ""
-		}
-		host = name
-	default:
-		// Like net/http, use ASCII hostnames directly, including internal names.
-		host = strings.ToLower(host)
-	}
-
-	origin := u.Scheme + "://" + host
-	port := u.Port()
-	if port == "" || (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
-		return origin
-	}
-	return origin + ":" + port
 }
 
 func (th *tokenHandler) Scheme() string {

@@ -1,6 +1,7 @@
 package notifications
 
 import (
+	"context"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
@@ -12,6 +13,9 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -96,6 +100,54 @@ func TestEventBridgeManifestPulledWithTag(t *testing.T) {
 	repoRef, _ := reference.WithName(repo)
 	if err := l.ManifestPulled(repoRef, sm, distribution.WithTag(tag)); err != nil {
 		t.Fatalf("unexpected error notifying manifest pull: %v", err)
+	}
+}
+
+func TestEventBridgeManifestSHA512(t *testing.T) {
+	sha512Digest := digest.SHA512.FromBytes(payload)
+
+	cases := []struct {
+		name   string
+		option distribution.ManifestServiceOption
+	}{
+		{name: "event digest", option: withEventDigest(sha512Digest)},
+		{name: "digest algorithm option", option: distribution.WithManifestDigestAlgorithm(digest.SHA512)},
+	}
+
+	for _, tc := range cases {
+		for _, action := range []string{EventActionPush, EventActionPull} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				l := createTestEnv(t, testSinkFn(func(event events.Event) error {
+					target := event.(Event).Target
+					if target.Digest != sha512Digest {
+						t.Fatalf("unexpected digest on event target: %q != %q", target.Digest, sha512Digest)
+					}
+
+					repoRef, _ := reference.WithName(repo)
+					ref, _ := reference.WithDigest(repoRef, sha512Digest)
+					u, err := ub.BuildManifestURL(ref)
+					if err != nil {
+						t.Fatalf("error building expected url: %v", err)
+					}
+					if target.URL != u {
+						t.Fatalf("incorrect url passed: \n%q != \n%q", target.URL, u)
+					}
+
+					return nil
+				}))
+
+				repoRef, _ := reference.WithName(repo)
+				var err error
+				if action == EventActionPush {
+					err = l.ManifestPushed(repoRef, sm, tc.option)
+				} else {
+					err = l.ManifestPulled(repoRef, sm, tc.option)
+				}
+				if err != nil {
+					t.Fatalf("unexpected error notifying manifest %s: %v", action, err)
+				}
+			})
+		}
 	}
 }
 
@@ -237,4 +289,82 @@ func mustUB(ub *v2.URLBuilder, err error) *v2.URLBuilder {
 	}
 
 	return ub
+}
+
+func TestEventBridgeTraceContext(t *testing.T) {
+	prev := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otel.SetTextMapPropagator(prev) })
+
+	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatalf("unexpected error parsing trace id: %v", err)
+	}
+	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	if err != nil {
+		t.Fatalf("unexpected error parsing span id: %v", err)
+	}
+	spanCtx := trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: trace.FlagsSampled,
+	}))
+
+	for _, tc := range []struct {
+		name     string
+		listener func(sink events.Sink) Listener
+		expected string
+	}{
+		{
+			name: "context with span",
+			listener: func(sink events.Sink) Listener {
+				return NewBridgeWithContext(spanCtx, ub, source, actor, request, sink, true)
+			},
+			expected: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		},
+		{
+			name: "context without span",
+			listener: func(sink events.Sink) Listener {
+				return NewBridgeWithContext(context.Background(), ub, source, actor, request, sink, true)
+			},
+		},
+		{
+			name: "no context",
+			listener: func(sink events.Sink) Listener {
+				return NewBridge(ub, source, actor, request, sink, true)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var written []events.Event
+			l := tc.listener(testSinkFn(func(event events.Event) error {
+				written = append(written, event)
+				return nil
+			}))
+
+			repoRef, _ := reference.WithName(repo)
+			if err := l.TagDeleted(repoRef, tag); err != nil {
+				t.Fatalf("unexpected error notifying tag deletion: %v", err)
+			}
+			if err := l.RepoDeleted(repoRef); err != nil {
+				t.Fatalf("unexpected error notifying repo deletion: %v", err)
+			}
+
+			if len(written) != 2 {
+				t.Fatalf("unexpected number of events written: %d != 2", len(written))
+			}
+			for _, event := range written {
+				traceContext := event.(Event).traceContext
+				if tc.expected == "" {
+					if traceContext != nil {
+						t.Fatalf("unexpected trace context on event: %v", traceContext)
+					}
+					continue
+				}
+				if traceparent := traceContext.Get("traceparent"); traceparent != tc.expected {
+					t.Fatalf("unexpected traceparent on event: %q != %q", traceparent, tc.expected)
+				}
+			}
+		})
+	}
 }

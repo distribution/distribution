@@ -51,7 +51,7 @@ A properly configured endpoint should lead to a log message from the registry
 upon startup:
 
 ```
-INFO[0000] configuring endpoint alistener (https://mylistener.example.com/event), timeout=500ms, headers=map[Authorization:[Bearer <your token if needed>]]  app.id=812bfeb2-62d6-43cf-b0c6-152f541618a3 environment=development service=registry
+INFO[0000] configuring endpoint alistener, timeout=500ms  app.id=812bfeb2-62d6-43cf-b0c6-152f541618a3 environment=development service=registry
 ```
 
 ## Events
@@ -258,25 +258,51 @@ Content-Type: application/vnd.docker.distribution.events.v2+json
 }
 ```
 
+## Trace context
+
+The registry propagates the [OpenTelemetry](https://opentelemetry.io/) trace
+context of the request that generated an event to the endpoint. Each
+notification request carries the [W3C Trace Context](https://www.w3.org/TR/trace-context/)
+`traceparent` header, along with the `tracestate` header when it is set,
+identifying the registry span that served the originating request. An
+endpoint instrumented with OpenTelemetry can use these headers to continue the
+trace, linking the work it performs in response to the event to the registry
+request, and to the client request that preceded it, if that client propagated
+its own trace context to the registry.
+
+The [W3C Baggage](https://www.w3.org/TR/baggage/) `baggage` header of the
+originating request is not sent by default, since it can carry arbitrary data
+set by clients of the registry. To send it to an endpoint, set
+`propagatebaggage` to `true` in the configuration of that endpoint.
+
+The trace context is only sent as request headers and is not part of the event
+envelope. Since each notification request currently carries a single event,
+the headers always refer to the request that generated that event.
+
 ## Responses
 
-The registry is fairly accepting of the response codes from endpoints. If an
-endpoint responds with any 2xx or 3xx response code (after following
-redirects), the message is considered to have been delivered, and is discarded.
+The registry sends event data and configured headers only to the endpoint
+URL. It does not follow redirects, even to another path on the same origin.
 
-In turn, it is recommended that endpoints are accepting of incoming responses,
-as well. While the format of event envelopes are standardized by media type,
-any "pickyness" about validation may cause the queue to backup on the
-registry.
+The registry normally treats a 2xx or 3xx response as successful delivery.
+It records the original status code and removes the notification from the
+queue. If the HTTP client cannot parse the `Location` header in a 301, 302,
+303, 307, or 308 response, the registry records an error instead and retries
+delivery to the configured URL.
+
+To avoid holding up the queue, accept event envelopes with unrecognized
+fields.
 
 ## Monitoring
 
-The state of the endpoints are reported via the debug/vars http interface,
-usually configured to `http://localhost:5001/debug/vars`. Information such as
-configuration and metrics are available by endpoint.
+On the debug server, open `/debug/vars` and look under
+`registry.notifications.endpoints`. Each entry shows the endpoint name,
+timeout, retry settings and delivery metrics. The timeout and backoff
+are in nanoseconds. Choose a name that is safe to log. The registry omits
+URLs and headers from these diagnostics because they can contain credentials.
 
-The following provides an example of a few endpoints that have experienced
-several failures and have since recovered:
+In this example, `local-5003` has 76 events waiting for delivery.
+`local-8083` has delivered all 76 events despite earlier errors.
 
 ```json
 {
@@ -284,12 +310,6 @@ several failures and have since recovered:
     "endpoints": [
       {
         "name": "local-5003",
-        "url": "http://localhost:5003/callback",
-        "Headers": {
-          "Authorization": [
-            "Bearer \u003can example token\u003e"
-          ]
-        },
         "Timeout": 1000000000,
         "Threshold": 10,
         "Backoff": 1000000000,
@@ -305,8 +325,6 @@ several failures and have since recovered:
       },
       {
         "name": "local-8083",
-        "url": "http://localhost:8083/callback",
-        "Headers": null,
         "Timeout": 1000000000,
         "Threshold": 10,
         "Backoff": 1000000000,
@@ -326,20 +344,12 @@ several failures and have since recovered:
 }
 ```
 
-If using notification as part of a larger application, it is _critical_ to
-monitor the size ("Pending" above) of the endpoint queues. If failures or
-queue sizes are increasing, it can indicate a larger problem.
-
-The logs are also a valuable resource for monitoring problems. A failing
-endpoint leads to messages similar to the following:
+Watch `Pending` for each endpoint. If the queue keeps growing, look for
+the endpoint name in the registry logs to see why delivery failed.
 
 ```none
-ERRO[0340] retryingsink: error writing events: httpSink{http://localhost:5003/callback}: error posting: Post http://localhost:5003/callback: dial tcp 127.0.0.1:5003: connection refused, retrying
-WARN[0340] httpSink{http://localhost:5003/callback} encountered too many errors, backing off
+ERRO[0340] retryingsink: error writing event, retrying  error="httpSink{local-5003}: error posting: connection refused"
 ```
-
-The above indicates that several errors caused a backoff and the registry
-waits before retrying.
 
 ## Considerations
 

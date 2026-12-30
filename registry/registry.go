@@ -2,6 +2,8 @@ package registry
 
 import (
 	"context"
+	_ "crypto/sha256" // ensure sha256 (canonical) is registered as an available digest algorithm
+	_ "crypto/sha512" // ensure sha512 is registered as an available digest algorithm
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/health"
+	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/registry/handlers"
 	"github.com/distribution/distribution/v3/registry/listener"
@@ -137,6 +140,16 @@ type Registry struct {
 
 // NewRegistry creates a new registry from a context and configuration struct.
 func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Registry, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	if _, err := challenge.TrustedRealmOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRealms); err != nil {
+		return nil, err
+	}
+	if _, err := challenge.TrustedRedirectOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRedirects); err != nil {
+		return nil, err
+	}
+
 	var err error
 	ctx, err = configureLogging(ctx, config)
 	if err != nil {
@@ -161,13 +174,14 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 
 	err = tracing.InitOpenTelemetry(app.Context)
 	if err != nil {
-		return nil, fmt.Errorf("error during open telemetry initialization: %v", err)
+		return nil, errors.Join(fmt.Errorf("error during open telemetry initialization: %w", err), app.Shutdown())
 	}
 	handler = otelHandler(handler)
 
 	server := &http.Server{
-		Handler:   handler,
-		Protocols: serverProtocols(config),
+		Handler:           handler,
+		Protocols:         serverProtocols(config),
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	return &Registry{

@@ -1,0 +1,128 @@
+# commit to be tagged for new release
+commit = "HEAD"
+
+project_name = "registry"
+github_repo = "distribution/distribution"
+
+# previous release
+previous = "v3.1.4"
+
+pre_release = false
+
+preface = """\
+registry 3.1.5
+
+Welcome to the v3.1.5 release of registry!
+
+*This is a stable release*
+
+This patch release addresses ten security advisories. It also fixes a garbage collection error that could delete blobs still in use and adds trace context to webhook notifications.
+
+### Before Upgrading
+
+* **Redis descriptor cache.** If you previously ran garbage collection with Redis caching enabled, clear only the registry's Redis blob descriptor cache once before resuming service. Future runs cannot discover links that earlier runs deleted. Run `garbage-collect` with the same storage, cache, and Redis database settings as `serve`, including if you use the older `layerinfo` setting. In read-only mode, the registry bypasses this cache, which can increase storage reads.
+* **Webhooks.** Configure each endpoint with its final URL. The registry still counts a 3xx response as a successful delivery but no longer sends the event to the redirect target.
+* **CloudFront.** If you use `ipfilteredby` behind a reverse proxy, list the proxy IP addresses or CIDR ranges in the CloudFront middleware's `trustedproxies` setting. Otherwise, the filter sees the proxy's address.
+* **Pull-through caches.** Clients now wait for the registry to verify the complete blob on a cache miss. Increase `proxy.cachewritetimeout` if large layers need more than the default five minutes to download, verify, and store. With `proxy.rangepassthrough` enabled, allow temporary disk space for each concurrent full response to a range request. The registry still relays partial responses (HTTP 206) without verifying the whole blob.
+
+### Security Fixes
+
+* Redis metrics no longer expose registry configuration and credentials through `/debug/vars`. Notification metrics and logs also omit webhook URLs and headers. [GHSA-9c5r-qj4c-4q98](https://github.com/distribution/distribution/security/advisories/GHSA-9c5r-qj4c-4q98)
+* Webhook deliveries no longer follow redirects, keeping credentials and event data at the configured destination. [GHSA-6cx5-23wg-g9j9](https://github.com/distribution/distribution/security/advisories/GHSA-6cx5-23wg-g9j9) [GHSA-jrf7-4m2j-9v7v](https://github.com/distribution/distribution/security/advisories/GHSA-jrf7-4m2j-9v7v)
+* The registry refuses to start if the configuration file and environment overrides leave more than one authentication provider configured. Previously, it could select a different provider on each startup. [GHSA-prx2-w65q-px96](https://github.com/distribution/distribution/security/advisories/GHSA-prx2-w65q-px96)
+* Pull-through caches verify the digest of a complete blob before sending any of its contents to clients. Concurrent cache misses for the same blob in one repository share a download. [GHSA-gx29-7wvp-cq73](https://github.com/distribution/distribution/security/advisories/GHSA-gx29-7wvp-cq73)
+* The CloudFront IP filter now uses the direct peer's address by default. It accepts `X-Forwarded-For` only from configured proxies and ignores `X-Real-Ip`. [GHSA-49jg-287h-h94f](https://github.com/distribution/distribution/security/advisories/GHSA-49jg-287h-h94f)
+* Garbage collection now clears Redis cache entries before deleting repository links or blobs. This prevents stale entries from keeping deleted layers accessible. [GHSA-2g43-c3h8-wmj4](https://github.com/distribution/distribution/security/advisories/GHSA-2g43-c3h8-wmj4)
+* Blob uploads now read `_state` and `digest` directly from the URL query, avoiding unnecessary writes of multipart request bodies to temporary files. [GHSA-wmr7-6h5v-294g](https://github.com/distribution/distribution/security/advisories/GHSA-wmr7-6h5v-294g)
+* Parsing escaped values in the `Forwarded` header now takes time proportional to the header length and uses less memory. [GHSA-xg3h-gv6q-4qgx](https://github.com/distribution/distribution/security/advisories/GHSA-xg3h-gv6q-4qgx)
+* The access log escapes spaces and control characters in usernames from request URLs so they cannot create misleading log entries. [GHSA-w93h-r2pv-959p](https://github.com/distribution/distribution/security/advisories/GHSA-w93h-r2pv-959p)
+
+### Notable Changes
+
+* A canceled tag lookup now stops garbage collection before it can mistake referenced blobs for unused ones. Tag cleanup after manifest deletion continues even if the client disconnects. (#5156)
+* Platform validation now handles image index entries without a platform, such as attestations. With `platforms` set to `list`, set `validateemptyplatform` to `true` to check that these entries exist. (#5120)
+* Webhooks now carry the originating request's trace context when available. Set `propagatebaggage` to `true` on an endpoint to send tracing baggage as well. (#5074)
+* The registry now checks configuration consistently at startup, including missing storage settings and negative health check intervals. (#5161, #5162, #5163)
+* The Go client preserves the registry's specific error when a blob upload returns HTTP 404. (#5158)
+
+### Build and Dependency Updates
+
+* Updated `golang.org/x/net` to v0.64.0 for security fixes in hostname and HTTP/2 trailer processing, and `golang.org/x/crypto` to v0.60.0. (#5165)
+* Updated `go-redis` to v9.24.1 to prevent reuse of connections with unread replies after Redis rejects a transaction. (#5169)
+
+Please try out the release binaries and report any issues at
+https://github.com/distribution/distribution/issues.
+
+### Contributors
+
+* Milos Gajdos
+* Brian Pursley
+* Jeff Carter
+* Emese Ban
+* Jeremiah-D
+* NopeCharon
+* Srinivas Chippagiri
+* jzps333
+
+### Changes
+<details><summary>46 commits</summary>
+<p>
+
+  * [`b4abc054`](https://github.com/distribution/distribution/commit/b4abc0547d9189fa1a71aca46acf055717274087) build(deps): bump github.com/redis/go-redis/v9 from 9.7.3 to 9.24.1 (#5169)
+  * [`fd9a3ace`](https://github.com/distribution/distribution/commit/fd9a3ace861210c79560129a787b7adb2b3e348c) build(deps): bump github.com/redis/go-redis/v9 from 9.7.3 to 9.24.1
+  * [`ecf67b8c`](https://github.com/distribution/distribution/commit/ecf67b8ccd712e497305bfa4b2f9ab1ae9671950) Merge commit from fork
+  * [`16054c94`](https://github.com/distribution/distribution/commit/16054c94be282f83db2cf1ec203db8f342360a1b) fix(storage): invalidate Redis blob descriptors during garbage collection
+  * [`67ff6d2b`](https://github.com/distribution/distribution/commit/67ff6d2b62c76d303b480f88ca236fc5d3ee025a) feat(notifications): propagate trace context to endpoints (#5074)
+  * [`38bfdf05`](https://github.com/distribution/distribution/commit/38bfdf05d2c2d157b2cd7a961926bb9d346ec229) notifications: propagate trace context to endpoints
+  * [`61d83031`](https://github.com/distribution/distribution/commit/61d83031927d3c5a0ce03cfb31f6a50b60784d70) Merge commit from fork
+  * [`55d0d54a`](https://github.com/distribution/distribution/commit/55d0d54afc86c75a4064a0fc0a4e0bcffd8ae769) fix(api): avoid quadratic copying in Forwarded header parsing
+  * [`4a0e711f`](https://github.com/distribution/distribution/commit/4a0e711f4ff2e16da25961432e186e1fb4dc2707) Merge commit from fork
+  * [`f69fd38e`](https://github.com/distribution/distribution/commit/f69fd38e85b5fdd209d2d542bd68fd4286dfe3f2) fix(handlers): read blob upload parameters from the URL query
+  * [`5f907b5f`](https://github.com/distribution/distribution/commit/5f907b5faaf987c169bd5cba70d533485df33e1e) fix(security): bump golang.org/x/net to v0.64.0 (#5165)
+  * [`43487485`](https://github.com/distribution/distribution/commit/4348748598fff870cdcffed2f44e1041ebf14a8c) fix(security): bump golang.org/x/net to v0.64.0
+  * [`554c4638`](https://github.com/distribution/distribution/commit/554c46385573254d22f757524884429e90818b15) fix(registry): validate configuration before startup (#5163)
+  * [`04618936`](https://github.com/distribution/distribution/commit/04618936fb4215e0eb283648205e254267ed4df1) fix(registry): validate configuration before startup
+  * [`b23365fa`](https://github.com/distribution/distribution/commit/b23365fadf161b84078ea737d39c1db0aac5fcf2) refactor(configuration): centralize configuration validation (#5162)
+  * [`5e129fdb`](https://github.com/distribution/distribution/commit/5e129fdbeae1afa0b1201df39cf0b5182afc0afd) refactor(configuration): centralize configuration validation
+  * [`becbc563`](https://github.com/distribution/distribution/commit/becbc563368dfe7813723b435f860be86e79ca77) configuration: reject negative health check intervals (#5161)
+  * [`f78c5563`](https://github.com/distribution/distribution/commit/f78c556344231c1a039bdab94f35294b8eadbd23) configuration: reject negative health check intervals
+  * [`a5ead27c`](https://github.com/distribution/distribution/commit/a5ead27ca9278a57baf79f5f572bf92d0492d23c) fix(storage): prevent garbage collection from deleting referenced blobs on cancellation (#5156)
+  * [`944eb9b8`](https://github.com/distribution/distribution/commit/944eb9b8c2ef65c40081f1f35914954265455f94) handlers: continue tag cleanup after request cancellation
+  * [`1812cc8f`](https://github.com/distribution/distribution/commit/1812cc8f26f616ce8b8006de1049cce51e95d540) storage: return cancellation errors from tag lookup
+  * [`2926406f`](https://github.com/distribution/distribution/commit/2926406f89fa8b1cdbcb55d0ead2a2d3f02eee29) fix(client): keep the registry's error for 404 blob upload responses (#5158)
+  * [`590d9d8b`](https://github.com/distribution/distribution/commit/590d9d8bba6ff83dd833e64d9e73069d74afc7b4) fix(client): keep the registry's error for 404 blob upload responses
+  * [`a221c84b`](https://github.com/distribution/distribution/commit/a221c84b6c82a2230552951ae2db9a49d43b19f7) test(storage): avoid reserved Windows names in random paths (#5160)
+  * [`5fe8c51c`](https://github.com/distribution/distribution/commit/5fe8c51cd6956697882674d9d2feff504d11eb73) test(storage): avoid reserved Windows names in random paths
+  * [`fca211e6`](https://github.com/distribution/distribution/commit/fca211e645c3e8f11f78a72be460769a4284d605) Merge commit from fork
+  * [`dfa86f4f`](https://github.com/distribution/distribution/commit/dfa86f4fe6718c9ff2f899b0609d49e5a9b0ffec) fix(proxy): handle final write errors and allow immediate blob retries
+  * [`1d91de77`](https://github.com/distribution/distribution/commit/1d91de778d836ea9a283e8074becb3fa501a15aa) fix(proxy): verify blob digests before serving content
+  * [`b4ba9351`](https://github.com/distribution/distribution/commit/b4ba935162c200e316204b893e4c52dc4e361570) Merge commit from fork
+  * [`a75eb488`](https://github.com/distribution/distribution/commit/a75eb488f61bc3f6756da0da56d866f1f04cdc44) fix(registry): escape usernames in access logs
+  * [`3dcfc2a5`](https://github.com/distribution/distribution/commit/3dcfc2a5da19dae5f55f234c690aeb0fa27a5b4c) Merge commit from fork
+  * [`26aa1889`](https://github.com/distribution/distribution/commit/26aa188986cc3b0d78ca7d4f4222f368579a2d3f) fix(notifications): stop following webhook redirects
+  * [`050da29a`](https://github.com/distribution/distribution/commit/050da29a86bf5c1b2ece739c0c29a45fa0c2149a) Merge commit from fork
+  * [`186f333f`](https://github.com/distribution/distribution/commit/186f333fb93147d0a3c7fcd018efc352482ce165) fix(cloudfront): require trustedproxies before honoring X-Forwarded-For
+  * [`ce74aa91`](https://github.com/distribution/distribution/commit/ce74aa910178cfd25cb2573392d4a8edc0f3f451) Merge commit from fork
+  * [`9d597207`](https://github.com/distribution/distribution/commit/9d597207a9c1184842a837d74066516aa21c286b) Merge upstream main into fix/notification-diagnostics
+  * [`83ffe8a1`](https://github.com/distribution/distribution/commit/83ffe8a1115b6cae7c091374d8402cc4c6ac110f) Merge commit from fork
+  * [`747c452d`](https://github.com/distribution/distribution/commit/747c452de96b7b450daeac0ddf7a2aca0319c535) fix(configuration): reject multiple auth providers
+  * [`80a65878`](https://github.com/distribution/distribution/commit/80a6587857124943fc9b6cc9a5d1b0f6dcb70c39) Merge commit from fork
+  * [`e60b87fc`](https://github.com/distribution/distribution/commit/e60b87fc9467c9e653ad473a87bfdec23548fb62) fix(handlers): prevent Redis expvar from exposing registry credentials
+  * [`13ca41e0`](https://github.com/distribution/distribution/commit/13ca41e09ca1a1b7886f6d9c3ed7cb491db9c335) storage: don't panic on index entries without a platform (#5120)
+  * [`62efb89a`](https://github.com/distribution/distribution/commit/62efb89a3efa8f0b140f9e63b4f396487fc0c816) storage: don't panic on index entries without a platform
+  * [`664058c5`](https://github.com/distribution/distribution/commit/664058c5eaf9983fe53195cce1fa1e1e01f66154) fix(notifications): identify endpoints by name in text and JSON logs
+  * [`7a7b8adc`](https://github.com/distribution/distribution/commit/7a7b8adc51b11e577805f33f5e9ae14eb2a428e1) fix(notifications): keep webhook credentials out of logs and metrics
+  * [`fac5cca6`](https://github.com/distribution/distribution/commit/fac5cca6d0dcd1b1785b99ffc0e01e75cde02118) chore(docs): clarify v2 support and private vulnerability reporting (#5151)
+  * [`3b2bbd5c`](https://github.com/distribution/distribution/commit/3b2bbd5c2347e65db286e0ddfd10c7907981c374) docs: clarify v2 support and private vulnerability reporting
+</p>
+</details>
+
+### Dependency Changes
+
+* **github.com/redis/go-redis/v9**  v9.7.3 -> v9.24.1
+* **go.uber.org/atomic**            v1.12.0 **_new_**
+* **golang.org/x/crypto**           v0.59.0 -> v0.60.0
+* **golang.org/x/net**              v0.63.0 -> v0.64.0
+
+Previous release can be found at [v3.1.4](https://github.com/distribution/distribution/releases/tag/v3.1.4)
+"""

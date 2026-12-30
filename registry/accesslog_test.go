@@ -60,6 +60,32 @@ func TestAccessLogMatchesGorilla(t *testing.T) {
 	}
 }
 
+func TestAccessLogEscapesUsername(t *testing.T) {
+	for _, tc := range []struct {
+		name, userinfo, want string
+	}{
+		{name: "control characters", userinfo: "a%0D%0A%1B%09b", want: `a\r\n\x1b\tb`},
+		{name: "space", userinfo: "a%20b", want: `a\x20b`},
+		{name: "literal escape", userinfo: "a%5Cx20b", want: `a\\x20b`},
+		{name: "empty", userinfo: "", want: "-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := "http://" + tc.userinfo + "@example.com/v2/"
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.RemoteAddr = "192.0.2.1:1234"
+			var out bytes.Buffer
+			h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+			accessLogHandler(&out, h, false).ServeHTTP(httptest.NewRecorder(), req)
+
+			got := logTimestamp.ReplaceAllString(out.String(), "[ts]")
+			want := `192.0.2.1 - ` + tc.want + ` [ts] "GET ` + target + ` HTTP/1.1" 200 0 "" ""` + "\n"
+			if got != want {
+				t.Errorf("log line mismatch\n got: %q\nwant: %q", got, want)
+			}
+		})
+	}
+}
+
 func TestAccessLogRemovesMultipartFiles(t *testing.T) {
 	const body = "--test\r\n" +
 		`Content-Disposition: form-data; name="file"; filename="blob"` + "\r\n\r\nx\r\n--test--\r\n"

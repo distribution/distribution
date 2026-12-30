@@ -2,6 +2,7 @@ package challenge
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -160,5 +161,56 @@ func TestFilteringManager(t *testing.T) {
 
 	if got := challenges[0].Parameters["service"]; got != "keep.example.com" {
 		t.Fatalf("unexpected surviving challenge service: %q", got)
+	}
+}
+
+func TestTrustedRedirectOrigins(t *testing.T) {
+	const remote = "https://example.azurecr.io"
+	got, err := TrustedRedirectOrigins(remote, []string{"https://Example.EastUS.data.azurecr.io:443/", "https://data.internal:8443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{"https://example.eastus.data.azurecr.io": {}, "https://data.internal:8443": {}}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if _, err := TrustedRedirectOrigins(remote, []string{"https://data.internal", "http://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trustedredirects[1]") {
+		t.Fatalf("got %v, want error for entry 1", err)
+	}
+	if _, err := TrustedRedirectOrigins("http://registry.internal", []string{"https://data.internal"}); err == nil || !strings.Contains(err.Error(), "proxy.trustedredirects requires") {
+		t.Fatalf("got %v, want an HTTPS remoteurl error", err)
+	}
+}
+
+func TestTrustedRealmOrigins(t *testing.T) {
+	const remote = "https://registry.example."
+	realms := []string{
+		"https://AUTH.example:443/", "https://auth.example", "https://my_registry:5443",
+		"https://ab--cd.internal", "https://bücher.example", "https://[0:0:0:0:0:0:0:1]",
+	}
+	got, err := TrustedRealmOrigins(remote, realms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{
+		"https://auth.example": {}, "https://my_registry:5443": {}, "https://ab--cd.internal": {},
+		"https://xn--bcher-kva.example": {}, "https://[::1]": {},
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	for _, raw := range []string{
+		"", "auth.example", "https:", "http://auth.example", "https://*.example", "https://user@auth.example",
+		"https://auth1.example,auth2.example", "https://auth;example", "https://auth..example",
+		"https://.auth.example", "https://auth.example.", "https://bücher。。example",
+		"https://auth.example:", "https://auth.example:0", "https://auth.example:99999", "https://auth.example:0443",
+		"https://[fe80::1%25eth0]", "https://auth.example/path", "https://auth.example/%2F",
+		"https://auth.example?", "https://auth.example?q", "https://auth.example#", "https://auth.example#f",
+	} {
+		realms = []string{"https://valid.example", raw}
+		if _, err := TrustedRealmOrigins(remote, realms); err == nil || !strings.Contains(err.Error(), "proxy.trustedrealms[1]") {
+			t.Errorf("origin %q: got %v, want error for entry 1", raw, err)
+		}
 	}
 }

@@ -366,6 +366,7 @@ type writer struct {
 	sessionURI string
 	buffer     []byte
 	buffSize   int
+	unchanged  bool // resumed, and not written to since
 }
 
 // Cancel removes any written content from this FileWriter.
@@ -387,6 +388,12 @@ func (w *writer) Close() error {
 		return nil
 	}
 	w.closed = true
+
+	// Writing back the state read when the upload was resumed would undo what
+	// another writer has stored since.
+	if w.unchanged {
+		return nil
+	}
 
 	err := w.writeChunk(w.ctx)
 	if err != nil {
@@ -515,6 +522,7 @@ func (w *writer) Write(p []byte) (int, error) {
 	} else if w.cancelled {
 		return 0, fmt.Errorf("already cancelled")
 	}
+	w.unchanged = false
 
 	var (
 		written int
@@ -593,6 +601,7 @@ func (w *writer) init(ctx context.Context) error {
 	}
 	w.offset = offset
 	w.size = offset + int64(w.buffSize)
+	w.unchanged = true
 	return nil
 }
 

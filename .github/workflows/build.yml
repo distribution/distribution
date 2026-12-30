@@ -90,7 +90,7 @@ jobs:
           directory: ./
 
   binaries:
-    uses: docker/github-builder/.github/workflows/bake.yml@a31d2311da4d55e21b978c1c52bab82ba97d51ee # v1.19.0
+    uses: docker/github-builder/.github/workflows/bake.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
     permissions:
       contents: read # same as global permission
       id-token: write # to sign provenance and cache entries
@@ -150,7 +150,7 @@ jobs:
           if-no-files-found: error
 
   image:
-    uses: docker/github-builder/.github/workflows/bake.yml@a31d2311da4d55e21b978c1c52bab82ba97d51ee # v1.19.0
+    uses: docker/github-builder/.github/workflows/bake.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
     needs:
       - test
       - test-linux
@@ -221,7 +221,7 @@ jobs:
           path: ./bin
       -
         name: GitHub Release
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           draft: true
           files: |

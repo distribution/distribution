@@ -3,6 +3,7 @@ package azure
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/mitchellh/mapstructure"
 )
@@ -42,7 +43,41 @@ type DriverParameters struct {
 	SkipVerify       bool        `mapstructure:"skipverify"`
 }
 
+// validateRetrySettings checks the retry settings and returns the parsed
+// retry delay. It is the single place that validates them, so callers who
+// construct DriverParameters directly and pass it to New get the same checks
+// as the map-based NewParameters path.
+func (params *DriverParameters) validateRetrySettings() (time.Duration, error) {
+	// -1 disables retries; anything below that has no meaning and would
+	// silently abort copies and writes on the first attempt.
+	if params.MaxRetries < -1 {
+		return 0, fmt.Errorf("invalid max_retries value %d: must be -1 or greater", params.MaxRetries)
+	}
+	retryDelay, err := time.ParseDuration(params.RetryDelay)
+	if err != nil {
+		return 0, fmt.Errorf("invalid retry_delay value %q: %w", params.RetryDelay, err)
+	}
+	if retryDelay < 0 {
+		return 0, fmt.Errorf("invalid retry_delay value %q: must not be negative", params.RetryDelay)
+	}
+	return retryDelay, nil
+}
+
 func NewParameters(parameters map[string]any) (*DriverParameters, error) {
+	params, err := parseParameters(parameters)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := params.validateRetrySettings(); err != nil {
+		return nil, err
+	}
+	return params, nil
+}
+
+// parseParameters decodes the parameter map and fills in defaults, without
+// validating the retry settings. The factory uses it directly and lets New
+// validate, so RetryDelay is parsed once on that path instead of twice.
+func parseParameters(parameters map[string]any) (*DriverParameters, error) {
 	params := DriverParameters{
 		Realm: defaultRealm,
 	}

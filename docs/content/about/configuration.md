@@ -194,6 +194,7 @@ auth:
     issuer: registry-token-issuer
     rootcertbundle: /root/certs/bundle
     jwks: /path/to/jwks
+    jwksrefreshinterval: 1h
     signingalgorithms:
         - EdDSA
         - HS256
@@ -220,6 +221,9 @@ middleware:
         awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
+        trustedproxies:
+          - 10.0.0.0/8
+          - 172.16.0.10
     - name: redirect
       options:
         baseurl: https://example.com/
@@ -275,6 +279,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: false
 redis:
   tls:
     certificate: /path/to/cert.crt
@@ -298,6 +303,7 @@ health:
   file:
     - file: /path/to/checked/file
       interval: 10s
+      threshold: 3
   http:
     - uri: http://server.to.check/must/return/200
       headers:
@@ -631,6 +637,7 @@ auth:
     issuer: registry-token-issuer
     rootcertbundle: /root/certs/bundle
     jwks: /path/to/jwks
+    jwksrefreshinterval: 1h
     signingalgorithms:
         - EdDSA
         - HS256
@@ -675,11 +682,30 @@ security.
 | `realm`              | yes      | The realm in which the registry server authenticates. |
 | `service`            | yes      | The service being authenticated.                      |
 | `issuer`             | yes      | The name of the token issuer. The issuer inserts this into the token so it must match the value configured for the issuer. |
-| `rootcertbundle`     | yes      | The absolute path to the root certificate bundle. This bundle contains the public part of the certificates used to sign authentication tokens. |
+| `rootcertbundle`     | no       | The absolute path to the root certificate bundle. This bundle contains the public part of the certificates used to sign authentication tokens. |
 | `autoredirect`       | no       | When set to `true`, `realm` will be set to the Host header of the request as the domain and a path of `/auth/token/`(or specified by `autoredirectpath`), the `realm` URL Scheme will use `X-Forwarded-Proto` header if set, otherwise it will be set to `https`. |
 | `autoredirectpath`   | no       | The path to redirect to if `autoredirect` is set to `true`, default: `/auth/token/`. |
 | `signingalgorithms`  | no       | A list of token signing algorithms to use for verifying token signatures. If left empty the default list of signing algorithms is used. Please see below for allowed values and default. |
-| `jwks`               | no       | The absolute path to the JSON Web Key Set (JWKS) file. The JWKS file contains the trusted keys used to verify the signature of authentication tokens. |
+| `jwks`               | no       | A local path or an HTTP or HTTPS URL for the JSON Web Key Set (JWKS) used to verify token signatures. |
+| `jwksrefreshinterval` | no      | How often to reload the JWKS file or URL. Defaults to `1h`. Set to `0` to disable scheduled refreshes. |
+
+Configure at least one of `rootcertbundle` and `jwks`. For a remote JWKS, use
+HTTPS, for example `https://auth.example.com/.well-known/jwks.json`. The
+registry must be able to load the configured keys at startup. Remote responses
+are limited to 1 MiB after decompression. The registry rejects redirects from
+HTTPS to HTTP.
+
+When a token has an unknown key ID, the registry reloads the JWKS and checks
+for the key again, even if scheduled refreshes are disabled. Concurrent requests
+share one refresh. After each refresh attempt, the registry waits 30 seconds
+before an unknown key ID can trigger another one. If you disable scheduled
+refreshes, removing a key or replacing it under the same ID takes effect only
+when another key ID triggers a refresh or the registry restarts.
+
+A successful refresh replaces the JWKS keys and keeps the keys from
+`rootcertbundle`. To remove all JWKS keys, publish `{"keys":[]}`. A missing or
+null `keys` array prevents startup, even if you configure a certificate bundle.
+If a refresh fails, the registry logs the error and keeps the last working set.
 
 Available `signingalgorithms`:
 - EdDSA
@@ -774,6 +800,9 @@ middleware:
         awsregion: us-east-1, us-east-2
         updatefrequency: 12h
         iprangesurl: https://ip-ranges.amazonaws.com/ip-ranges.json
+        trustedproxies:
+          - 10.0.0.0/8
+          - 172.16.0.10
 ```
 
 Each middleware entry has `name` and `options` entries. The `name` must
@@ -797,6 +826,7 @@ interpretation of the options.
 | `awsregion` | no        | A comma separated string of AWS regions, only available when `ipfilteredby` is `awsregion`. For example, `us-east-1, us-west-2` |
 | `updatefrequency`  | no | The frequency to update AWS IP regions, default: `12h` |
 | `iprangesurl` | no      | The URL contains the AWS IP ranges information, default: `https://ip-ranges.amazonaws.com/ip-ranges.json` |
+| `trustedproxies` | no   | A list or comma-separated string of trusted proxy IP addresses and/or CIDR ranges (for example, `10.0.0.0/8, 172.16.0.10`). By default, forwarding headers (`X-Forwarded-For`, `X-Real-Ip`) are ignored and only the direct connection peer address is checked. When configured, requests arriving from a matching peer have their `X-Forwarded-For` header walked from right to left to find the first IP outside `trustedproxies`; if no `X-Forwarded-For` header is present, the trusted proxy's peer address is evaluated, and if every hop matches `trustedproxies`, the leftmost hop is evaluated. Avoid broad ranges such as `0.0.0.0/0` or `::/0`. |
 
 
 Value of `ipfilteredby` can be:
@@ -1077,6 +1107,7 @@ notifications:
            - application/octet-stream
         actions:
            - pull
+      propagatebaggage: false
 ```
 
 The notifications option is **optional** and currently may contain a single
@@ -1087,17 +1118,25 @@ option, `endpoints`.
 The `endpoints` structure contains a list of named services (URLs) that can
 accept event notifications.
 
+{{< hint type=warning >}}
+**Before upgrading**, check each webhook URL for redirects. The registry
+counts a valid redirect as a successful delivery without contacting the
+redirect target. Set `url` to the final trusted endpoint. For example, if
+`/event` redirects to `/event/`, include the trailing slash.
+{{< /hint >}}
+
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `name`    | yes      | A human-readable name for the service.                |
 | `disabled` | no      | If `true`, notifications are disabled for the service.|
-| `url`     | yes      | The URL to which events should be published.          |
+| `url`     | yes      | The URL that receives the event and configured headers. The registry [does not follow redirects](notifications.md#responses). |
 | `headers` | yes      | A list of static headers to add to each request. Each header's name is a key beneath `headers`, and each value is a list of payloads for that header name. Values must always be lists. |
 | `timeout` | yes      | A value for the HTTP timeout. A positive integer and an optional suffix indicating the unit of time, which may be `ns`, `us`, `ms`, `s`, `m`, or `h`. If you omit the unit of time, `ns` is used. |
 | `threshold` | yes    | An integer specifying how long to wait before backing off a failure. |
 | `backoff` | yes      | How long the system backs off before retrying after a failure. A positive integer and an optional suffix indicating the unit of time, which may be `ns`, `us`, `ms`, `s`, `m`, or `h`. If you omit the unit of time, `ns` is used. |
 | `ignoredmediatypes`|no| A list of target media types to ignore. Events with these target media types are not published to the endpoint. |
 | `ignore`  |no| Events with these mediatypes or actions are not published to the endpoint. |
+| `propagatebaggage` |no| If `true`, the `baggage` header of the request that generated an event is sent to the endpoint along with its trace context. See [Trace context](notifications.md#trace-context). |
 
 #### `ignore`
 
@@ -1204,6 +1243,7 @@ health:
   file:
     - file: /path/to/checked/file
       interval: 10s
+      threshold: 3
   http:
     - uri: http://server.to.check/must/return/200
       headers:
@@ -1248,6 +1288,7 @@ a file.
 |-----------|----------|-------------------------------------------------------|
 | `file`    | yes      | The path to check for existence of a file.            |
 | `interval`| no       | How long to wait before repeating the check. A positive integer and an optional suffix indicating the unit of time. The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. Defaults to `10s` if the value is omitted. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `threshold`| no      | The number of times the check must fail before the state is marked as unhealthy. If this field is not specified, a single failure marks the state as unhealthy. |
 
 ### `http`
 
@@ -1296,38 +1337,115 @@ for more information. Pushing to a registry configured as a pull-through cache
 is unsupported.
 
 For upstreams that use Bearer authentication, configure an HTTPS `remoteurl`.
-The token service must use the same hostname and effective port as the upstream,
-including for anonymous pulls. Docker Hub's `registry-1.docker.io` uses
-`auth.docker.io` on HTTPS port 443 as an explicit exception. If your registry
-uses a separate token service, expose that service under the registry's HTTPS
-authority and update its Bearer challenge to advertise that URL. Token requests
-can follow redirects within the token service's HTTPS authority.
+By default, the token service must use the same hostname and effective port as
+the upstream, including for anonymous pulls. Docker Hub's `registry-1.docker.io`
+also trusts `auth.docker.io` on HTTPS port 443.
+
+If the upstream advertises a separate token service, list its exact HTTPS origin
+in `trustedrealms`. Each listed origin may receive the upstream credentials.
+For example, a token endpoint at `https://auth.example.com/token` uses this configuration.
+
+```yaml
+proxy:
+  remoteurl: https://registry.example.com
+  trustedrealms: ["https://auth.example.com"]
+```
+
+Entries accept an optional port and trailing slash. Wildcards, user information,
+paths, queries, and fragments are invalid. To replace the entire list from the
+environment, set `REGISTRY_PROXY_TRUSTEDREALMS='["https://auth.example.com"]'`.
+Token requests may follow redirects only within the initial token service's origin.
+
+The registry at `remoteurl` may use a private address. When it redirects a pull
+to a different scheme, hostname, or port, the cache resolves the destination
+locally and connects only to public IP addresses. This also applies with a
+forward proxy, including `socks5h`. HTTP and HTTPS proxies must allow `CONNECT`
+to the numeric destination IP and port, including port 80 for plain HTTP.
+
+Some registries serve blobs from a separate data endpoint that also resolves to
+a private address, such as Azure Container Registry over Private Link. List the
+exact HTTPS origins of those endpoints in `trustedredirects` to let the cache
+follow redirects to their private addresses.
+Each redirect hop is checked separately, and every other origin keeps the
+public-address restriction. This setting doesn't change which hosts receive
+upstream credentials or how TLS certificates are verified.
+
+```yaml
+proxy:
+  remoteurl: https://example.azurecr.io
+  trustedredirects: ["https://example.eastus.data.azurecr.io"]
+```
+
+Entries follow the same rules as `trustedrealms`. To replace the entire list
+from the environment, set
+`REGISTRY_PROXY_TRUSTEDREDIRECTS='["https://example.eastus.data.azurecr.io"]'`.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
-| `remoteurl`| yes     | The URL for the repository on Docker Hub.             |
+| `remoteurl`| yes     | The URL of the upstream registry.                     |
+| `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
+| `trustedredirects` | no | HTTPS origins the cache may follow upstream redirects to even when they resolve to non-public addresses. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `tls`      | no      | [TLS settings](#tls-certificates) for the upstream registry. |
+| `cachewritetimeout` | no | Maximum time to download, verify and commit a blob to the cache. Defaults to `5m`. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
 
 Set `proxy.rangepassthrough: true` or
 `REGISTRY_PROXY_RANGEPASSTHROUGH=true` to enable origin Range pass-through.
 Omitting the setting or setting it to `false` preserves the existing cache-miss
 behavior. This option does not disable Range support for cached blobs: cache
-hits retain local serving or storage redirects. Ordinary GET requests still
-fetch and cache the complete blob, and HEAD requests keep their existing path.
+hits retain local serving or storage redirects.
+
+On a cache miss, the registry downloads and verifies the complete blob before
+sending it to the client. Requests for the same blob in the same repository
+share the download. If the download or cache commit times out, all waiting
+requests fail. Increase `proxy.cachewritetimeout` if your largest layers need
+more than five minutes to download and store.
 
 With pass-through enabled, the upstream interprets `Range` and `If-Range`.
 Its `206` response (including multipart ranges) is relayed without assembling
 pieces or verifying the whole blob digest. If the upstream ignores Range or
 `If-Range` selects the full representation, its `200` response is also relayed
-without caching. An unsatisfiable range is relayed as `416`, including its
-`Content-Range` and body. Traffic consisting only of Range requests therefore
-does not populate the registry's complete blob cache.
+without caching. The registry checks the size against the blob metadata or
+the response's `Content-Length` and rejects a full response if neither gives
+a size. It verifies the digest in a temporary file and keeps the file until
+delivery finishes. Use a writable temporary volume with enough space for all
+concurrent full responses. On Linux, set `TMPDIR` to choose its location.
+
+An unsatisfiable range is relayed as `416`, including its `Content-Range` and
+body. Range pass-through requests never populate the registry's blob cache.
 
 To enable pulling private repositories (e.g. `batman/robin`), specify one of the
 following authentication methods for the pull-through cache to authenticate with
 the upstream registry via the [v2 Distribution registry authentication
 scheme](https://distribution.github.io/distribution/spec/auth/token/).]
+
+### `tls` certificates
+
+Use `proxy.tls` with an HTTPS `remoteurl` to trust a private CA or present a
+client certificate. These settings apply only to the origin of `remoteurl`
+(scheme, host and port). Token services and redirects at other origins use
+the default TLS settings, even when listed in `trustedrealms` or `trustedredirects`.
+The environment override for `insecureskipverify` is
+`REGISTRY_PROXY_TLS_INSECURESKIPVERIFY`.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `certificate` | With `key` | Path to the client certificate file. |
+| `key` | With `certificate` | Path to the client private key file. |
+| `rootcas` | no | Paths to PEM files containing the CA certificates to use instead of the system roots. |
+| `insecureskipverify` | no | If set to `true`, the registry will not verify the upstream registry's certificate chain and host name. |
+
+```yaml
+proxy:
+  remoteurl: https://registry.example.com
+  tls:
+    certificate: /path/to/client.crt
+    key: /path/to/client.key
+    rootcas:
+      - /path/to/ca.crt
+    insecureskipverify: false
+```
 
 ### `username` and `password`
 
@@ -1336,13 +1454,15 @@ access the private repositories.
 
 ### `exec`
 
-Run a custom exec-based [Docker credential helper](https://github.com/docker/docker-credential-helpers)
-to retrieve the credentials to authenticate with the upstream registry.
+The cache runs a [Docker credential helper](https://github.com/docker/docker-credential-helpers)
+to look up credentials. For Bearer authentication, it passes the token service's
+hostname to the helper, including the port if the token URL specifies one.
+For Basic authentication, it passes the upstream registry's hostname and any explicit port.
 
 | Parameter | Required | Description                                           |
 |-----------|----------|-------------------------------------------------------|
 | `command` | yes      | The command to execute.                               |
-| `lifetime`| no       | The expiry period of the credentials. The credentials returned by the command is reused through the configured lifetime, then the command will be re-executed to retrieve new credentials. If set to zero, the command will be executed for every request. If not set, the command will only be executed once. |
+| `lifetime`| no       | How long to reuse credentials for each origin. If omitted, successful lookups never expire. Set to zero to run the helper on every lookup. |
 
 
 > **Note**: These private repositories are stored in the proxy cache's storage.
@@ -1409,6 +1529,7 @@ validation:
       platformlist:
       - os: linux
         architecture: amd64
+      validateemptyplatform: false
 ```
 
 Use these settings to configure what validation the registry performs on image
@@ -1444,6 +1565,15 @@ in the `platformlist` array, it may still be accepted by the registry.
 
 Each platform is a map with two keys, `os` and `architecture`, as defined in the
 [OCI Image Index specification](https://github.com/opencontainers/image-spec/blob/main/image-index.md#image-index-property-descriptions).
+
+##### `validateemptyplatform`
+
+The `platform` field is optional in an image index, and entries such as
+attestations or SBOMs often don't set it. When `platforms` is set to `list`,
+these entries don't match any platform in `platformlist`, so by default the
+registry doesn't validate that they exist. Set `validateemptyplatform` to `true`
+to validate the existence of entries without a platform as well. This option
+has no effect unless `platforms` is set to `list`.
 
 ## Example: Development configuration
 

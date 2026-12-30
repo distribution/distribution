@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
@@ -72,6 +74,14 @@ type blobUploadHandler struct {
 	State blobUploadState
 }
 
+// supportedDigestAlgorithm reports whether alg may be used for newly pushed
+// content. The distribution-spec only defines sha256 and sha512, even though
+// the process may have other algorithms registered (crypto/sha512 also
+// registers sha384, for example).
+func supportedDigestAlgorithm(alg digest.Algorithm) bool {
+	return alg == digest.SHA256 || alg == digest.SHA512
+}
+
 // StartBlobUpload begins the blob upload process and allocates a server-side
 // blob writer session, optionally mounting the blob from a separate repository.
 func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +94,18 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 		opt, err := buh.createBlobMountOption(fromRepo, mountDigest)
 		if opt != nil && err == nil {
 			options = append(options, opt)
+		}
+	}
+
+	if algStr := r.URL.Query().Get("digest-algorithm"); algStr != "" {
+		alg := digest.Algorithm(algStr)
+		if !supportedDigestAlgorithm(alg) {
+			buh.Errors = append(buh.Errors, errcode.ErrorCodeDigestInvalid.WithDetail("unsupported digest-algorithm"))
+			return
+		}
+		options = append(options, storage.WithDigestAlgorithm(alg))
+		if alg != digest.Canonical {
+			buh.State.DigestAlgorithm = alg
 		}
 	}
 
@@ -115,9 +137,16 @@ func (buh *blobUploadHandler) StartBlobUpload(w http.ResponseWriter, r *http.Req
 
 // GetUploadStatus returns the status of a given upload, identified by id.
 func (buh *blobUploadHandler) GetUploadStatus(w http.ResponseWriter, r *http.Request) {
+	if stateToken := r.URL.Query().Get("_state"); stateToken != "" {
+		if state, err := hmacKey(buh.Config.HTTP.Secret).unpackUploadState(stateToken); err == nil &&
+			state.Name == buh.Repository.Named().Name() && state.UUID == buh.UUID {
+			buh.State.DigestAlgorithm = state.DigestAlgorithm
+		}
+	}
+
 	if buh.Upload == nil {
 		blobs := buh.Repository.Blobs(buh)
-		upload, err := blobs.Resume(buh, buh.UUID)
+		upload, err := blobs.Resume(storage.WithResumeDigestAlgorithm(buh, buh.State.DigestAlgorithm), buh.UUID)
 		if err != nil {
 			if err == distribution.ErrBlobUploadUnknown {
 				buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadUnknown.WithDetail(err))
@@ -225,7 +254,7 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 		}
 	}
 
-	dgstStr := r.FormValue("digest") // TODO(stevvooe): Support multiple digest parameters!
+	dgstStr := r.URL.Query().Get("digest") // TODO(stevvooe): Support multiple digest parameters!
 
 	if dgstStr == "" {
 		// no digest? return error, but allow retry.
@@ -237,6 +266,11 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 	if err != nil {
 		// no digest? return error, but allow retry.
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeDigestInvalid.WithDetail("digest parsing failed"))
+		return
+	}
+
+	if !supportedDigestAlgorithm(dgst.Algorithm()) {
+		buh.Errors = append(buh.Errors, errcode.ErrorCodeDigestInvalid.WithDetail("unsupported digest algorithm"))
 		return
 	}
 
@@ -274,7 +308,9 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 		}
 
 		// Clean up the backend blob data if there was an error.
-		if err := buh.Upload.Cancel(buh); err != nil {
+		cleanupCtx, cancel := buh.cleanupContext()
+		defer cancel()
+		if err := buh.Upload.Cancel(cleanupCtx); err != nil {
 			// If the cleanup fails, all we can do is observe and report.
 			dcontext.GetLogger(buh).Errorf("error canceling upload after error: %v", err)
 		}
@@ -287,6 +323,20 @@ func (buh *blobUploadHandler) PutBlobUploadComplete(w http.ResponseWriter, r *ht
 	}
 }
 
+// uploadCleanupTimeout bounds backend cleanup that has to outlive the request.
+// Cleanup is an abort plus a directory removal, so its cost tracks the number
+// of upload parts rather than the blob size; the bound only has to cover a
+// throttled or retrying backend, not a large layer.
+const uploadCleanupTimeout = 30 * time.Second
+
+// cleanupContext detaches cleanup from the request lifecycle. A client that
+// disconnects cancels the request context, and cleanup running on it fails every
+// backend call, leaving the upload's data and its in-flight multipart writes
+// behind. Context values such as the logger are preserved.
+func (buh *blobUploadHandler) cleanupContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(buh), uploadCleanupTimeout)
+}
+
 // CancelBlobUpload cancels an in-progress upload of a blob.
 func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Request) {
 	if buh.Upload == nil {
@@ -296,16 +346,19 @@ func (buh *blobUploadHandler) CancelBlobUpload(w http.ResponseWriter, r *http.Re
 	defer buh.Upload.Close()
 
 	w.Header().Set("Docker-Upload-UUID", buh.UUID)
-	if err := buh.Upload.Cancel(buh); err != nil {
+	cleanupCtx, cancel := buh.cleanupContext()
+	defer cancel()
+	if err := buh.Upload.Cancel(cleanupCtx); err != nil {
 		dcontext.GetLogger(buh).Errorf("error encountered canceling upload: %v", err)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeUnknown.WithDetail(err))
+		return
 	}
 
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bool {
-	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.FormValue("_state"))
+	state, err := hmacKey(ctx.Config.HTTP.Secret).unpackUploadState(r.URL.Query().Get("_state"))
 	if err != nil {
 		dcontext.GetLogger(ctx).Infof("error resolving upload: %v", err)
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
@@ -326,7 +379,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 	}
 
 	blobs := ctx.Repository.Blobs(buh)
-	upload, err := blobs.Resume(buh, buh.UUID)
+	upload, err := blobs.Resume(storage.WithResumeDigestAlgorithm(buh, state.DigestAlgorithm), buh.UUID)
 	if err != nil {
 		dcontext.GetLogger(ctx).Errorf("error resolving upload: %v", err)
 		if err == distribution.ErrBlobUploadUnknown {

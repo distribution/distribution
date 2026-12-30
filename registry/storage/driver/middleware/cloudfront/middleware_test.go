@@ -2,9 +2,12 @@ package middleware
 
 import (
 	"context"
+	"net/http"
 	"os"
+	"strings"
 	"testing"
 
+	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,9 +18,30 @@ func TestNoConfig(t *testing.T) {
 }
 
 func TestCloudFrontStorageMiddlewareGenerateKey(t *testing.T) {
-	options := make(map[string]any)
-	options["baseurl"] = "example.com"
+	options := map[string]any{
+		"baseurl":    "example.com",
+		"privatekey": newTestPrivateKeyFile(t),
+		"keypairid":  "test",
+	}
+	storageDriver, err := newCloudFrontStorageMiddleware(context.Background(), nil, options)
+	require.NoError(t, err)
+	require.NotNil(t, storageDriver)
+}
 
+type mockS3Driver struct {
+	storagedriver.StorageDriver
+}
+
+func (m mockS3Driver) S3BucketKey(path string) string {
+	return strings.TrimPrefix(path, "/")
+}
+
+func (m mockS3Driver) RedirectURL(_ *http.Request, path string) (string, error) {
+	return "https://s3.example.com" + path, nil
+}
+
+func newTestPrivateKeyFile(t *testing.T) string {
+	t.Helper()
 	privk := `-----BEGIN RSA PRIVATE KEY-----
 MIICXQIBAAKBgQCy0ZZsItDuYoX3y6hWqyU9YdH/0B+tlOhvjlaJqvkmAIBBatVV
 VAShnEAEircBwV3i08439WYgjXnrZ0FjXBTjTKWwCsbpuWJY1w8hqHW3VDivUo1n
@@ -34,22 +58,85 @@ VMUjmteBXb064liSQsECQQDAdw9jH1Y7SJf/aujlrIuzeei3hJ6HdP1OrfM24CK1
 pZeMRablbPQdp8/1NyIwimq1VlG0ohQ4P6qhW7E09ZMC
 -----END RSA PRIVATE KEY-----
 `
+	file, err := os.CreateTemp(t.TempDir(), "pkey")
+	require.NoError(t, err)
+	_, err = file.WriteString(privk)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+	return file.Name()
+}
 
-	file, err := os.CreateTemp("", "pkey")
-	if err != nil {
-		t.Fatal("File cannot be created")
+func TestCloudFrontTrustedProxiesConfig(t *testing.T) {
+	keyPath := newTestPrivateKeyFile(t)
+
+	_, err := newCloudFrontStorageMiddleware(context.Background(), mockS3Driver{}, map[string]any{
+		"baseurl":        "https://cf.example.com/",
+		"privatekey":     keyPath,
+		"keypairid":      "test",
+		"trustedproxies": "not-a-cidr",
+	})
+	require.ErrorContains(t, err, "invalid trusted proxy IP or CIDR")
+
+	driver, err := newCloudFrontStorageMiddleware(context.Background(), mockS3Driver{}, map[string]any{
+		"baseurl":        "https://cf.example.com/",
+		"privatekey":     keyPath,
+		"keypairid":      "test",
+		"trustedproxies": []any{"10.0.0.0/8", "172.16.0.10"},
+	})
+	require.NoError(t, err)
+	require.Len(t, driver.(*cloudFrontStorageMiddleware).trustedProxies, 2)
+}
+
+func TestCloudFrontRedirectURL(t *testing.T) {
+	keyPath := newTestPrivateKeyFile(t)
+	ipServer := setupTest(awsIPResponse{
+		Prefixes: []prefixEntry{{IPV4Prefix: "3.5.140.0/22", Region: "us-east-1"}},
+	})
+	defer ipServer.Close()
+
+	newMW := func(trustedProxies any) storagedriver.StorageDriver {
+		t.Helper()
+		opts := map[string]any{
+			"baseurl":      "https://cf.example.com/",
+			"privatekey":   keyPath,
+			"keypairid":    "test",
+			"ipfilteredby": "awsregion",
+			"awsregion":    "us-east-1",
+			"iprangesurl":  serverIPRanges(ipServer),
+		}
+		if trustedProxies != nil {
+			opts["trustedproxies"] = trustedProxies
+		}
+		driver, err := newCloudFrontStorageMiddleware(context.Background(), mockS3Driver{}, opts)
+		require.NoError(t, err)
+		return driver
 	}
-	if _, err := file.WriteString(privk); err != nil {
-		t.Fatal(err)
+
+	directMW := newMW(nil)
+	proxiedMW := newMW("10.0.0.0/8")
+
+	tests := []struct {
+		name       string
+		driver     storagedriver.StorageDriver
+		remoteAddr string
+		xff        string
+		wantPrefix string
+	}{
+		{"direct AWS peer goes to S3", directMW, "3.5.140.10:12345", "", "https://s3.example.com/"},
+		{"spoofed XFF without trustedproxies goes to CloudFront", directMW, "127.0.0.1:12345", "3.5.140.10", "https://cf.example.com/"},
+		{"trusted proxy forwarding AWS client goes to S3", proxiedMW, "10.0.1.5:12345", "3.5.140.10", "https://s3.example.com/"},
+		{"trusted proxy with spoofed left hop goes to CloudFront", proxiedMW, "10.0.1.5:12345", "3.5.140.10, 198.51.100.9", "https://cf.example.com/"},
 	}
-	defer os.Remove(file.Name())
-	options["privatekey"] = file.Name()
-	options["keypairid"] = "test"
-	storageDriver, err := newCloudFrontStorageMiddleware(context.Background(), nil, options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if storageDriver == nil {
-		t.Fatal("Driver could not be initialized")
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &http.Request{RemoteAddr: tc.remoteAddr, Header: make(http.Header)}
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			got, err := tc.driver.RedirectURL(req, "/blobs/sha256/abc")
+			require.NoError(t, err)
+			require.True(t, strings.HasPrefix(got, tc.wantPrefix), "got URL %q, want prefix %q", got, tc.wantPrefix)
+		})
 	}
 }

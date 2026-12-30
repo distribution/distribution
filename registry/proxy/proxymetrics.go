@@ -74,26 +74,29 @@ func initPrometheusMetrics(value string) {
 	pushedBytes.WithValues(value).Inc(0)
 }
 
-// BlobPull tracks metrics about blobs pulled into the cache
+// BlobPull counts the request with its cache miss. A shared download can
+// finish even if the initiating client disconnects before BlobPush.
 func (pmc *proxyMetricsCollector) BlobPull(bytesPulled uint64) {
+	atomic.AddUint64(&pmc.blobMetrics.Requests, 1)
 	atomic.AddUint64(&pmc.blobMetrics.Misses, 1)
 	atomic.AddUint64(&pmc.blobMetrics.BytesPulled, bytesPulled)
 
+	requests.WithValues("blob").Inc(1)
 	misses.WithValues("blob").Inc(1)
 	pulledBytes.WithValues("blob").Inc(float64(bytesPulled))
 }
 
 // BlobPush tracks metrics about blobs pushed to clients
 func (pmc *proxyMetricsCollector) BlobPush(bytesPushed uint64, isHit bool) {
-	atomic.AddUint64(&pmc.blobMetrics.Requests, 1)
 	atomic.AddUint64(&pmc.blobMetrics.BytesPushed, bytesPushed)
 
-	requests.WithValues("blob").Inc(1)
 	pushedBytes.WithValues("blob").Inc(float64(bytesPushed))
 
 	if isHit {
+		atomic.AddUint64(&pmc.blobMetrics.Requests, 1)
 		atomic.AddUint64(&pmc.blobMetrics.Hits, 1)
 
+		requests.WithValues("blob").Inc(1)
 		hits.WithValues("blob").Inc(1)
 	}
 }

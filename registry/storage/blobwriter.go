@@ -10,10 +10,10 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
+	"github.com/distribution/distribution/v3/internal/uuid"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
-	"github.com/sirupsen/logrus"
 )
 
 var errResumableDigestNotAvailable = errors.New("resumable digest not available")
@@ -21,6 +21,12 @@ var errResumableDigestNotAvailable = errors.New("resumable digest not available"
 const (
 	// digestSha256Empty is the canonical sha256 digest of empty data
 	digestSha256Empty = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	// copyCleanupTimeout bounds cleanup that goes on after the client is gone.
+	// There is one file to remove, which takes a few calls to the storage, so a
+	// minute is plenty and a stuck call does not hold the request for long. If
+	// it runs out, a finished copy is left to upload purging.
+	copyCleanupTimeout = time.Minute
 )
 
 // blobWriter is used to control the various aspects of resumable
@@ -38,6 +44,7 @@ type blobWriter struct {
 	driver     storagedriver.StorageDriver
 	path       string
 
+	resumed                bool // others may have the upload open too
 	resumableDigestEnabled bool
 	closed                 bool
 	committed              bool
@@ -72,7 +79,7 @@ func (bw *blobWriter) Commit(ctx context.Context, desc v1.Descriptor) (v1.Descri
 		return v1.Descriptor{}, err
 	}
 
-	if err := bw.moveBlob(ctx, canonical); err != nil {
+	if err := bw.publishBlob(ctx, canonical); err != nil {
 		return v1.Descriptor{}, err
 	}
 
@@ -169,8 +176,10 @@ func (bw *blobWriter) Close() error {
 		return bw.fileWriter.Close()
 	}
 
-	// Do not checkpoint the same writer again after a successful close.
-	if !bw.closed {
+	// Do not checkpoint the same writer again after a successful close, nor one
+	// whose digester is at offset zero: that state is never read, and writing it
+	// could recreate an upload that has been removed since it was resumed.
+	if !bw.closed && bw.written > 0 {
 		if err := bw.storeHashState(bw.blobStore.ctx); err != nil && err != errResumableDigestNotAvailable {
 			return err
 		}
@@ -199,16 +208,20 @@ func (bw *blobWriter) validateBlob(ctx context.Context, desc v1.Descriptor) (v1.
 		}
 	}
 
+	if err := desc.Digest.Validate(); err != nil {
+		return v1.Descriptor{}, distribution.ErrBlobInvalidDigest{
+			Digest: desc.Digest,
+			Reason: err,
+		}
+	}
+
 	var size int64
 
 	// Stat the on disk file
 	if fi, err := bw.driver.Stat(ctx, bw.path); err != nil {
 		switch err := err.(type) {
 		case storagedriver.PathNotFoundError:
-			// NOTE(stevvooe): We really don't care if the file is
-			// not actually present for the reader. We now assume
-			// that the desc length is zero.
-			desc.Size = 0
+			// Expected if no data was received: the size is zero then.
 		default:
 			// Any other error we want propagated up the stack.
 			return v1.Descriptor{}, err
@@ -221,14 +234,8 @@ func (bw *blobWriter) validateBlob(ctx context.Context, desc v1.Descriptor) (v1.
 		size = fi.Size()
 	}
 
-	if desc.Size > 0 {
-		if desc.Size != size {
-			return v1.Descriptor{}, distribution.ErrBlobInvalidLength
-		}
-	} else {
-		// if provided 0 or negative length, we can assume caller doesn't know or
-		// care about length.
-		desc.Size = size
+	if desc.Size != size {
+		return v1.Descriptor{}, distribution.ErrBlobInvalidLength
 	}
 
 	// TODO(stevvooe): This section is very meandering. Need to be broken down
@@ -259,7 +266,7 @@ func (bw *blobWriter) validateBlob(ctx context.Context, desc v1.Descriptor) (v1.
 		// the same, we don't need to read the data from the backend. This is
 		// because we've written the entire file in the lifecycle of the
 		// current instance.
-		if bw.written == size && digest.Canonical == desc.Digest.Algorithm() {
+		if bw.written == size && bw.digester.Digest().Algorithm() == desc.Digest.Algorithm() {
 			canonical = bw.digester.Digest()
 			verified = desc.Digest == canonical
 		}
@@ -275,26 +282,18 @@ func (bw *blobWriter) validateBlob(ctx context.Context, desc v1.Descriptor) (v1.
 			}
 			defer fr.Close()
 
-			if desc.Digest.Algorithm() == digest.Canonical {
-				digester := digest.Canonical.Digester()
-				if _, err := io.Copy(digester.Hash(), fr); err != nil {
-					return v1.Descriptor{}, err
-				}
-
-				canonical = digester.Digest()
-				verified = desc.Digest == canonical
-			} else {
-				digester := digest.Canonical.Digester()
-				verifier := desc.Digest.Verifier()
-				tr := io.TeeReader(fr, digester.Hash())
-
-				if _, err := io.Copy(verifier, tr); err != nil {
-					return v1.Descriptor{}, err
-				}
-
-				canonical = digester.Digest()
-				verified = verifier.Verified()
+			// desc.Digest was validated above, so its algorithm is available.
+			digester := desc.Digest.Algorithm().Digester()
+			n, err := io.Copy(digester.Hash(), fr)
+			if err != nil {
+				return v1.Descriptor{}, err
 			}
+			if n != desc.Size {
+				return v1.Descriptor{}, errUploadChanged(desc.Digest)
+			}
+
+			canonical = digester.Digest()
+			verified = desc.Digest == canonical
 		}
 	}
 
@@ -321,10 +320,11 @@ func (bw *blobWriter) validateBlob(ctx context.Context, desc v1.Descriptor) (v1.
 	return desc, nil
 }
 
-// moveBlob moves the data into its final, hash-qualified destination,
-// identified by dgst. The layer should be validated before commencing the
-// move.
-func (bw *blobWriter) moveBlob(ctx context.Context, desc v1.Descriptor) error {
+// publishBlob puts the data into its final, hash-qualified destination,
+// identified by the digest in desc. An upload that was resumed is not moved
+// there itself: another request, possibly on another registry instance, may
+// still have it open for writing. A copy is, once its digest and size match.
+func (bw *blobWriter) publishBlob(ctx context.Context, desc v1.Descriptor) error {
 	blobPath, err := pathFor(blobDataPathSpec{
 		digest: desc.Digest,
 	})
@@ -332,50 +332,129 @@ func (bw *blobWriter) moveBlob(ctx context.Context, desc v1.Descriptor) error {
 		return err
 	}
 
-	// Check for existence
-	if _, err := bw.blobStore.driver.Stat(ctx, blobPath); err != nil {
-		switch err := err.(type) {
-		case storagedriver.PathNotFoundError:
-			break // ensure that it doesn't exist.
-		default:
-			return err
-		}
-	} else {
-		// If the path exists, we can assume that the content has already
-		// been uploaded, since the blob storage is content-addressable.
-		// While it may be corrupted, detection of such corruption belongs
-		// elsewhere.
-		return nil
+	if exists, err := bw.blobExists(ctx, blobPath, desc.Size); err != nil || exists {
+		return err
 	}
 
-	// If no data was received, we may not actually have a file on disk. Check
-	// the size here and write a zero-length file to blobPath if this is the
-	// case. For the most part, this should only ever happen with zero-length
-	// blobs.
-	if _, err := bw.blobStore.driver.Stat(ctx, bw.path); err != nil {
-		switch err := err.(type) {
-		case storagedriver.PathNotFoundError:
-			// HACK(stevvooe): This is slightly dangerous: if we verify above,
-			// get a hash, then the underlying file is deleted, we risk moving
-			// a zero-length blob into a nonzero-length blob location. To
-			// prevent this horrid thing, we employ the hack of only allowing
-			// to this happen for the digest of an empty blob.
-			if desc.Digest == digestSha256Empty {
-				return bw.blobStore.driver.PutContent(ctx, blobPath, []byte{})
-			}
-
-			// We let this fail during the move below.
-			logrus.
-				WithField("upload.id", bw.ID()).
-				WithField("digest", desc.Digest).Warnf("attempted to move zero-length content with non-zero digest")
-		default:
-			return err // unrelated error
+	// An empty upload may not have a file on disk.
+	if desc.Digest == desc.Digest.Algorithm().FromBytes(nil) {
+		if desc.Size != 0 {
+			return errUploadChanged(desc.Digest)
 		}
+		return bw.blobStore.driver.PutContent(ctx, blobPath, []byte{})
+	}
+
+	// Only the writer that created the upload has had it open.
+	if !bw.resumed {
+		return bw.blobStore.driver.Move(ctx, bw.path, blobPath)
+	}
+
+	// Verify the copy at a path no other request knows. At the blob path, a
+	// concurrent push of the same digest could link to it too early.
+	verifiedPath, err := pathFor(uploadVerifiedPathSpec{
+		name: bw.blobStore.repository.Named().Name(),
+		id:   bw.id,
+		copy: uuid.NewString(),
+	})
+	if err != nil {
+		return err
+	}
+	moved := false
+	defer func() {
+		if moved {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), copyCleanupTimeout)
+		defer cancel()
+		switch err := bw.blobStore.driver.Delete(cleanupCtx, verifiedPath).(type) {
+		case nil, storagedriver.PathNotFoundError: // an incomplete copy is gone already
+		default:
+			dcontext.GetLogger(ctx).Errorf("unable to delete verified copy %q: %v", verifiedPath, err)
+		}
+	}()
+	if err := bw.copyVerified(ctx, verifiedPath, desc); err != nil {
+		return err
+	}
+
+	// Another push may have published the blob during the copy.
+	if exists, err := bw.blobExists(ctx, blobPath, desc.Size); err != nil || exists {
+		return err
 	}
 
 	// TODO(stevvooe): We should also write the mediatype when executing this move.
 
-	return bw.blobStore.driver.Move(ctx, bw.path, blobPath)
+	if err := bw.blobStore.driver.Move(ctx, verifiedPath, blobPath); err != nil {
+		return err
+	}
+	moved = true
+	return nil
+}
+
+// blobExists reports whether there is a blob of the given size at blobPath.
+func (bw *blobWriter) blobExists(ctx context.Context, blobPath string, size int64) (bool, error) {
+	fi, err := bw.blobStore.driver.Stat(ctx, blobPath)
+	if err != nil {
+		if _, ok := err.(storagedriver.PathNotFoundError); ok {
+			return false, nil
+		}
+		return false, err
+	}
+	// If the path exists, we can assume that the content has already been
+	// uploaded, since the blob storage is content-addressable. While it may be
+	// corrupted, detection of such corruption belongs elsewhere. A blob of
+	// another size is incomplete though, and must not be linked to.
+	return fi.Size() == size, nil
+}
+
+func errUploadChanged(dgst digest.Digest) error {
+	return distribution.ErrBlobInvalidDigest{
+		Digest: dgst,
+		Reason: errors.New("upload changed while it was being committed"),
+	}
+}
+
+// copyVerified copies the upload to dst, and discards the copy if it does not
+// match the digest and size in desc.
+func (bw *blobWriter) copyVerified(ctx context.Context, dst string, desc v1.Descriptor) (err error) {
+	src, err := bw.blobStore.driver.Reader(ctx, bw.path, 0)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	fw, err := bw.blobStore.driver.Writer(ctx, dst, false)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), copyCleanupTimeout)
+			defer cancel()
+			if cErr := fw.Cancel(cleanupCtx); cErr != nil {
+				dcontext.GetLogger(ctx).Errorf("unable to cancel copy to %q: %v", dst, cErr)
+			}
+		}
+		// Close a cancelled writer too, to release its buffers.
+		if cErr := fw.Close(); err == nil {
+			err = cErr
+		}
+	}()
+
+	// One byte more than expected is enough to notice that the upload grew.
+	verifier := desc.Digest.Verifier()
+	n, err := io.Copy(fw, io.TeeReader(io.LimitReader(src, desc.Size+1), verifier))
+	if err != nil {
+		return err
+	}
+	if n != desc.Size || !verifier.Verified() {
+		return errUploadChanged(desc.Digest)
+	}
+	if err := fw.Commit(ctx); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // removeResources should clean up all resources associated with the upload

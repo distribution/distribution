@@ -2,10 +2,11 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
+	"expvar"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"reflect"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/distribution/distribution/v3/registry/storage"
 	memorycache "github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
+	"github.com/sirupsen/logrus"
 )
 
 // TestAppDispatcher builds an application with a test dispatcher and ensures
@@ -38,18 +40,12 @@ func TestAppDispatcher(t *testing.T) {
 	app := &App{
 		Config:   &configuration.Configuration{},
 		Context:  ctx,
-		router:   v2.Router(),
+		router:   newV2Router(""),
 		driver:   driver,
 		registry: registry,
 	}
 	server := httptest.NewServer(app)
 	defer server.Close()
-	router := v2.Router()
-
-	serverURL, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatalf("error parsing server url: %v", err)
-	}
 
 	varCheckingDispatcher := func(expectedVars map[string]string) dispatchFunc {
 		return func(ctx *Context, r *http.Request, w http.ResponseWriter) {
@@ -79,55 +75,45 @@ func TestAppDispatcher(t *testing.T) {
 		}
 	}
 
-	// unflatten a list of variables, suitable for gorilla/mux, to a map[string]string
-	unflatten := func(vars []string) map[string]string {
-		m := make(map[string]string)
-		for i := 0; i < len(vars)-1; i = i + 2 {
-			m[vars[i]] = vars[i+1]
-		}
-
-		return m
-	}
-
 	for _, testcase := range []struct {
 		endpoint string
-		vars     []string
+		path     string
+		vars     map[string]string
 	}{
 		{
 			endpoint: v2.RouteNameManifest,
-			vars: []string{
-				"name", "foo/bar",
-				"reference", "sometag",
+			path:     "/v2/foo/bar/manifests/sometag",
+			vars: map[string]string{
+				"name":      "foo/bar",
+				"reference": "sometag",
 			},
 		},
 		{
 			endpoint: v2.RouteNameTags,
-			vars: []string{
-				"name", "foo/bar",
+			path:     "/v2/foo/bar/tags/list",
+			vars: map[string]string{
+				"name": "foo/bar",
 			},
 		},
 		{
 			endpoint: v2.RouteNameBlobUpload,
-			vars: []string{
-				"name", "foo/bar",
+			path:     "/v2/foo/bar/blobs/uploads/",
+			vars: map[string]string{
+				"name": "foo/bar",
 			},
 		},
 		{
 			endpoint: v2.RouteNameBlobUploadChunk,
-			vars: []string{
-				"name", "foo/bar",
-				"uuid", "theuuid",
+			path:     "/v2/foo/bar/blobs/uploads/theuuid",
+			vars: map[string]string{
+				"name": "foo/bar",
+				"uuid": "theuuid",
 			},
 		},
 	} {
-		app.register(testcase.endpoint, varCheckingDispatcher(unflatten(testcase.vars)))
-		route := router.GetRoute(testcase.endpoint).Host(serverURL.Host)
-		u, err := route.URL(testcase.vars...)
-		if err != nil {
-			t.Fatal(err)
-		}
+		app.register(testcase.endpoint, varCheckingDispatcher(testcase.vars))
 
-		resp, err := http.Get(u.String())
+		resp, err := http.Get(server.URL + testcase.path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -175,6 +161,47 @@ func TestBlobUploadRemovesMultipartFiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBlobUploadValidatesQueryBeforeReadingBody(t *testing.T) {
+	app := NewApp(t.Context(), &configuration.Configuration{
+		Storage: configuration.Storage{"inmemory": nil},
+	})
+	defer app.Shutdown()
+
+	start := httptest.NewRecorder()
+	app.ServeHTTP(start, httptest.NewRequest(http.MethodPost, "/v2/probe/blobs/uploads/", nil))
+	if start.Code != http.StatusAccepted {
+		t.Fatalf("starting upload: status = %d, want 202", start.Code)
+	}
+
+	// A valid _state reaches digest validation. Neither lookup should parse the body.
+	body := &countingReader{r: strings.NewReader("--test--\r\n")}
+	req := httptest.NewRequest(http.MethodPut, start.Header().Get("Location"), body)
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=test")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing digest: status = %d, want 400", rec.Code)
+	}
+	resp := rec.Result()
+	defer resp.Body.Close()
+	checkBodyHasErrorCodes(t, "missing digest", resp, errcode.ErrorCodeDigestInvalid)
+	if body.n != 0 {
+		t.Errorf("read %d bytes before validating upload query", body.n)
+	}
+}
+
+func TestNewAppRejectsConflictingAuth(t *testing.T) {
+	defer func() {
+		got := recover()
+		if err, ok := got.(error); !ok || !strings.Contains(err.Error(), "multiple auth providers") {
+			t.Fatalf("expected panic for conflicting auth providers, got %v", got)
+		}
+	}()
+	NewApp(t.Context(), &configuration.Configuration{
+		Auth: configuration.Auth{"none": {}, "htpasswd": {}},
+	})
 }
 
 // TestNewApp covers the creation of an application via NewApp with a
@@ -252,22 +279,17 @@ func TestNewApp(t *testing.T) {
 	}
 }
 
-type testProxyCloser struct {
+type testAppCloser struct {
 	distribution.Namespace
-	closeCalled         bool
+	auth.AccessController
+	err                 error
 	ctxCancelledOnClose bool
 	app                 *App
 }
 
-func (m *testProxyCloser) Close() error {
-	m.closeCalled = true
-	select {
-	case <-m.app.Context.Done():
-		m.ctxCancelledOnClose = true
-	default:
-		m.ctxCancelledOnClose = false
-	}
-	return nil
+func (m *testAppCloser) Close() error {
+	m.ctxCancelledOnClose = m.app.Context.Err() != nil
+	return m.err
 }
 
 func TestAppShutdownStopsUploadPurger(t *testing.T) {
@@ -316,26 +338,69 @@ func TestAppShutdownDefersCancelAfterRegistryClose(t *testing.T) {
 		},
 	}
 	app := NewApp(ctx, &config)
-	closer := &testProxyCloser{
-		Namespace: app.registry,
-		app:       app,
-	}
-	app.registry = closer
+	registry := &testAppCloser{app: app, err: errors.New("closing registry")}
+	controller := &testAppCloser{app: app, err: errors.New("closing auth controller")}
+	app.registry = registry
+	app.accessController = controller
 
-	if err := app.Shutdown(); err != nil {
-		t.Fatalf("unexpected error on Shutdown: %v", err)
+	err := app.Shutdown()
+	if !errors.Is(err, registry.err) || !errors.Is(err, controller.err) {
+		t.Fatalf("expected both shutdown errors, got %v", err)
 	}
-
-	if !closer.closeCalled {
-		t.Fatal("expected registry Close to be called")
-	}
-	if closer.ctxCancelledOnClose {
-		t.Fatal("expected context NOT to be cancelled when registry Close is called")
+	if registry.ctxCancelledOnClose || controller.ctxCancelledOnClose {
+		t.Fatal("app context canceled before shutdown completed")
 	}
 	select {
 	case <-app.Context.Done():
 	default:
 		t.Fatal("expected app context to be cancelled after Shutdown completes")
+	}
+}
+
+func TestConfigureRedisExpvar(t *testing.T) {
+	registry, ok := expvar.Get("registry").(*expvar.Map)
+	if !ok {
+		t.Fatal("missing registry expvar")
+	}
+	previous := registry.Get("redis")
+
+	var cfg configuration.Configuration
+	cfg.Redis.Options.Addrs = []string{"127.0.0.1:6379"}
+	cfg.Redis.Options.Password = "redis-secret"
+	cfg.HTTP.Secret = "http-secret"
+	app := &App{Context: t.Context()}
+	app.configureRedis(&cfg)
+	defer app.redis.Close()
+	if previous != nil {
+		defer registry.Set("redis", previous)
+	} else {
+		defer registry.Delete("redis")
+	}
+	// The idle client should expose only the active connection count.
+	if v := registry.Get("redis"); v == nil || v.String() != `{"Active":0}` {
+		t.Error("expected only the active connection count in Redis diagnostics")
+	}
+}
+
+func TestNotificationEndpointConfig(t *testing.T) {
+	var logs strings.Builder
+	logger := logrus.New()
+	logger.SetOutput(&logs)
+	app := &App{Context: dcontext.WithLogger(t.Context(), logrus.NewEntry(logger))}
+	endpoint := configuration.Endpoint{
+		Name:    "test-webhook",
+		URL:     "https://example.com/webhook/url-secret",
+		Headers: http.Header{"Authorization": {"Bearer header-secret"}},
+	}
+	cfg := app.notificationEndpointConfig(endpoint)
+	if cfg.Headers.Get("Authorization") != "Bearer header-secret" {
+		t.Error("missing authorization header for delivery")
+	}
+	if !strings.Contains(logs.String(), "test-webhook") {
+		t.Fatal("expected endpoint name in startup log")
+	}
+	if strings.Contains(logs.String(), "url-secret") || strings.Contains(logs.String(), "header-secret") {
+		t.Error("startup log contains notification credentials")
 	}
 }
 

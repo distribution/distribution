@@ -1,12 +1,14 @@
 package notifications
 
 import (
+	"maps"
 	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	events "github.com/docker/go-events"
+	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/sirupsen/logrus"
 )
@@ -124,6 +126,75 @@ func TestIgnoredSink(t *testing.T) {
 			t.Fatalf("unexpected event: %#v != %#v", ts.event, tc.expected)
 		}
 		ts.mu.Unlock()
+	}
+}
+
+// TestBaggageFilterSink ensures that the baggage is removed from the trace
+// context of events written to endpoints that do not propagate it, without
+// modifying the trace context shared with the events written to other
+// endpoints.
+func TestBaggageFilterSink(t *testing.T) {
+	const (
+		traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+		tracestate  = "congo=t61rcWkgMzE"
+		baggage     = "userId=alice"
+	)
+
+	for _, tc := range []struct {
+		name             string
+		traceContext     propagation.MapCarrier
+		propagateBaggage bool
+		expected         propagation.MapCarrier
+	}{
+		{
+			name:         "baggage removed",
+			traceContext: propagation.MapCarrier{"traceparent": traceparent, "tracestate": tracestate, "baggage": baggage},
+			expected:     propagation.MapCarrier{"traceparent": traceparent, "tracestate": tracestate},
+		},
+		{
+			name:             "baggage propagated",
+			traceContext:     propagation.MapCarrier{"traceparent": traceparent, "tracestate": tracestate, "baggage": baggage},
+			propagateBaggage: true,
+			expected:         propagation.MapCarrier{"traceparent": traceparent, "tracestate": tracestate, "baggage": baggage},
+		},
+		{
+			name:         "without baggage",
+			traceContext: propagation.MapCarrier{"traceparent": traceparent},
+			expected:     propagation.MapCarrier{"traceparent": traceparent},
+		},
+		{
+			name:         "only baggage",
+			traceContext: propagation.MapCarrier{"baggage": baggage},
+		},
+		{
+			name: "no trace context",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := createTestEvent("push", "library/test", "blob")
+			event.traceContext = tc.traceContext
+			original := maps.Clone(tc.traceContext)
+
+			ts := &testSink{}
+			if err := newBaggageFilterSink(ts, tc.propagateBaggage).Write(event); err != nil {
+				t.Fatalf("error writing event: %v", err)
+			}
+
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
+			written := ts.event.(Event)
+			if !reflect.DeepEqual(written.traceContext, tc.expected) {
+				t.Fatalf("unexpected trace context: %v != %v", written.traceContext, tc.expected)
+			}
+			if !reflect.DeepEqual(event.traceContext, original) {
+				t.Fatalf("trace context of the original event was modified: %v != %v", event.traceContext, original)
+			}
+
+			written.traceContext = event.traceContext
+			if !reflect.DeepEqual(written, event) {
+				t.Fatalf("unexpected event: %#v != %#v", written, event)
+			}
+		})
 	}
 }
 

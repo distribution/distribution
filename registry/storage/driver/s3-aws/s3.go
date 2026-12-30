@@ -1557,6 +1557,10 @@ func (w *writer) Cancel(ctx context.Context) error {
 		Key:      aws.String(w.key),
 		UploadId: aws.String(w.uploadID),
 	})
+	// Commit aborts a failed completion itself, so the upload may already be gone.
+	if s3Err, ok := err.(awserr.Error); ok && s3Err.Code() == s3.ErrCodeNoSuchUpload {
+		return nil
+	}
 	return err
 }
 
@@ -1570,8 +1574,6 @@ func (w *writer) Commit(ctx context.Context) error {
 	if err := w.flush(); err != nil {
 		return err
 	}
-
-	w.committed = true
 
 	completedUploadedParts := make(completedParts, len(w.parts))
 	for i, part := range w.parts {
@@ -1616,7 +1618,11 @@ func (w *writer) Commit(ctx context.Context) error {
 			Parts: completedUploadedParts,
 		},
 	}); err != nil {
-		if _, aErr := w.driver.S3.AbortMultipartUploadWithContext(w.ctx, &s3.AbortMultipartUploadInput{
+		// The parts have to go even if the request was cancelled. A minute is
+		// plenty for this one call.
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), time.Minute)
+		defer cancel()
+		if _, aErr := w.driver.S3.AbortMultipartUploadWithContext(abortCtx, &s3.AbortMultipartUploadInput{
 			Bucket:   aws.String(w.driver.Bucket),
 			Key:      aws.String(w.key),
 			UploadId: aws.String(w.uploadID),
@@ -1625,6 +1631,9 @@ func (w *writer) Commit(ctx context.Context) error {
 		}
 		return err
 	}
+
+	// Cancel must stay able to abort an upload whose completion failed.
+	w.committed = true
 	return nil
 }
 

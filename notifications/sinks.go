@@ -3,10 +3,13 @@ package notifications
 import (
 	"container/list"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 
 	events "github.com/docker/go-events"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // eventQueue accepts all messages into a queue for asynchronous consumption
@@ -161,4 +164,65 @@ func (imts *ignoredSink) Write(event events.Event) error {
 
 func (imts *ignoredSink) Close() error {
 	return nil
+}
+
+// baggageFilterSink removes the baggage from the trace context of events and
+// passes them along. Endpoints that do not propagate baggage place it in
+// front of their queue, so that queued events do not retain client-supplied
+// baggage that is never sent.
+type baggageFilterSink struct {
+	events.Sink
+}
+
+// newBaggageFilterSink returns a sink that removes the baggage from events
+// written to it, unless propagateBaggage is set.
+func newBaggageFilterSink(sink events.Sink, propagateBaggage bool) events.Sink {
+	if propagateBaggage {
+		return sink
+	}
+
+	return &baggageFilterSink{Sink: sink}
+}
+
+// Write removes the baggage from the trace context of the event and passes
+// the event along. Events without baggage are passed along unchanged, so
+// their trace context is not copied.
+func (bfs *baggageFilterSink) Write(event events.Event) error {
+	if e, ok := event.(Event); ok && hasBaggage(e.traceContext) {
+		e.traceContext = withoutBaggage(e.traceContext)
+		event = e
+	}
+
+	return bfs.Sink.Write(event)
+}
+
+// baggageFields are the trace context fields set by the baggage propagator.
+var baggageFields = propagation.Baggage{}.Fields()
+
+// hasBaggage reports whether the trace context contains any of the fields
+// set by the baggage propagator.
+func hasBaggage(traceContext propagation.MapCarrier) bool {
+	for _, field := range baggageFields {
+		if _, ok := traceContext[field]; ok {
+			return true
+		}
+	}
+
+	return false
+}
+
+// withoutBaggage returns the trace context without the fields set by the
+// baggage propagator, or nil if no other fields are left. The trace context
+// of an event is shared with the events written to other endpoints, which
+// may propagate baggage, so it is copied rather than modified in place.
+func withoutBaggage(traceContext propagation.MapCarrier) propagation.MapCarrier {
+	filtered := maps.Clone(traceContext)
+	maps.DeleteFunc(filtered, func(key, _ string) bool {
+		return slices.Contains(baggageFields, key)
+	})
+	if len(filtered) == 0 {
+		return nil
+	}
+
+	return filtered
 }

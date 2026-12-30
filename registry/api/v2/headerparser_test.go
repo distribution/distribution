@@ -57,6 +57,11 @@ func TestParseForwardedHeader(t *testing.T) {
 			expected: map[string]string{"key": `"\"`},
 		},
 		{
+			name:     "escaped and plain runs across parameters",
+			raw:      `for="a\bc\d\ef";host="g\hi";by="";proto="https"`,
+			expected: map[string]string{"for": "abcdef", "host": "ghi", "by": "", "proto": "https"},
+		},
+		{
 			name:         "ignore subsequent elements",
 			raw:          "key=a, param= b",
 			expected:     map[string]string{"key": "a"},
