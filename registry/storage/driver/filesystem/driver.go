@@ -335,7 +335,7 @@ func (d *driver) Move(ctx context.Context, sourcePath string, destPath string) e
 		return err
 	}
 
-	err := os.Rename(source, dest)
+	err := renameFile(ctx, source, dest)
 	return err
 }
 

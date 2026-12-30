@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"mime"
 
@@ -25,6 +26,31 @@ type Manifest interface {
 	// Payload provides the serialized format of the manifest, in addition to
 	// the media type.
 	Payload() (mediaType string, payload []byte, err error)
+}
+
+// Referrer represents a Manifest which can refer to a subject.
+type Referrer interface {
+	// Subject returns a pointer to a Descriptor representing the manifest which
+	// this manifest refers to or nil if this manifest does not refer to a
+	// subject.
+	Subject() *Descriptor
+
+	// Type returns the type of the referrer if there is one, otherwise it
+	// returns empty string
+	Type() string
+
+	// ReferrerAnnotations returns the manifest annotations for its descriptor.
+	ReferrerAnnotations() map[string]string
+}
+
+// ErrInvalidReferrersCursor indicates a malformed discovery continuation.
+var ErrInvalidReferrersCursor = errors.New("invalid referrers cursor")
+
+// ReferrerLister is implemented by manifest services that support discovery.
+// The tag service must come from the same repository as the manifest service.
+// A nonempty opaque cursor identifies a continuation, even on an empty page.
+type ReferrerLister interface {
+	Referrers(ctx context.Context, tags TagService, subject digest.Digest, artifactType string, cursor string, limit int) ([]v1.Descriptor, string, error)
 }
 
 // ManifestService describes operations on manifests.
