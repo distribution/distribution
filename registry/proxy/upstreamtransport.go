@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"slices"
 	"sync"
 	"syscall"
@@ -20,18 +22,37 @@ import (
 
 	"golang.org/x/net/proxy"
 
+	"github.com/distribution/distribution/v3/configuration"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 )
 
 // Only the origins selected by the operator may use internal addresses.
 type upstreamTransport struct {
-	origin     string
-	trusted    map[string]struct{} // proxy.trustedredirects
-	configured http.RoundTripper
-	lookupIP   func(context.Context, string, string) ([]netip.Addr, error)
+	registryTransport
+	trusted  map[string]struct{} // proxy.trustedredirects
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error)
 
 	mu        sync.Mutex
 	redirects map[string]redirectRoute // direct (empty key), HTTP_PROXY, HTTPS_PROXY
+}
+
+// registryTransport is also used for authentication, where the token service
+// may have a different origin from the registry.
+type registryTransport struct {
+	origin      string
+	base        http.RoundTripper
+	registryTLS *http.Transport
+}
+
+func (t *registryTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return t.forOrigin(challenge.CanonicalOrigin(r.URL)).RoundTrip(r)
+}
+
+func (t *registryTransport) forOrigin(origin string) http.RoundTripper {
+	if t.registryTLS != nil && origin != "" && origin == t.origin {
+		return t.registryTLS
+	}
+	return t.base
 }
 
 const upstreamDialTimeout = 30 * time.Second
@@ -41,13 +62,59 @@ type redirectRoute struct {
 	transport *http.Transport
 }
 
+func newProxyTransport(cfg configuration.ProxyTLS, remoteURL *url.URL, redirects map[string]struct{}) (*upstreamTransport, error) {
+	upstream := newUpstreamTransport(remoteURL, redirects, http.DefaultTransport)
+	hasCert, hasKey := cfg.Certificate != "", cfg.Key != ""
+	if hasCert != hasKey {
+		return nil, errors.New("proxy.tls.certificate and proxy.tls.key must be provided together")
+	}
+	if !hasCert && len(cfg.RootCAs) == 0 && !cfg.InsecureSkipVerify {
+		return upstream, nil
+	}
+	if remoteURL.Scheme != "https" || upstream.origin == "" {
+		return nil, errors.New("proxy.tls requires a valid HTTPS proxy.remoteurl")
+	}
+
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: cfg.InsecureSkipVerify,
+	}
+	if hasCert {
+		cert, err := tls.LoadX509KeyPair(cfg.Certificate, cfg.Key)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS key pair from %s and %s: %w", cfg.Certificate, cfg.Key, err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+	if len(cfg.RootCAs) > 0 {
+		pool := x509.NewCertPool()
+		for _, ca := range cfg.RootCAs {
+			caPEM, err := os.ReadFile(ca)
+			if err != nil {
+				return nil, fmt.Errorf("reading root CA %s: %w", ca, err)
+			}
+
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, fmt.Errorf("could not add CA to pool from %s", ca)
+			}
+		}
+		tlsConfig.RootCAs = pool
+	}
+
+	base, ok := upstream.base.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("cannot configure proxy TLS on %T", upstream.base)
+	}
+	upstream.registryTLS = base.Clone()
+	upstream.registryTLS.TLSClientConfig = tlsConfig
+	return upstream, nil
+}
+
 func newUpstreamTransport(remote *url.URL, trusted map[string]struct{}, base http.RoundTripper) *upstreamTransport {
 	return &upstreamTransport{
-		origin:     challenge.CanonicalOrigin(remote),
-		trusted:    trusted,
-		configured: base,
-		lookupIP:   net.DefaultResolver.LookupNetIP,
-		redirects:  make(map[string]redirectRoute),
+		registryTransport: registryTransport{origin: challenge.CanonicalOrigin(remote), base: base},
+		trusted:           trusted,
+		lookupIP:          net.DefaultResolver.LookupNetIP,
+		redirects:         make(map[string]redirectRoute),
 	}
 }
 
@@ -64,15 +131,11 @@ func (t *upstreamTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func (t *upstreamTransport) transportFor(r *http.Request) (http.RoundTripper, error) {
 	origin := challenge.CanonicalOrigin(r.URL)
-	if origin != "" && origin == t.origin {
-		return t.configured, nil
+	// Listed redirects may use private addresses. Only the registry gets proxy.tls.
+	if _, trusted := t.trusted[origin]; origin != "" && (origin == t.origin || trusted) {
+		return t.forOrigin(origin), nil
 	}
-	// Each redirect hop is checked separately, so only the exact listed origin
-	// gets the configured transport.
-	if _, ok := t.trusted[origin]; ok && origin != "" {
-		return t.configured, nil
-	}
-	base, ok := t.configured.(*http.Transport)
+	base, ok := t.base.(*http.Transport)
 	if !ok || origin == "" {
 		return nil, errors.New("cannot verify upstream redirect destination")
 	}
@@ -122,6 +185,9 @@ func (t *upstreamTransport) transportFor(r *http.Request) (http.RoundTripper, er
 }
 
 func (t *upstreamTransport) CloseIdleConnections() {
+	if t.registryTLS != nil {
+		t.registryTLS.CloseIdleConnections()
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, route := range t.redirects {

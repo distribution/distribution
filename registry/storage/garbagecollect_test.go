@@ -774,6 +774,35 @@ func TestDeletionWithSharedLayer(t *testing.T) {
 	}
 }
 
+func TestGCWithIndexOnlyRepository(t *testing.T) {
+	ctx := t.Context()
+	d := inmemory.New()
+	registry := createRegistry(t, d)
+	repo := makeRepository(t, registry, "gc/index")
+
+	// An empty index creates a manifest revision without creating _layers.
+	index, err := ocischema.FromDescriptors(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dgst, err := makeManifestService(t, repo).Put(ctx, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := makeRepository(t, registry, "gc/other")
+	if _, err := other.Blobs(ctx).Put(ctx, v1.MediaTypeImageLayer, []byte("orphan")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MarkAndSweep(ctx, d, registry, GCOpts{Quiet: true}); err != nil {
+		t.Fatal(err)
+	}
+	blobs := allBlobs(t, registry)
+	if _, ok := blobs[dgst]; !ok || len(blobs) != 1 {
+		t.Errorf("expected only index %s after GC, got %v", dgst, blobs)
+	}
+}
+
 func TestOrphanBlobDeleted(t *testing.T) {
 	inmemoryDriver := inmemory.New()
 

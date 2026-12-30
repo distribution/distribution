@@ -397,13 +397,33 @@ func testOCIManifestStorage(t *testing.T, testname string, includeMediaTypes boo
 		t.Fatalf("%s: unexpected schema version for result, %d", testname, fetchedManifest.SchemaVersion)
 	}
 
-	payloadMediaType, _, err := fromStore.Payload()
+	payloadMediaType, payload, err := fromStore.Payload()
 	if err != nil {
 		t.Fatalf("%s: error getting payload %v", testname, err)
 	}
 
 	if payloadMediaType != v1.MediaTypeImageManifest {
 		t.Fatalf("%s: unexpected MediaType for manifest payload, %s", testname, payloadMediaType)
+	}
+
+	if !includeMediaTypes {
+		// Older registries accepted this image even though it fails to decode as an index.
+		raw := bytes.Replace(payload, []byte("{"), []byte(`{"manifests":123,"MANIFESTS":null,`), 1)
+		rev, err := ms.(*manifestStore).blobStore.Put(ctx, payloadMediaType, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := ms.Get(ctx, rev.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		image, ok := m.(*ocischema.DeserializedManifest)
+		if !ok {
+			t.Fatalf("expected an image after index decoding failed, got %T", m)
+		}
+		if !reflect.DeepEqual(image.Manifest, fetchedManifest.Manifest) {
+			t.Errorf("image changed after index decoding failed: got %+v, want %+v", image.Manifest, fetchedManifest.Manifest)
+		}
 	}
 
 	// and the image index
@@ -429,6 +449,56 @@ func testOCIManifestStorage(t *testing.T, testname string, includeMediaTypes boo
 
 	if payloadMediaType != v1.MediaTypeImageIndex {
 		t.Fatalf("%s: unexpected MediaType for index payload, %s", testname, payloadMediaType)
+	}
+}
+
+func TestOCIIndexStorageWithoutMediaType(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr bool
+	}{
+		{name: "empty index", content: `{"schemaVersion":2,"manifests":[]}`},
+		{name: "legacy config", content: `{"schemaVersion":2,"config":123,"CONFIG":null}`},
+		{name: "legacy layers", content: `{"schemaVersion":2,"manifests":null,"layers":123,"LAYERS":null}`},
+		{name: "invalid config", content: `{"schemaVersion":2,"config":123}`, wantErr: true},
+		{name: "invalid layers", content: `{"schemaVersion":2,"config":{},"layers":123,"LAYERS":null}`, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			repoName, _ := reference.WithName("foo/bar")
+			env := newManifestStoreTestEnv(t, repoName, "thetag")
+			ms := makeManifestService(t, env.repository).(*manifestStore)
+			// Write the original bytes directly to simulate an existing registry.
+			rev, err := ms.blobStore.Put(ctx, v1.MediaTypeImageIndex, []byte(tc.content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := ms.Get(ctx, rev.Digest)
+			if tc.wantErr {
+				if _, ok := errors.AsType[*json.UnmarshalTypeError](err); !ok {
+					t.Fatalf("expected a JSON type error, got %T, %v", m, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := m.(*ocischema.DeserializedImageIndex); !ok {
+				t.Fatalf("expected OCI index, got %T", m)
+			}
+			// GC must retain the index and sweep unreferenced blobs.
+			if _, err := env.repository.Blobs(ctx).Put(ctx, v1.MediaTypeImageLayer, []byte("orphan")); err != nil {
+				t.Fatal(err)
+			}
+			if err := MarkAndSweep(ctx, env.driver, env.registry, GCOpts{Quiet: true}); err != nil {
+				t.Fatal(err)
+			}
+			blobs := allBlobs(t, env.registry)
+			if _, ok := blobs[rev.Digest]; !ok || len(blobs) != 1 {
+				t.Errorf("expected only index %s after GC, got %v", rev.Digest, blobs)
+			}
+		})
 	}
 }
 

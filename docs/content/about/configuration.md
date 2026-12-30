@@ -1365,7 +1365,7 @@ to the numeric destination IP and port, including port 80 for plain HTTP.
 Some registries serve blobs from a separate data endpoint that also resolves to
 a private address, such as Azure Container Registry over Private Link. List the
 exact HTTPS origins of those endpoints in `trustedredirects` to let the cache
-follow redirects to them through the same transport it uses for `remoteurl`.
+follow redirects to their private addresses.
 Each redirect hop is checked separately, and every other origin keeps the
 public-address restriction. This setting doesn't change which hosts receive
 upstream credentials or how TLS certificates are verified.
@@ -1386,6 +1386,7 @@ from the environment, set
 | `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `trustedredirects` | no | HTTPS origins the cache may follow upstream redirects to even when they resolve to non-public addresses. Defaults to an empty list. |
 | `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `tls`      | no      | [TLS settings](#tls-certificates) for the upstream registry. |
 | `cachewritetimeout` | no | Maximum time to download, verify and commit a blob to the cache. Defaults to `5m`. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |
 
@@ -1418,6 +1419,33 @@ To enable pulling private repositories (e.g. `batman/robin`), specify one of the
 following authentication methods for the pull-through cache to authenticate with
 the upstream registry via the [v2 Distribution registry authentication
 scheme](https://distribution.github.io/distribution/spec/auth/token/).]
+
+### `tls` certificates
+
+Use `proxy.tls` with an HTTPS `remoteurl` to trust a private CA or present a
+client certificate. These settings apply only to the origin of `remoteurl`
+(scheme, host and port). Token services and redirects at other origins use
+the default TLS settings, even when listed in `trustedrealms` or `trustedredirects`.
+The environment override for `insecureskipverify` is
+`REGISTRY_PROXY_TLS_INSECURESKIPVERIFY`.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `certificate` | With `key` | Path to the client certificate file. |
+| `key` | With `certificate` | Path to the client private key file. |
+| `rootcas` | no | Paths to PEM files containing the CA certificates to use instead of the system roots. |
+| `insecureskipverify` | no | If set to `true`, the registry will not verify the upstream registry's certificate chain and host name. |
+
+```yaml
+proxy:
+  remoteurl: https://registry.example.com
+  tls:
+    certificate: /path/to/client.crt
+    key: /path/to/client.key
+    rootcas:
+      - /path/to/ca.crt
+    insecureskipverify: false
+```
 
 ### `username` and `password`
 

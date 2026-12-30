@@ -525,6 +525,42 @@ func (suite *ConfigSuite) TestParseEnvInlinedStruct() {
 	suite.Require().Equal(suite.expectedConfig, config)
 }
 
+// TestParseEnvSliceElement validates that environment variables can replace
+// and append slice elements by index.
+func (suite *ConfigSuite) TestParseEnvSliceElement() {
+	suite.expectedConfig.HTTP.TLS.ClientCAs = []string{"/path/to/other-ca.pem", "/path/to/new-ca.pem"}
+	suite.expectedConfig.Redis.Options.Addrs = []string{"redis-0:6379"}
+	suite.expectedConfig.Notifications.Endpoints = append(suite.expectedConfig.Notifications.Endpoints, Endpoint{
+		Name: "endpoint-2",
+		URL:  "http://example.org",
+	})
+
+	suite.T().Setenv("REGISTRY_HTTP_TLS_CLIENTCAS_0", "/path/to/other-ca.pem")
+	suite.T().Setenv("REGISTRY_HTTP_TLS_CLIENTCAS_1", "/path/to/new-ca.pem")
+	suite.T().Setenv("REGISTRY_REDIS_ADDRS_0", "redis-0:6379")
+	suite.T().Setenv("REGISTRY_NOTIFICATIONS_ENDPOINTS_1", "{name: endpoint-2, url: http://example.org}")
+
+	config, err := Parse(bytes.NewReader([]byte(configYamlV0_1)))
+	suite.Require().NoError(err)
+	suite.Require().Equal(suite.expectedConfig, config)
+}
+
+// TestParseEnvSliceElementEmptySlice validates that environment variables can
+// populate a slice that is not set in the yaml configuration.
+func (suite *ConfigSuite) TestParseEnvSliceElementEmptySlice() {
+	suite.expectedConfig.Storage = Storage{"inmemory": Parameters{}}
+	suite.expectedConfig.Log.Fields = nil
+	suite.expectedConfig.HTTP.TLS.ClientCAs = []string{"/path/to/ca.pem"}
+	suite.expectedConfig.HTTP.TLS.ClientAuth = ""
+	suite.expectedConfig.Redis = Redis{}
+
+	suite.T().Setenv("REGISTRY_HTTP_TLS_CLIENTCAS_0", "/path/to/ca.pem")
+
+	config, err := Parse(bytes.NewReader([]byte(inmemoryConfigYamlV0_1)))
+	suite.Require().NoError(err)
+	suite.Require().Equal(suite.expectedConfig, config)
+}
+
 func checkStructs(tt *testing.T, t reflect.Type, structsChecked map[string]struct{}) {
 	tt.Helper()
 
@@ -546,10 +582,9 @@ func checkStructs(tt *testing.T, t reflect.Type, structsChecked map[string]struc
 	for i := 0; i < t.NumField(); i++ {
 		sf := t.Field(i)
 
-		// Check that the yaml tag does not contain an _.
-		yamlTag := sf.Tag.Get("yaml")
-		if strings.Contains(yamlTag, "_") {
-			tt.Fatalf("yaml field name includes _ character: %s", yamlTag)
+		name, _, _ := strings.Cut(sf.Tag.Get("yaml"), ",")
+		if name != "-" && strings.ContainsAny(name, "_-") {
+			tt.Fatalf("yaml field name contains an underscore or hyphen: %s", name)
 		}
 		upper := strings.ToUpper(sf.Name)
 		if _, present := byUpperCase[upper]; present {
@@ -641,6 +676,44 @@ func TestParseNegativeHealthCheckInterval(t *testing.T) {
 				t.Fatal("expected error for negative health check interval")
 			}
 		})
+	}
+}
+
+func TestParseNegativeDrainTimeout(t *testing.T) {
+	const config = "version: 0.1\nstorage: {inmemory: {}}\nhttp: {draintimeout: -5s}\n"
+	if _, err := Parse(strings.NewReader(config)); err == nil {
+		t.Fatal("expected error for negative draintimeout")
+	}
+
+	t.Setenv("REGISTRY_HTTP_DRAINTIMEOUT", "0s")
+	if _, err := Parse(strings.NewReader(config)); err != nil {
+		t.Fatalf("zero draintimeout should be accepted: %v", err)
+	}
+}
+
+func TestParseProxyTLS(t *testing.T) {
+	const config = `version: 0.1
+storage: {inmemory: {}}
+proxy:
+  remoteurl: https://registry.example
+  tls:
+    rootcas: [ca.pem]
+    insecureskipverify: true
+`
+	cfg, err := Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Proxy.TLS.InsecureSkipVerify || !reflect.DeepEqual(cfg.Proxy.TLS.RootCAs, []string{"ca.pem"}) {
+		t.Fatalf("unexpected proxy TLS settings: %+v", cfg.Proxy.TLS)
+	}
+	t.Setenv("REGISTRY_PROXY_TLS_INSECURESKIPVERIFY", "false")
+	cfg, err = Parse(strings.NewReader(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.TLS.InsecureSkipVerify {
+		t.Fatal("environment override did not disable insecureskipverify")
 	}
 }
 

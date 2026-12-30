@@ -77,6 +77,14 @@ func TestPathMapper(t *testing.T) {
 			expected: "/docker/registry/v2/repositories/foo/bar/_uploads/asdf-asdf-asdf-adsf/data",
 		},
 		{
+			spec: uploadVerifiedPathSpec{
+				name: "foo/bar",
+				id:   "asdf-asdf-asdf-adsf",
+				copy: "qwer",
+			},
+			expected: "/docker/registry/v2/repositories/foo/bar/_uploads/asdf-asdf-asdf-adsf/verified-qwer",
+		},
+		{
 			spec: uploadStartedAtPathSpec{
 				name: "foo/bar",
 				id:   "asdf-asdf-asdf-adsf",

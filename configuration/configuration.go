@@ -726,6 +726,9 @@ type Proxy struct {
 	// If set to zero, will never expire cache
 	TTL *time.Duration `yaml:"ttl,omitempty"`
 
+	// TLS configures HTTPS connections to the upstream registry.
+	TLS ProxyTLS `yaml:"tls,omitempty"`
+
 	// CacheWriteTimeout is the maximum duration allowed for cache write operations
 	// to complete when pulling blobs from the remote registry. This timeout ensures
 	// that cache writes don't hang indefinitely if the storage backend is slow.
@@ -745,6 +748,20 @@ type ExecConfig struct {
 	// Lifetime is how long to cache credentials for each origin.
 	// Zero runs the helper on every lookup. If omitted, successful lookups never expire.
 	Lifetime *time.Duration `yaml:"lifetime,omitempty"`
+}
+
+// ProxyTLS configures server verification and optional client authentication.
+type ProxyTLS struct {
+	// Certificate and Key are the paths to the client certificate and private key.
+	Certificate string `yaml:"certificate,omitempty"`
+	Key         string `yaml:"key,omitempty"`
+
+	// RootCAs lists PEM files to use instead of the system roots.
+	RootCAs []string `yaml:"rootcas,omitempty"`
+
+	// InsecureSkipVerify controls whether a client verifies the server's
+	// certificate chain and host name.
+	InsecureSkipVerify bool `yaml:"insecureskipverify,omitempty"`
 }
 
 // Validation configures validation options for the registry.

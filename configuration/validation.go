@@ -1,6 +1,9 @@
 package configuration
 
-import "errors"
+import (
+	"errors"
+	"net/url"
+)
 
 // Validate checks the configuration without modifying it or applying defaults.
 func (c *Configuration) Validate() error {
@@ -13,7 +16,28 @@ func (c *Configuration) Validate() error {
 	if err := c.Storage.validate(); err != nil {
 		return err
 	}
+	if err := c.HTTP.validate(); err != nil {
+		return err
+	}
+	if err := c.Proxy.validate(); err != nil {
+		return err
+	}
 	return c.Auth.Validate()
+}
+
+func (p Proxy) validate() error {
+	hasCert, hasKey := p.TLS.Certificate != "", p.TLS.Key != ""
+	if hasCert != hasKey {
+		return errors.New("proxy.tls.certificate and proxy.tls.key must be provided together")
+	}
+	if !hasCert && len(p.TLS.RootCAs) == 0 && !p.TLS.InsecureSkipVerify {
+		return nil
+	}
+	remote, err := url.Parse(p.RemoteURL)
+	if err != nil || remote.Scheme != "https" || remote.Hostname() == "" {
+		return errors.New("proxy.tls requires a valid HTTPS proxy.remoteurl")
+	}
+	return nil
 }
 
 func (t Tags) validate() error {
@@ -41,6 +65,13 @@ func (h Health) validate() error {
 	}
 	if h.StorageDriver.Interval < 0 {
 		return errors.New("health storagedriver checker interval must be a non-negative duration")
+	}
+	return nil
+}
+
+func (h HTTP) validate() error {
+	if h.DrainTimeout < 0 {
+		return errors.New("http draintimeout must be a non-negative duration")
 	}
 	return nil
 }

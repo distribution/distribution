@@ -1,7 +1,9 @@
 package configuration
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -132,4 +134,48 @@ func TestParseInlinedStruct(t *testing.T) {
 	err := p.Parse([]byte(testConfig3), &config)
 	require.NoError(t, err)
 	require.Equal(t, expected, config)
+}
+
+// TestParseEnvMoreThanTenElements validates that list indexes are applied in
+// numeric order, so that a list can grow beyond ten elements.
+func TestParseEnvMoreThanTenElements(t *testing.T) {
+	expected := make([]Notif, 12)
+	for i := range expected {
+		expected[i].Name = fmt.Sprintf("endpoint-%d", i)
+		t.Setenv(fmt.Sprintf("REGISTRY_NOTIFICATIONS_%d_NAME", i), expected[i].Name)
+	}
+
+	p := NewParser("registry", []VersionedParseInfo{
+		{
+			Version: "0.1",
+			ParseAs: reflect.TypeFor[localConfiguration](),
+			ConversionFunc: func(c any) (any, error) {
+				return c, nil
+			},
+		},
+	})
+
+	config := localConfiguration{}
+	err := p.Parse([]byte(testConfig), &config)
+	require.NoError(t, err)
+	require.Equal(t, expected, config.Notifications)
+}
+
+// TestCompareEnvVarsSameIndex validates that names which resolve to the same
+// list index have a fixed order, whatever the order of the environment is.
+func TestCompareEnvVarsSameIndex(t *testing.T) {
+	t.Setenv("REGISTRY_NOTIFICATIONS_00_NAME", "bar")
+	t.Setenv("REGISTRY_NOTIFICATIONS_0_NAME", "foo")
+	t.Setenv("UNRELATED_NAME", "baz")
+
+	env := NewParser("registry", nil).env
+	for _, v := range env {
+		require.NotEqual(t, "UNRELATED_NAME", v.name)
+	}
+
+	i := slices.IndexFunc(env, func(v envVar) bool { return v.name == "REGISTRY_NOTIFICATIONS_00_NAME" })
+	j := slices.IndexFunc(env, func(v envVar) bool { return v.name == "REGISTRY_NOTIFICATIONS_0_NAME" })
+	require.Less(t, i, j)
+	require.Negative(t, compareEnvVars(env[i], env[j]))
+	require.Positive(t, compareEnvVars(env[j], env[i]))
 }

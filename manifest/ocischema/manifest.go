@@ -138,10 +138,10 @@ func (m *DeserializedManifest) Payload() (string, []byte, error) {
 }
 
 // validateManifest returns an error if the byte slice is invalid JSON or if it
-// contains fields that belong to a index
+// contains the manifests field of an index, even if its value is null.
 func validateManifest(b []byte) error {
 	var doc struct {
-		Manifests any `json:"manifests,omitempty"`
+		Manifests json.RawMessage `json:"manifests"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return err

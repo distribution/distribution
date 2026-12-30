@@ -181,12 +181,20 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 		}
 
 		// Multiple digest aliases can enumerate the same canonical link.
-		return layerEnumerator.Enumerate(ctx, func(dgst digest.Digest) error {
+		err = layerEnumerator.Enumerate(ctx, func(dgst digest.Digest) error {
 			if _, ok := markSet[dgst]; !ok {
 				deleteLayerSet[layerLinkPathSpec{name: repoName, digest: dgst}] = struct{}{}
 			}
 			return nil
 		})
+		// A repository containing only indexes may never have had a layer directory.
+		if missing, ok := err.(driver.PathNotFoundError); ok {
+			root, pathErr := pathFor(layersPathSpec{name: repoName})
+			if pathErr == nil && missing.Path == root {
+				return nil
+			}
+		}
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("failed to mark: %v", err)

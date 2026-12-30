@@ -209,15 +209,25 @@ func TestUnmarshalManifestListRejectsManifest(t *testing.T) {
 	// A document carrying the manifest-list media type but also image-manifest
 	// fields (config/layers) is ambiguous and must be rejected by the
 	// registered unmarshal path, not just by validateManifestList in isolation.
-	b := []byte(`{
-		"schemaVersion": 2,
-		"mediaType": "` + MediaTypeManifestList + `",
-		"config": {"size": 1},
-		"layers": [{"size": 2}],
-		"manifests": [{"size": 3}]
-	}`)
-
-	if _, _, err := distribution.UnmarshalManifest(MediaTypeManifestList, b); err == nil {
-		t.Fatal("ambiguous manifest/list document should not unmarshal as a manifest list")
+	for _, tc := range []struct {
+		name, fields string
+	}{
+		{name: "config and layers", fields: `"config":{"size":1},"layers":[{"size":2}]`},
+		{name: "null config", fields: `"config":null`},
+		{name: "null layers", fields: `"layers":null`},
+		{name: "case folded config", fields: `"config":{},"CONFIG":null`},
+		{name: "case folded layers", fields: `"layers":[],"LAYERS":null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := []byte(`{
+				"schemaVersion": 2,
+				"mediaType": "` + MediaTypeManifestList + `",
+				"manifests": [{"size": 3}],
+				` + tc.fields + `
+			}`)
+			if _, _, err := distribution.UnmarshalManifest(MediaTypeManifestList, b); err == nil {
+				t.Errorf("accepted manifest list with %s", tc.fields)
+			}
+		})
 	}
 }
