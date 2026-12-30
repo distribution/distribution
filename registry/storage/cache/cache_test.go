@@ -90,6 +90,48 @@ func TestCacheError(t *testing.T) {
 	}
 }
 
+func TestCacheClear(t *testing.T) {
+	ctx := t.Context()
+	dgst := digest.FromString("clear-test")
+
+	t.Run("cache miss still clears backend", func(t *testing.T) {
+		cache := newErrTestStatter(distribution.ErrBlobUnknown)
+		backend := newTestStatter()
+		st := NewCachedBlobStatter(cache, backend)
+
+		if err := st.Clear(ctx, dgst); err != nil {
+			t.Fatalf("expected nil error when cache returns ErrBlobUnknown, got: %v", err)
+		}
+		if len(backend.clears) != 1 || backend.clears[0] != dgst {
+			t.Fatalf("expected backend Clear(%s), got %v", dgst, backend.clears)
+		}
+	})
+
+	t.Run("cache error aborts before backend clear", func(t *testing.T) {
+		cacheErr := errors.New("cache unavailable")
+		cache := newErrTestStatter(cacheErr)
+		backend := newTestStatter()
+		st := NewCachedBlobStatter(cache, backend)
+
+		if err := st.Clear(ctx, dgst); !errors.Is(err, cacheErr) {
+			t.Fatalf("expected %v, got: %v", cacheErr, err)
+		}
+		if len(backend.clears) != 0 {
+			t.Fatalf("expected backend Clear not to be called on cache error, got %v", backend.clears)
+		}
+	})
+
+	t.Run("backend miss propagates ErrBlobUnknown", func(t *testing.T) {
+		cache := newTestStatter()
+		backend := newErrTestStatter(distribution.ErrBlobUnknown)
+		st := NewCachedBlobStatter(cache, backend)
+
+		if err := st.Clear(ctx, dgst); !errors.Is(err, distribution.ErrBlobUnknown) {
+			t.Fatalf("expected ErrBlobUnknown, got: %v", err)
+		}
+	})
+}
+
 func newTestStatter() *testStatter {
 	return &testStatter{
 		stats: []digest.Digest{},
@@ -105,9 +147,10 @@ func newErrTestStatter(err error) *testStatter {
 }
 
 type testStatter struct {
-	stats []digest.Digest
-	sets  map[digest.Digest][]v1.Descriptor
-	err   error
+	stats  []digest.Digest
+	sets   map[digest.Digest][]v1.Descriptor
+	clears []digest.Digest
+	err    error
 }
 
 func (s *testStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
@@ -128,5 +171,6 @@ func (s *testStatter) SetDescriptor(ctx context.Context, dgst digest.Digest, des
 }
 
 func (s *testStatter) Clear(ctx context.Context, dgst digest.Digest) error {
+	s.clears = append(s.clears, dgst)
 	return s.err
 }

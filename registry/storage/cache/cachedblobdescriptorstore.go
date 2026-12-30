@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
@@ -65,7 +66,7 @@ func (cbds *cachedBlobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1
 
 func (cbds *cachedBlobStatter) Clear(ctx context.Context, dgst digest.Digest) error {
 	err := cbds.cache.Clear(ctx, dgst)
-	if err != nil {
+	if err != nil && !errors.Is(err, distribution.ErrBlobUnknown) {
 		return err
 	}
 

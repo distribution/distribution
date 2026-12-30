@@ -1596,6 +1596,120 @@ func TestReadOnlyBlobPullSkipsRedis(t *testing.T) {
 	}
 }
 
+func TestDeleteLegacyDualLinkedBlob(t *testing.T) {
+	payload := []byte("deleted layer content\n")
+	sha256Dgst := digest.SHA256.FromBytes(payload)
+	sha512Dgst := digest.SHA512.FromBytes(payload)
+	aliasLinkPath := "/docker/registry/v2/repositories/test/alias/_layers/sha512/" + sha512Dgst.Encoded() + "/link"
+
+	for _, tc := range []struct {
+		name      string
+		useRedis  bool
+		deleteSeq []digest.Digest
+		wantCodes []int
+	}{
+		{
+			name:      "no cache delete sha512",
+			useRedis:  false,
+			deleteSeq: []digest.Digest{sha512Dgst},
+			wantCodes: []int{http.StatusAccepted},
+		},
+		{
+			name:      "no cache delete sha256",
+			useRedis:  false,
+			deleteSeq: []digest.Digest{sha256Dgst},
+			wantCodes: []int{http.StatusAccepted},
+		},
+		{
+			name:      "redis delete sha256 then sha512",
+			useRedis:  true,
+			deleteSeq: []digest.Digest{sha256Dgst, sha512Dgst},
+			wantCodes: []int{http.StatusAccepted, http.StatusNotFound},
+		},
+		{
+			name:      "redis delete sha512",
+			useRedis:  true,
+			deleteSeq: []digest.Digest{sha512Dgst},
+			wantCodes: []int{http.StatusAccepted},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			rootDir := t.TempDir()
+
+			var server *miniredis.Miniredis
+			if tc.useRedis {
+				server = miniredis.RunT(t)
+				vars := expvar.Get("registry").(*expvar.Map)
+				if previous := vars.Get("redis"); previous != nil {
+					defer vars.Set("redis", previous)
+				} else {
+					defer vars.Delete("redis")
+				}
+			}
+
+			newApp := func() *App {
+				cfg := &configuration.Configuration{
+					Storage: configuration.Storage{
+						"filesystem":  {"rootdirectory": rootDir},
+						"delete":      {"enabled": true},
+						"maintenance": {"uploadpurging": map[any]any{"enabled": false}},
+					},
+				}
+				if tc.useRedis {
+					cfg.Storage["cache"] = configuration.Parameters{"blobdescriptor": "redis"}
+					cfg.Redis.Options.Addrs = []string{server.Addr()}
+				}
+				app := NewApp(ctx, cfg)
+				t.Cleanup(func() {
+					_ = app.Shutdown()
+					if app.redis != nil {
+						_ = app.redis.Close()
+					}
+				})
+				return app
+			}
+
+			app := newApp()
+
+			// Seed legacy <=3.1.5 state: canonical sha256 blob + sha512 alias link -> sha256.
+			name, _ := reference.WithName("test/alias")
+			repo, err := app.registry.Repository(ctx, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repo.Blobs(ctx).Put(ctx, "application/octet-stream", payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := app.driver.PutContent(ctx, aliasLinkPath, []byte(sha256Dgst)); err != nil {
+				t.Fatal(err)
+			}
+
+			doReq := func(a *App, method string, dgst digest.Digest) int {
+				req := httptest.NewRequest(method, "/v2/test/alias/blobs/"+dgst.String(), nil)
+				rec := httptest.NewRecorder()
+				a.ServeHTTP(rec, req)
+				return rec.Code
+			}
+
+			for i, dgst := range tc.deleteSeq {
+				if got := doReq(app, http.MethodDelete, dgst); got != tc.wantCodes[i] {
+					t.Fatalf("DELETE %s = %d, want %d", dgst, got, tc.wantCodes[i])
+				}
+			}
+
+			// Verify both digests return 404 on the running app and after a restart.
+			for _, a := range []*App{app, newApp()} {
+				for _, dgst := range []digest.Digest{sha512Dgst, sha256Dgst} {
+					if got := doReq(a, http.MethodGet, dgst); got != http.StatusNotFound {
+						t.Fatalf("GET %s after delete = %d, want %d", dgst, got, http.StatusNotFound)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestDeleteReadOnly(t *testing.T) {
 	env := newTestEnv(t, true)
 	defer env.Shutdown()

@@ -123,3 +123,59 @@ func TestRepositoryScopedClearRevokesRepositoryMembership(t *testing.T) {
 		t.Fatal("repository descriptor survived clear after membership eviction")
 	}
 }
+
+func TestRedisBlobDescriptorCacheProviderMiniredis(t *testing.T) {
+	server := miniredis.RunT(t)
+	pool := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer pool.Close()
+
+	cachecheck.CheckBlobDescriptorCache(t, NewRedisBlobDescriptorCacheProvider(pool))
+}
+
+func TestRepositoryScopedAliasDoesNotGrantCanonicalMembership(t *testing.T) {
+	ctx := t.Context()
+	server := miniredis.RunT(t)
+
+	pool := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer pool.Close()
+
+	cache := &redisBlobDescriptorService{pool: pool}
+	repo := &repositoryScopedRedisBlobDescriptorService{repo: "foo/alias", upstream: cache}
+
+	payload := []byte("alias-membership-regression")
+	canonical := digest.SHA256.FromBytes(payload)
+	alias := digest.SHA512.FromBytes(payload)
+	desc := v1.Descriptor{
+		Digest:    canonical,
+		Size:      int64(len(payload)),
+		MediaType: "application/octet-stream",
+	}
+
+	if err := repo.SetDescriptor(ctx, alias, desc); err != nil {
+		t.Fatalf("unexpected error setting alias descriptor: %v", err)
+	}
+
+	if _, err := repo.Stat(ctx, alias); err != nil {
+		t.Fatalf("expected alias stat to succeed, got: %v", err)
+	}
+
+	if _, err := repo.Stat(ctx, canonical); err != distribution.ErrBlobUnknown {
+		t.Fatalf("expected canonical stat in repo scope to return ErrBlobUnknown, got: %v", err)
+	}
+
+	member, err := pool.SIsMember(ctx, repo.repositoryBlobSetKey(repo.repo), canonical.String()).Result()
+	if err != nil {
+		t.Fatalf("unexpected error checking repo membership: %v", err)
+	}
+	if member {
+		t.Fatal("caching alias must not add canonical digest to repository membership set")
+	}
+	if server.Exists(repo.blobDescriptorHashKey(canonical)) {
+		t.Fatal("caching alias must not create repository descriptor hash for canonical digest")
+	}
+
+	// Global descriptor cache still resolves the canonical digest (matching in-memory cache).
+	if got, err := cache.Stat(ctx, canonical); err != nil || got.Digest != canonical {
+		t.Fatalf("expected global cache to resolve canonical descriptor, got %#v, %v", got, err)
+	}
+}

@@ -12,16 +12,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/schema2"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
+	"github.com/distribution/distribution/v3/registry/storage/cache/redis"
 	"github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/distribution/distribution/v3/testutil"
 	"github.com/distribution/reference"
 	"github.com/opencontainers/go-digest"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 func TestLinkedBlobStoreEnumerator(t *testing.T) {
@@ -380,6 +383,140 @@ func TestLinkedBlobStorePutFailure(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestLinkedBlobStoreDeleteLegacyDualLinks(t *testing.T) {
+	payload := []byte("deleted layer content\n")
+	sha256Dgst := digest.SHA256.FromBytes(payload)
+	sha512Dgst := digest.SHA512.FromBytes(payload)
+
+	otherPayload := []byte("unrelated sha512 layer\n")
+	otherSHA512 := digest.SHA512.FromBytes(otherPayload)
+
+	for _, cacheKind := range []string{"none", "inmemory", "redis"} {
+		for _, tc := range []struct {
+			name             string
+			preDeleteSHA256  bool
+			deleteDigest     digest.Digest
+			secondDelete     digest.Digest
+			wantSecondDelete error
+		}{
+			{
+				name:         "delete sha512",
+				deleteDigest: sha512Dgst,
+			},
+			{
+				name:         "delete sha256",
+				deleteDigest: sha256Dgst,
+			},
+			{
+				name:             "delete sha256 then sha512",
+				deleteDigest:     sha256Dgst,
+				secondDelete:     sha512Dgst,
+				wantSecondDelete: distribution.ErrBlobUnknown,
+			},
+			{
+				name:            "delete sha512 when sha256 link already removed",
+				preDeleteSHA256: true,
+				deleteDigest:    sha512Dgst,
+			},
+		} {
+			t.Run(cacheKind+"/"+tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				drvr := inmemory.New()
+
+				var redisServer *miniredis.Miniredis
+				newReg := func() distribution.Namespace {
+					opts := []RegistryOption{EnableDelete}
+					switch cacheKind {
+					case "inmemory":
+						opts = append(opts, BlobDescriptorCacheProvider(memory.NewInMemoryBlobDescriptorCacheProvider(memory.UnlimitedSize)))
+					case "redis":
+						if redisServer == nil {
+							redisServer = miniredis.RunT(t)
+						}
+						pool := goredis.NewClient(&goredis.Options{Addr: redisServer.Addr()})
+						t.Cleanup(func() { _ = pool.Close() })
+						opts = append(opts, BlobDescriptorCacheProvider(redis.NewRedisBlobDescriptorCacheProvider(pool)))
+					}
+					return createRegistry(t, drvr, opts...)
+				}
+
+				repo := makeRepository(t, newReg(), "test/alias")
+				blobs := repo.Blobs(ctx)
+
+				// Seed legacy <=3.1.5 dual links: sha256 canonical link + sha512 alias link pointing to sha256.
+				desc, err := blobs.Put(ctx, "application/octet-stream", payload)
+				if err != nil {
+					t.Fatalf("Put canonical blob: %v", err)
+				}
+				if desc.Digest != sha256Dgst {
+					t.Fatalf("unexpected canonical digest: %s", desc.Digest)
+				}
+				lbs := blobs.(*linkedBlobStore)
+				if err := lbs.linkBlob(ctx, desc, sha512Dgst); err != nil {
+					t.Fatalf("linkBlob alias: %v", err)
+				}
+
+				// Seed an unrelated native sha512 blob to ensure it is untouched.
+				otherDesc, err := blobs.Put(WithPutDigestAlgorithm(ctx, digest.SHA512), "application/octet-stream", otherPayload)
+				if err != nil {
+					t.Fatalf("Put unrelated sha512 blob: %v", err)
+				}
+				if otherDesc.Digest != otherSHA512 {
+					t.Fatalf("unexpected unrelated digest: %s", otherDesc.Digest)
+				}
+
+				if tc.preDeleteSHA256 {
+					// Simulate storage where the sha256 link was already removed on an older release.
+					linkPath, err := blobLinkPath("test/alias", sha256Dgst)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := drvr.Delete(ctx, linkPath); err != nil {
+						t.Fatalf("pre-delete sha256 link: %v", err)
+					}
+				}
+
+				if err := blobs.Delete(ctx, tc.deleteDigest); err != nil {
+					t.Fatalf("Delete(%s) failed: %v", tc.deleteDigest, err)
+				}
+
+				if tc.secondDelete != "" {
+					err := blobs.Delete(ctx, tc.secondDelete)
+					if !errors.Is(err, tc.wantSecondDelete) {
+						t.Fatalf("second Delete(%s) = %v, want %v", tc.secondDelete, err, tc.wantSecondDelete)
+					}
+				}
+
+				// Both digests must be unreadable on the same instance and after restart.
+				for _, checkBlobs := range []distribution.BlobStore{blobs, makeRepository(t, newReg(), "test/alias").Blobs(ctx)} {
+					for _, dgst := range []digest.Digest{sha512Dgst, sha256Dgst} {
+						if _, err := checkBlobs.Stat(ctx, dgst); !errors.Is(err, distribution.ErrBlobUnknown) {
+							t.Errorf("Stat(%s) after delete = %v, want ErrBlobUnknown", dgst, err)
+						}
+						if _, err := checkBlobs.Get(ctx, dgst); !errors.Is(err, distribution.ErrBlobUnknown) {
+							t.Errorf("Get(%s) after delete = %v, want ErrBlobUnknown", dgst, err)
+						}
+					}
+					if _, err := checkBlobs.Stat(ctx, otherSHA512); err != nil {
+						t.Errorf("unrelated sha512 blob Stat = %v, want nil", err)
+					}
+				}
+
+				// Both link files must be gone from backend storage.
+				for _, dgst := range []digest.Digest{sha512Dgst, sha256Dgst} {
+					linkPath, err := blobLinkPath("test/alias", dgst)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := drvr.Stat(ctx, linkPath); err == nil {
+						t.Errorf("link file %s still exists after delete", linkPath)
+					}
+				}
+			})
 		}
 	}
 }
