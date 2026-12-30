@@ -127,6 +127,14 @@ func TestWalkFallback(t *testing.T) {
 			},
 		},
 		{
+			name: "stop after hint",
+			fn: func(FileInfo) error {
+				return ErrFilledBuffer
+			},
+			options:  []func(*WalkOptions){WithStartAfterHint("/folder3/subfolder1/subfolder1/file1")},
+			expected: []string{"/folder3/subfolder2"},
+		},
+		{
 			name: "skip directory",
 			fn: func(fileInfo FileInfo) error {
 				if fileInfo.Path() == "/folder1" {
