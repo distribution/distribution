@@ -60,13 +60,62 @@ fetches and caches the latest content.
 
 ### What about my disk?
 
-In environments with high churn rates, stale data can build up in the cache.
-When running as a pull through cache the Registry periodically removes old
-content to save disk space. Subsequent requests for removed content causes a
-remote fetch and local re-caching.
-
 To ensure best performance and guarantee correctness the Registry cache should
 be configured to use the `filesystem` driver for storage.
+
+When you enable `storage.delete.enabled`, the mirror checks for expired
+layers and manifest revisions every five seconds. Each repository gets
+its own timer, starting when the mirror caches the content. The default
+lifetime is seven days. You can change it with `proxy.ttl` or set it to
+`0` to turn expiry off. Pulling cached content doesn't reset the timer.
+
+For example, suppose two repositories share a layer. The mirror caches the
+layer for the first repository on Monday and the second on Wednesday.
+With the default lifetime, the first repository's link expires the following
+Monday. The second can still serve the layer until Wednesday, even if the
+upstream registry is offline. Once the last known link expires and local
+transfers finish, the mirror can delete the shared data.
+
+Turning off expiry or storage deletion clears the mirror's saved deadlines
+and pending deletions. When you turn expiry back on, the mirror gives each
+untracked link a full lifetime on its first pull if the data is still there.
+
+During [read-only maintenance](../about/configuration.md#readonly), the
+mirror serves only cached content. It leaves the schedule untouched and
+doesn't fetch missing content from upstream.
+
+#### What happens after a restart?
+
+The mirror loads its saved deadlines without listing repositories. On
+upgrade, it imports `/scheduler-state.json` and checks older links that
+use a digest algorithm other than SHA-256. It saves subsequent changes to
+`/scheduler-state-v2.json`.
+
+An unexpected stop can leave recently cached content out of the schedule.
+On the first pull, the mirror checks the link and the data in storage.
+If both are present, the mirror gives an unrecorded link a full lifetime.
+If another repository's timer expired first, the shared data may already
+be gone. The mirror then needs to reach the upstream registry to refill it.
+
+The mirror also looks for data left behind by interrupted writes. Every five
+minutes it checks one of 256 groups of blobs for each digest algorithm.
+It can remove an untracked file once its modification time is at least
+`proxy.ttl` in the past. Checking all groups takes about 21 hours and
+20 minutes if uninterrupted. This separate check runs alongside ordinary
+expiry. Small repository links can remain after the data is removed.
+
+#### What if a client downloads directly from storage?
+
+After redirecting a client, the mirror keeps the data for 20 minutes, or
+longer if CloudFront uses a longer URL lifetime. On restart, it allows
+another such interval for previously issued URLs, even if you disabled
+redirects in the meantime. When there is no saved schedule, the mirror uses
+the current storage driver's URL lifetime. If you're shortening that
+lifetime at the same time, let old URLs expire before enabling expiry.
+Static or custom URLs can outlive this interval.
+To keep data available for the entire transfer, set
+`storage.redirect.disable: true` to stream through the mirror. Filesystem
+storage already streams through the mirror.
 
 ## Run a Registry as a pull-through cache
 
@@ -75,11 +124,14 @@ Registry image.
 At least, you need to specify `proxy.remoteurl` within `/etc/distribution/config.yml`
 as described in the following subsection.
 
-Multiple registry caches can be deployed over the same back-end, but each 
-instance in a registry cache cluster is stateless, so it maintains its own 
-cache.
+Use **one writer per storage directory or bucket prefix** when automatic
+expiry is enabled. Each mirror knows only about its own writes. It could
+delete data another writer still needs. Give each mirror its own storage
+prefix and descriptor cache, and keep writable registries separate.
 
-Note that concurrent inflight pulls will make multiple requests.
+If multiple mirrors share storage, set `proxy.ttl: 0` on every instance.
+Concurrent pulls on different mirrors can still make multiple upstream
+requests.
 
 > **Note**
 >

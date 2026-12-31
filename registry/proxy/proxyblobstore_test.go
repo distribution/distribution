@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/distribution/distribution/v3"
-	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver/filesystem"
@@ -119,6 +118,7 @@ type testEnv struct {
 	numUnique int
 	inRemote  []v1.Descriptor
 	store     proxyBlobStore
+	vacuum    storage.Vacuum
 	ctx       context.Context
 }
 
@@ -193,23 +193,21 @@ func makeTestEnv(t *testing.T, name string) *testEnv {
 		blobs: localRepo.Blobs(ctx),
 	}
 
-	s := scheduler.New(ctx, inmemory.New(), "/scheduler-state.json")
-
 	proxyBlobStore := proxyBlobStore{
 		repositoryName:    nameRef,
 		downloads:         &sync.Map{},
 		cacheWriteTimeout: 5 * time.Minute,
 		remoteStore:       truthBlobs,
 		localStore:        localBlobs,
-		scheduler:         s,
+		localStatter:      localRegistry.BlobStatter(),
 		authChallenger:    &mockChallenger{},
 	}
 
-	te := &testEnv{
-		store: proxyBlobStore,
-		ctx:   ctx,
+	return &testEnv{
+		store:  proxyBlobStore,
+		vacuum: storage.NewVacuum(ctx, localDriver),
+		ctx:    ctx,
 	}
-	return te
 }
 
 func makeBlob(size int) []byte {
@@ -347,18 +345,6 @@ func TestProxyStoreGetSha512(t *testing.T) {
 	}
 	if (*remoteStats)["get"] != 1 {
 		t.Errorf("expected 1 remote get, got %d", (*remoteStats)["get"])
-	}
-}
-
-func TestProxyStoreGetWithoutScheduler(t *testing.T) {
-	te := makeTestEnv(t, "foo/bar")
-	te.store.scheduler = nil
-
-	populate(t, te, 1, 10, 1)
-
-	_, err := te.store.Get(te.ctx, te.inRemote[0].Digest)
-	if err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -549,10 +535,12 @@ func TestProxyStoreBlobHeaders(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		content string
+		stale   bool
 		openErr error
 		wantErr error
 	}{
 		{name: "open fails", content: "blob", openErr: openErr, wantErr: openErr},
+		{name: "refill fails", content: "blob", stale: true, openErr: openErr, wantErr: openErr},
 		{name: "first read fails", content: "blob", wantErr: io.EOF},
 		{name: "empty blob"},
 	} {
@@ -563,26 +551,44 @@ func TestProxyStoreBlobHeaders(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			te.store.remoteStore = &streamBlobStore{BlobStore: remote, reader: http.NoBody, openErr: tc.openErr}
-
-			w := httptest.NewRecorder()
-			w.Header().Set("ETag", `"original"`)
-			before := w.Header().Clone()
-			err = te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), desc.Digest)
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("ServeBlob error = %v, want %v", err, tc.wantErr)
-			}
-			if tc.wantErr != nil {
-				if !reflect.DeepEqual(w.Header(), before) {
-					t.Errorf("failed transfer changed headers from %v to %v", before, w.Header())
+			if tc.stale {
+				if _, err := te.store.localStore.Put(te.ctx, desc.MediaType, []byte(tc.content)); err != nil {
+					t.Fatal(err)
 				}
-				return
+				if err := te.vacuum.RemoveBlob(desc.Digest.String()); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if (*te.LocalStats())["open"] != 0 {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			if tc.wantErr != nil {
+				te.store.remoteStore = &streamBlobStore{BlobStore: remote, reader: http.NoBody, openErr: tc.openErr}
+				w := httptest.NewRecorder()
+				w.Header().Set("ETag", `"original"`)
+				before := w.Header().Clone()
+				if err := te.store.ServeBlob(te.ctx, w, r, desc.Digest); !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ServeBlob error = %v, want %v", err, tc.wantErr)
+				}
+				if w.Body.Len() != 0 || !reflect.DeepEqual(w.Header(), before) {
+					t.Fatalf("failed transfer changed response: headers=%v, body=%q", w.Header(), w.Body)
+				}
+				te.store.remoteStore = remote
+			}
+
+			w := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
+			if err := te.store.ServeBlob(te.ctx, w, r, desc.Digest); err != nil {
+				t.Fatal(err)
+			}
+			if w.used {
+				t.Error("cold ServeBlob used ReadFrom before verifying the first byte")
+			}
+			if w.Body.String() != tc.content {
+				t.Errorf("body = %q, want %q", w.Body, tc.content)
+			}
+			if tc.content == "" && (*te.LocalStats())["open"] != 0 {
 				t.Fatal("reopened an empty blob")
 			}
-			if w.Header().Get("Content-Length") != "0" || w.Header().Get("Docker-Content-Digest") != desc.Digest.String() {
-				t.Errorf("unexpected empty blob headers: %v", w.Header())
+			if w.Header().Get("Content-Length") != strconv.Itoa(len(tc.content)) || w.Header().Get("Docker-Content-Digest") != desc.Digest.String() {
+				t.Errorf("unexpected blob headers: %v", w.Header())
 			}
 		})
 	}
@@ -604,13 +610,60 @@ func TestProxyStoreColdHead(t *testing.T) {
 	}
 }
 
+type pausedBlobStatter struct {
+	distribution.BlobStatter
+	resume <-chan struct{}
+}
+
+func (s pausedBlobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.Descriptor, error) {
+	<-s.resume
+	if err := ctx.Err(); err != nil {
+		return v1.Descriptor{}, err
+	}
+	return s.BlobStatter.Stat(ctx, dgst)
+}
+
+func TestProxyStoreCancelDuringRecheck(t *testing.T) {
+	te := makeTestEnv(t, "foo/bar")
+	desc, err := te.store.localStore.Put(te.ctx, "", []byte("cached"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := reference.WithDigest(te.store.repositoryName, desc.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		resume := make(chan struct{})
+		te.store.localStatter = pausedBlobStatter{te.store.localStatter, resume}
+		check := func(ctx context.Context) {
+			got, hit, err := te.store.ensureCached(ctx, ref, nil)
+			if err != nil || !hit || got.Digest != desc.Digest {
+				t.Errorf("expected cached %s, got %s, hit=%t, err=%v", desc.Digest, got.Digest, hit, err)
+			}
+		}
+
+		// Disconnect the first client after the second joins the local recheck.
+		ctx, cancel := context.WithCancel(t.Context())
+		go check(ctx)
+		synctest.Wait()
+		go check(t.Context())
+		synctest.Wait()
+		cancel()
+		close(resume)
+		synctest.Wait()
+	})
+}
+
 func TestProxyStoreWaitForVerification(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		cancelRequest int // 1 or 2, zero leaves both connected
 		mismatch      bool
+		withExpiry    bool
 	}{
 		{name: "verified"},
+		{name: "verified with expiry", withExpiry: true},
 		{name: "initiator disconnected", cancelRequest: 1},
 		{name: "waiter disconnected", cancelRequest: 2},
 		{name: "verification failed", mismatch: true},
@@ -624,10 +677,15 @@ func TestProxyStoreWaitForVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			synctest.Test(t, func(t *testing.T) {
+				store := &te.store
+				if tc.withExpiry {
+					m := newExpiryMirror(t, inmemory.New(), nil)
+					store = m.repo("foo/bar").Blobs(t.Context()).(*proxyBlobStore)
+				}
 				reader, writer := io.Pipe()
 				defer writer.Close()
 				stream := &streamBlobStore{BlobStore: remote, reader: reader}
-				te.store.remoteStore = stream
+				store.remoteStore = stream
 				ctxs := [2]context.Context{te.ctx, te.ctx}
 				var cancel context.CancelFunc
 				if tc.cancelRequest != 0 {
@@ -638,7 +696,7 @@ func TestProxyStoreWaitForVerification(t *testing.T) {
 				var errs [2]error
 				serve := func(i int) {
 					ctx := ctxs[i]
-					errs[i] = te.store.ServeBlob(ctx, responses[i], httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), desc.Digest)
+					errs[i] = store.ServeBlob(ctx, responses[i], httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), desc.Digest)
 				}
 				before := proxyMetrics.blobMetrics
 				go serve(0)
@@ -693,6 +751,13 @@ func TestProxyStoreWaitForVerification(t *testing.T) {
 					}
 					if w.Body.Len() != 0 || len(w.Header()) != 0 {
 						t.Fatal("failed request sent a blob response")
+					}
+				}
+				if tc.withExpiry {
+					// Both requests must release the shared download before expiry.
+					advance(10 * time.Second)
+					if _, err := store.localStore.Stat(t.Context(), desc.Digest); !errors.Is(err, distribution.ErrBlobUnknown) {
+						t.Fatalf("expected shared download to expire, got %v", err)
 					}
 				}
 			})
@@ -937,26 +1002,13 @@ func testProxyStoreServe(t *testing.T, te *testEnv, numClients int) {
 	}
 }
 
-// readerFromRecorder fails the test if a copy selects ReadFrom.
+// readerFromRecorder records whether ServeBlob used the streaming fast path.
 type readerFromRecorder struct {
 	*httptest.ResponseRecorder
-	t *testing.T
+	used bool
 }
 
-func (w readerFromRecorder) ReadFrom(r io.Reader) (int64, error) {
-	w.t.Error("ServeBlob used ReadFrom; wrappers such as promhttp send 200 before the first byte")
+func (w *readerFromRecorder) ReadFrom(r io.Reader) (int64, error) {
+	w.used = true
 	return io.Copy(w.ResponseRecorder, r)
-}
-
-func TestProxyStoreServeUsesWrite(t *testing.T) {
-	te := makeTestEnv(t, "foo/bar")
-	populate(t, te, 1, 10, 1)
-	dgst := te.inRemote[0].Digest
-	w := readerFromRecorder{httptest.NewRecorder(), t}
-	if err := te.store.ServeBlob(te.ctx, w, httptest.NewRequest(http.MethodGet, "/", nil), dgst); err != nil {
-		t.Fatal(err)
-	}
-	if w.Body.Len() != 10 {
-		t.Errorf("body length = %d, want 10", w.Body.Len())
-	}
 }

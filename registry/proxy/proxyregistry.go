@@ -2,7 +2,7 @@ package proxy
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,8 +29,7 @@ var repositoryTTL = 24 * 7 * time.Hour
 type proxyingRegistry struct {
 	downloads         sync.Map               // repository and digest -> *blobDownload
 	embedded          distribution.Namespace // provides local registry functionality
-	scheduler         *scheduler.TTLExpirationScheduler
-	ttl               *time.Duration
+	scheduler         *scheduler.Cache
 	cacheWriteTimeout time.Duration
 	rangePassthrough  bool
 	remoteURL         url.URL
@@ -39,8 +38,23 @@ type proxyingRegistry struct {
 	basicAuth         auth.CredentialStore
 }
 
-// NewRegistryPullThroughCache creates a registry acting as a pull through cache
-func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy) (distribution.Namespace, error) {
+type options struct {
+	cache    storage.Cache
+	upstream *upstreamTransport
+}
+
+// Option configures a pull-through cache.
+type Option func(*options)
+
+// WithCache supplies the storage captured before registry middleware
+// wrapped the namespace. Client requests still use the wrapped namespace.
+func WithCache(store storage.Cache) Option {
+	return func(o *options) { o.cache = store }
+}
+
+// NewRegistryPullThroughCache creates a pull-through cache. If middleware
+// wraps the registry, supply its underlying storage with WithCache for expiry.
+func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy, opts ...Option) (distribution.Namespace, error) {
 	origins, err := challenge.TrustedRealmOrigins(config.RemoteURL, config.TrustedRealms)
 	if err != nil {
 		return nil, err
@@ -54,15 +68,31 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
-	upstream, err := newProxyTransport(config.TLS, remoteURL, redirectOrigins)
+	o := options{cache: storage.CacheFor(registry)}
+	o.upstream, err = newProxyTransport(config.TLS, remoteURL, redirectOrigins)
 	if err != nil {
 		return nil, err
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	ttl := repositoryTTL
+	if config.TTL != nil {
+		ttl = *config.TTL
+	}
+	if ttl > 0 && o.cache == (storage.Cache{}) {
+		return nil, errors.New("proxy expiry requires local storage: use proxy.WithCache when wrapping the registry")
+	}
+	if ttl > 0 && !o.cache.DeleteEnabled() {
+		dcontext.GetLogger(ctx).Warn("proxy expiry disabled because storage deletion is disabled")
 	}
 
 	challenger := &remoteAuthChallenger{
 		remoteURL:      *remoteURL,
 		trustedOrigins: origins,
-		transport:      &upstream.registryTransport,
+		transport:      &o.upstream.registryTransport,
 		cm:             challenge.NewSimpleManager(),
 	}
 	var basicAuth auth.CredentialStore
@@ -76,18 +106,9 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
-	v := storage.NewVacuum(ctx, driver)
-
-	var s *scheduler.TTLExpirationScheduler
-	var ttl *time.Duration
-	if config.TTL == nil {
-		// Default TTL is 7 days
-		ttl = &repositoryTTL
-	} else if *config.TTL > 0 {
-		ttl = config.TTL
-	} else {
-		// TTL is disabled, never expire
-		ttl = nil
+	s, err := scheduler.NewCache(ctx, driver, o.cache, ttl)
+	if err != nil {
+		return nil, err
 	}
 
 	// Set default cache write timeout if not specified
@@ -96,73 +117,13 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		cacheWriteTimeout = *config.CacheWriteTimeout
 	}
 
-	if ttl != nil {
-		s = scheduler.New(ctx, driver, "/scheduler-state.json")
-		s.OnBlobExpire(func(ref reference.Reference) error {
-			var r reference.Canonical
-			var ok bool
-			if r, ok = ref.(reference.Canonical); !ok {
-				return fmt.Errorf("unexpected reference type : %T", ref)
-			}
-
-			repo, err := registry.Repository(ctx, r)
-			if err != nil {
-				return err
-			}
-
-			blobs := repo.Blobs(ctx)
-
-			// Clear the repository reference and descriptor caches
-			err = blobs.Delete(ctx, r.Digest())
-			if err != nil {
-				return err
-			}
-
-			err = v.RemoveBlob(r.Digest().String())
-			if err != nil {
-				return err
-			}
-
-			return nil
-		})
-
-		s.OnManifestExpire(func(ref reference.Reference) error {
-			var r reference.Canonical
-			var ok bool
-			if r, ok = ref.(reference.Canonical); !ok {
-				return fmt.Errorf("unexpected reference type : %T", ref)
-			}
-
-			repo, err := registry.Repository(ctx, r)
-			if err != nil {
-				return err
-			}
-
-			manifests, err := repo.Manifests(ctx)
-			if err != nil {
-				return err
-			}
-			err = manifests.Delete(ctx, r.Digest())
-			if err != nil {
-				return err
-			}
-			return nil
-		})
-
-		err = s.Start()
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return &proxyingRegistry{
 		embedded:          registry,
 		scheduler:         s,
-		ttl:               ttl,
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
-		upstream:          upstream,
+		upstream:          o.upstream,
 		authChallenger:    challenger,
 		basicAuth:         basicAuth,
 	}, nil
@@ -219,9 +180,9 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 		blobStore: &proxyBlobStore{
 			downloads:         &pr.downloads,
 			localStore:        localRepo.Blobs(ctx),
+			localStatter:      pr.embedded.BlobStatter(),
 			remoteStore:       remoteRepo.Blobs(ctx),
 			scheduler:         pr.scheduler,
-			ttl:               pr.ttl,
 			cacheWriteTimeout: pr.cacheWriteTimeout,
 			rangePassthrough:  pr.rangePassthrough,
 			repositoryName:    name,
@@ -231,9 +192,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			repositoryName:  name,
 			localManifests:  localManifests, // Options?
 			remoteManifests: remoteManifests,
-			ctx:             ctx,
 			scheduler:       pr.scheduler,
-			ttl:             pr.ttl,
 			authChallenger:  pr.authChallenger,
 		},
 		name: name,
@@ -261,9 +220,6 @@ type Closer interface {
 func (pr *proxyingRegistry) Close() error {
 	if pr.upstream != nil {
 		pr.upstream.CloseIdleConnections()
-	}
-	if pr.scheduler == nil {
-		return nil
 	}
 	return pr.scheduler.Stop()
 }

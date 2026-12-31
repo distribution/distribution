@@ -10,7 +10,6 @@ import (
 	"github.com/distribution/distribution/v3/internal/client/auth"
 	"github.com/distribution/distribution/v3/internal/client/auth/challenge"
 	"github.com/distribution/distribution/v3/manifest/schema2"
-	"github.com/distribution/distribution/v3/registry/proxy/scheduler"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
@@ -132,15 +131,12 @@ func newManifestStoreTestEnv(t *testing.T, name, tag string) *manifestStoreTestE
 		stats:     make(map[string]int),
 	}
 
-	s := scheduler.New(ctx, inmemory.New(), "/scheduler-state.json")
 	return &manifestStoreTestEnv{
 		manifestDigest: manifestDigest,
 		manifestSize:   manifestSize,
 		manifests: proxyManifestStore{
-			ctx:             ctx,
 			localManifests:  localManifests,
 			remoteManifests: truthManifests,
-			scheduler:       s,
 			repositoryName:  nameRef,
 			authChallenger:  &mockChallenger{},
 		},
@@ -315,27 +311,6 @@ func TestProxyManifestsSHA512(t *testing.T) {
 	// what the TTL expiry callback does
 	if err := local.Delete(ctx, sha512Digest); err != nil {
 		t.Errorf("unexpected error deleting manifest by %s: %v", sha512Digest, err)
-	}
-}
-
-func TestProxyManifestsWithoutScheduler(t *testing.T) {
-	name := "foo/bar"
-	env := newManifestStoreTestEnv(t, name, "latest")
-	env.manifests.scheduler = nil
-
-	ctx := context.Background()
-	exists, err := env.manifests.Exists(ctx, env.manifestDigest)
-	if err != nil {
-		t.Fatal("Error checking existence")
-	}
-	if !exists {
-		t.Errorf("Unexpected non-existent manifest")
-	}
-
-	// Get - should succeed without scheduler
-	_, err = env.manifests.Get(ctx, env.manifestDigest)
-	if err != nil {
-		t.Fatal(err)
 	}
 }
 

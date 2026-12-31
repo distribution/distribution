@@ -1385,7 +1385,7 @@ from the environment, set
 | `remoteurl`| yes     | The URL of the upstream registry.                     |
 | `trustedrealms` | no | Additional HTTPS origins trusted to issue Bearer tokens for this upstream. Defaults to an empty list. |
 | `trustedredirects` | no | HTTPS origins the cache may follow upstream redirects to even when they resolve to non-public addresses. Defaults to an empty list. |
-| `ttl`      | no      | Expire proxy cache configured in "storage" after this time. Cache 168h(7 days) by default, set to 0 to disable cache expiration, The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
+| `ttl`      | no      | Set the lifetime of each cached layer and manifest revision in a repository (default `168h`, seven days). Cache hits do not extend it. Use `0` to disable expiry. [Automatic expiry](../recipes/mirror.md#what-about-my-disk) requires `storage.delete.enabled: true` and [one writer per storage directory or bucket prefix](../recipes/mirror.md#run-a-registry-as-a-pull-through-cache). The suffix is one of `ns`, `us`, `ms`, `s`, `m`, or `h`. If you specify a value but omit the suffix, the value is interpreted as a number of nanoseconds. |
 | `tls`      | no      | [TLS settings](#tls-certificates) for the upstream registry. |
 | `cachewritetimeout` | no | Maximum time to download, verify and commit a blob to the cache. Defaults to `5m`. |
 | `rangepassthrough` | no | Forward cache-miss blob GET requests with a non-empty Range header to the upstream without caching the response. Defaults to `false`. |

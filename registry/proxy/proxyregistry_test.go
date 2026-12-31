@@ -7,9 +7,23 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
+	"github.com/distribution/distribution/v3/registry/storage"
+	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/stretchr/testify/require"
 )
+
+func TestProxyExpiryRequiresLocalStorage(t *testing.T) {
+	ctx := t.Context()
+	d := inmemory.New()
+	local, err := storage.NewRegistry(ctx, d, storage.EnableDelete)
+	require.NoError(t, err)
+	wrapped := struct{ distribution.Namespace }{local}
+	cfg := configuration.Proxy{RemoteURL: "https://upstream.example.org"}
+	_, err = NewRegistryPullThroughCache(ctx, wrapped, d, cfg, nil)
+	require.ErrorContains(t, err, "proxy.WithCache")
+}
 
 func TestProxyingRegistryCloseWithoutScheduler(t *testing.T) {
 	pr := &proxyingRegistry{
