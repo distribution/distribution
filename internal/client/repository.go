@@ -858,7 +858,7 @@ func (bs *blobs) serveBlobRange(ctx context.Context, w http.ResponseWriter, r *h
 	// Byte offsets refer to the encoded representation. Prevent the transport
 	// from requesting gzip and transparently decoding the origin response.
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := bs.client.Do(req)
+	resp, err := transport.DoBlobRequest(bs.client, req)
 	if err != nil {
 		return err
 	}
@@ -1096,7 +1096,7 @@ func (bs *blobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.Descrip
 	if err != nil {
 		return v1.Descriptor{}, err
 	}
-	resp, err := bs.client.Do(req)
+	resp, err := transport.DoBlobRequest(bs.client, req)
 	if err != nil {
 		return v1.Descriptor{}, err
 	}

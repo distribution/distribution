@@ -3572,6 +3572,7 @@ func TestRegistryAsCacheMutationAPIs(t *testing.T) {
 func TestProxyBlobRedirects(t *testing.T) {
 	const blob = "registry blob"
 	const canary = "unexpected destination content"
+	const token = "test-redirect-token"
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("off-origin server received %s %s", r.Method, r.URL.Path)
 		io.WriteString(w, canary)
@@ -3579,10 +3580,11 @@ func TestProxyBlobRedirects(t *testing.T) {
 	defer other.Close()
 
 	blobPath := "/v2/test/blobs/" + digest.FromString(blob).String()
-	for _, tc := range []struct{ name, blockedMethod string }{
-		{"same origin", ""},
-		{"off-origin stat", http.MethodHead},
-		{"off-origin stream", http.MethodGet},
+	for _, tc := range []struct{ name, blockedMethod, byteRange string }{
+		{"same origin", "", ""},
+		{"off-origin stat", http.MethodHead, ""},
+		{"off-origin stream", http.MethodGet, ""},
+		{"off-origin range", http.MethodGet, "bytes=0-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
@@ -3592,9 +3594,12 @@ func TestProxyBlobRedirects(t *testing.T) {
 				if r.Method == tc.blockedMethod {
 					target = other.URL
 				}
-				http.Redirect(w, r, target, http.StatusTemporaryRedirect)
+				http.Redirect(w, r, target+"?token="+token, http.StatusTemporaryRedirect)
 			})
 			mux.HandleFunc("/data", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("token") != token {
+					t.Error("redirect lost its query parameter")
+				}
 				http.ServeContent(w, r, "layer", time.Time{}, strings.NewReader(blob))
 			})
 			origin := httptest.NewServer(mux)
@@ -3607,12 +3612,20 @@ func TestProxyBlobRedirects(t *testing.T) {
 				},
 				Proxy: configuration.Proxy{RemoteURL: origin.URL, TTL: new(time.Duration)},
 			}
+			config.Proxy.RangePassthrough = tc.byteRange != ""
 			config.HTTP.Headers = headerConfig
 			env := newTestEnvWithConfig(t, config)
 			defer env.app.Shutdown()
 			defer env.Shutdown()
 
-			resp, err := env.server.Client().Get(env.server.URL + blobPath)
+			req, err := http.NewRequest(http.MethodGet, env.server.URL+blobPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.byteRange != "" {
+				req.Header.Set("Range", tc.byteRange)
+			}
+			resp, err := env.server.Client().Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3622,6 +3635,9 @@ func TestProxyBlobRedirects(t *testing.T) {
 				_, body, _ := checkBodyHasErrorCodes(t, tc.name, resp, errcode.ErrorCodeUnknown)
 				if bytes.Contains(body, []byte(canary)) {
 					t.Errorf("error response contains off-origin blob data: %s", body)
+				}
+				if bytes.Contains(body, []byte(token)) {
+					t.Error("error response contains redirect token")
 				}
 				return
 			}

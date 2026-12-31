@@ -3,8 +3,20 @@ package transport
 import (
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 )
+
+// DoBlobRequest sends req and strips the query from error URLs because blob
+// redirects can include credentials in a signed URL.
+func DoBlobRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	if e, ok := err.(*url.Error); ok {
+		e.URL, _, _ = strings.Cut(e.URL, "?")
+	}
+	return resp, err
+}
 
 func identityTransportWrapper(rt http.RoundTripper) http.RoundTripper {
 	return rt

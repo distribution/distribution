@@ -188,7 +188,7 @@ func (hrs *HTTPReadSeeker) reader() (_ io.Reader, retErr error) {
 	}
 
 	req.Header.Add("Accept-Encoding", "zstd, gzip, deflate")
-	resp, err := hrs.client.Do(req)
+	resp, err := DoBlobRequest(hrs.client, req)
 	if err != nil {
 		return nil, err
 	}
