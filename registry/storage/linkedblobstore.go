@@ -443,11 +443,6 @@ func (lbs *linkedBlobStatter) Stat(ctx context.Context, dgst digest.Digest) (v1.
 		}
 	}
 
-	if target != dgst {
-		// Track when we are doing cross-digest domain lookups. ie, sha512 to sha256.
-		dcontext.GetLogger(ctx).Warnf("looking up blob with canonical target: %v -> %v", dgst, target)
-	}
-
 	// TODO(stevvooe): Look up repository local mediatype and replace that on
 	// the returned descriptor.
 

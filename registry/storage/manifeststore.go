@@ -73,8 +73,6 @@ type manifestStore struct {
 var _ distribution.ManifestService = &manifestStore{}
 
 func (ms *manifestStore) Exists(ctx context.Context, dgst digest.Digest) (bool, error) {
-	dcontext.GetLogger(ctx).Debug("(*manifestStore).Exists")
-
 	_, err := ms.blobStore.Stat(ctx, dgst)
 	if err != nil {
 		if err == distribution.ErrBlobUnknown {

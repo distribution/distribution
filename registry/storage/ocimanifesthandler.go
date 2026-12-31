@@ -152,15 +152,9 @@ func (ms *ocischemaManifestHandler) verifyManifest(ctx context.Context, mnfst oc
 				}
 
 			case v1.MediaTypeImageManifest:
-				var exists bool
-				exists, err = manifestService.Exists(gCtx, descriptor.Digest)
-				if err != nil || !exists {
-					err = distribution.ErrBlobUnknown // just coerce to unknown.
-				}
-
-				if err != nil {
-					dcontext.GetLogger(ms.ctx).WithError(err).Debugf("failed to ensure exists of %v in manifest service", descriptor.Digest)
-				}
+				// Keep the best-effort lookup to populate the shared descriptor
+				// cache. The blob stat below determines the verification result.
+				_, _ = manifestService.Exists(gCtx, descriptor.Digest)
 				fallthrough // double check the blob store.
 			default:
 				// check the presence

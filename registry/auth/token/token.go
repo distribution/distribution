@@ -11,6 +11,7 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 	log "github.com/sirupsen/logrus"
 
+	"github.com/distribution/distribution/v3/internal/requestutil"
 	"github.com/distribution/distribution/v3/registry/auth"
 )
 
@@ -123,7 +124,7 @@ func (t *Token) verify(verifyOpts VerifyOptions, refresh func() map[string]crypt
 	// Verify that the signing key is trusted.
 	signingKey, err := t.verifySigningKey(verifyOpts, refresh)
 	if err != nil {
-		log.Infof("failed to verify token: %v", err)
+		log.Infof("failed to verify token: %s", requestutil.TruncateLogField(err.Error()))
 		return nil, ErrInvalidToken
 	}
 

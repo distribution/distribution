@@ -111,8 +111,8 @@ func combinedLogLine(req *http.Request, remoteAddr string, u url.URL, ts time.Ti
 	if uri == "" {
 		uri = u.RequestURI()
 	}
-	return host + " - " + username + " [" + ts.Format("02/Jan/2006:15:04:05 -0700") +
-		`] "` + req.Method + " " + quoteLogField(uri) + " " + req.Proto + `" ` +
+	return requestutil.TruncateLogField(host) + " - " + username + " [" + ts.Format("02/Jan/2006:15:04:05 -0700") +
+		`] "` + requestutil.TruncateLogField(req.Method) + " " + quoteLogField(uri) + " " + req.Proto + `" ` +
 		strconv.Itoa(status) + " " + strconv.FormatInt(size, 10) +
 		` "` + quoteLogField(req.Referer()) + `" "` + quoteLogField(req.UserAgent()) + "\"\n"
 }
@@ -121,6 +121,7 @@ func combinedLogLine(req *http.Request, remoteAddr string, u url.URL, ts time.Ti
 // strconv.Quote without the outer quotes, except that Gorilla escapes DEL as
 // \u007f where strconv.Quote uses \x7f.
 func quoteLogField(s string) string {
+	s = requestutil.TruncateLogField(s)
 	// Printable ASCII runs from space (' ') through tilde ('~'), inclusive.
 	// Double quotes and backslashes are printable ASCII, but both need escaping
 	// inside a quoted log field. If all characters are in range and none are

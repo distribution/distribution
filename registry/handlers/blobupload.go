@@ -10,6 +10,7 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/dcontext"
+	"github.com/distribution/distribution/v3/internal/requestutil"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
 	"github.com/distribution/distribution/v3/registry/storage"
 	"github.com/distribution/reference"
@@ -373,7 +374,7 @@ func (buh *blobUploadHandler) resumeBlobUpload(ctx *Context, r *http.Request) bo
 	}
 
 	if state.UUID != buh.UUID {
-		dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, buh.UUID)
+		dcontext.GetLogger(ctx).Infof("mismatched uuid in upload state: %q != %q", state.UUID, requestutil.TruncateLogField(buh.UUID))
 		buh.Errors = append(buh.Errors, errcode.ErrorCodeBlobUploadInvalid.WithDetail(err))
 		return false
 	}

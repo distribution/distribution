@@ -60,6 +60,21 @@ func TestAccessLogMatchesGorilla(t *testing.T) {
 	}
 }
 
+func TestAccessLogLimitsRequestFields(t *testing.T) {
+	// The byte limit falls inside a multibyte character.
+	prefix := strings.Repeat("a", 252)
+	value := prefix + "ü-end"
+	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	req.Header.Set("Referer", value)
+	req.Header.Set("User-Agent", value)
+	req.RequestURI = "/" + value
+	var out bytes.Buffer
+	accessLogHandler(&out, http.NotFoundHandler(), false).ServeHTTP(httptest.NewRecorder(), req)
+	if strings.Count(out.String(), prefix+"...") != 3 {
+		t.Errorf("unexpected access log: %q", out.String())
+	}
+}
+
 func TestAccessLogEscapesUsername(t *testing.T) {
 	for _, tc := range []struct {
 		name, userinfo, want string

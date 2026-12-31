@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/distribution/distribution/v3/internal/dcontext"
+	"github.com/distribution/distribution/v3/internal/requestutil"
 )
 
 const (
@@ -331,7 +332,7 @@ func eligibleForS3(request *http.Request, awsIPs *awsIPs, trustedProxies []netip
 	if awsIPs != nil && awsIPs.initialized {
 		if addr, err := parseIPFromRequest(request, trustedProxies); err == nil {
 			loggerField := map[any]any{
-				"user-client": request.UserAgent(),
+				"user-client": requestutil.TruncateLogField(request.UserAgent()),
 				"ip":          addr.String(),
 			}
 			if awsIPs.contains(addr) {

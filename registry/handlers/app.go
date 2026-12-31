@@ -24,6 +24,7 @@ import (
 	"github.com/distribution/distribution/v3/health"
 	"github.com/distribution/distribution/v3/health/checks"
 	"github.com/distribution/distribution/v3/internal/dcontext"
+	"github.com/distribution/distribution/v3/internal/requestutil"
 	prometheus "github.com/distribution/distribution/v3/metrics"
 	"github.com/distribution/distribution/v3/notifications"
 	"github.com/distribution/distribution/v3/registry/api/errcode"
@@ -761,41 +762,39 @@ func (app *App) dispatcher(routeName string, dispatch dispatchFunc) http.Handler
 	})
 }
 
-type errCodeKey struct{}
+func (app *App) logError(ctx context.Context, errs errcode.Errors) {
+	// A manifest can have multiple errors per reference. Limit repeated log
+	// entries without changing the errors returned to the client.
+	const maxLoggedErrors = 20
+	logger := dcontext.GetResponseLogger(ctx)
+	if len(errs) > maxLoggedErrors {
+		logger = logger.WithField("err.count", len(errs))
+		errs = errs[:maxLoggedErrors]
+	}
 
-func (errCodeKey) String() string { return "err.code" }
-
-type errMessageKey struct{}
-
-func (errMessageKey) String() string { return "err.message" }
-
-type errDetailKey struct{}
-
-func (errDetailKey) String() string { return "err.detail" }
-
-func (app *App) logError(ctx context.Context, errors errcode.Errors) {
-	for _, e1 := range errors {
-		var c context.Context
-
-		switch e := e1.(type) {
+	for _, err := range errs {
+		var e errcode.Error
+		switch v := err.(type) {
 		case errcode.Error:
-			c = context.WithValue(ctx, errCodeKey{}, e.Code)
-			c = context.WithValue(c, errMessageKey{}, e.Message)
-			c = context.WithValue(c, errDetailKey{}, e.Detail)
+			e = v
 		case errcode.ErrorCode:
-			c = context.WithValue(ctx, errCodeKey{}, e)
-			c = context.WithValue(c, errMessageKey{}, e.Message())
+			e = v.WithDetail(nil)
 		default:
-			// just normal go 'error'
-			c = context.WithValue(ctx, errCodeKey{}, errcode.ErrorCodeUnknown)
-			c = context.WithValue(c, errMessageKey{}, e.Error())
+			e = errcode.ErrorCodeUnknown.WithMessage(v.Error())
 		}
 
-		c = dcontext.WithLogger(c, dcontext.GetLogger(c,
-			errCodeKey{},
-			errMessageKey{},
-			errDetailKey{}))
-		dcontext.GetResponseLogger(c).Errorf("response completed with error")
+		fields := logrus.Fields{
+			"err.code":    e.Code,
+			"err.message": requestutil.TruncateLogField(e.Message),
+		}
+		if e.Detail != nil {
+			// Preserve structured details unless their text exceeds the limit.
+			if detail := fmt.Sprint(e.Detail); len(detail) > requestutil.MaxLogFieldBytes {
+				e.Detail = requestutil.TruncateLogField(detail)
+			}
+			fields["err.detail"] = e.Detail
+		}
+		logger.WithFields(fields).Error("response completed with error")
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	memorycache "github.com/distribution/distribution/v3/registry/storage/cache/memory"
 	"github.com/distribution/distribution/v3/registry/storage/driver/inmemory"
 	"github.com/sirupsen/logrus"
+	hookstest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // TestAppDispatcher builds an application with a test dispatcher and ensures
@@ -122,6 +123,55 @@ func TestAppDispatcher(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("unexpected status code: %v != %v", resp.StatusCode, http.StatusOK)
 		}
+	}
+}
+
+func TestRequestErrorLogLimits(t *testing.T) {
+	logger, hook := hookstest.NewNullLogger()
+	ctx := dcontext.WithLogger(t.Context(), logrus.NewEntry(logger))
+	long := strings.Repeat("a", 300)
+	req := httptest.NewRequest(http.MethodGet, "/v2/", nil)
+	req.Header.Set("User-Agent", long)
+	req.Header.Set("Referer", long[:256])
+	ctx = dcontext.WithRequest(ctx, req)
+	ctx = dcontext.WithLogger(ctx, dcontext.GetRequestLogger(ctx))
+
+	detail := errors.New(long)
+	short := map[string]string{"name": "test"}
+	errs := make(errcode.Errors, 21)
+	for i := range errs {
+		errs[i] = errcode.ErrorCodeUnknown.WithDetail(detail)
+	}
+	errs[0] = errcode.ErrorCodeUnknown.WithDetail(short)
+	errs[2] = errcode.ErrorCodeDenied
+	errs[3] = detail
+	new(App).logError(ctx, errs)
+
+	entries := hook.AllEntries()
+	if len(entries) != 20 {
+		t.Fatalf("logged %d errors, want 20", len(entries))
+	}
+	if got := entries[0].Data["err.count"]; got != len(errs) {
+		t.Errorf("err.count = %v, want %d", got, len(errs))
+	}
+	if !reflect.DeepEqual(entries[0].Data["err.detail"], short) {
+		t.Error("short structured detail changed")
+	}
+	if entries[0].Data["http.request.referer"] != long[:256] {
+		t.Error("field at the byte limit was truncated")
+	}
+	want := long[:253] + "..."
+	if entries[1].Data["http.request.useragent"] != want || entries[1].Data["err.detail"] != want {
+		t.Error("expected both user agent and error detail to be truncated")
+	}
+	if fields := entries[2].Data; fields["err.code"] != errcode.ErrorCodeDenied || fields["err.detail"] != nil {
+		t.Errorf("unexpected fields for a bare error code: %v", fields)
+	}
+	if fields := entries[3].Data; fields["err.code"] != errcode.ErrorCodeUnknown || fields["err.message"] != want {
+		t.Errorf("unexpected fields for a plain error: %v", fields)
+	}
+	if ctx.Value("http.request.useragent") != long || errs[1].(errcode.Error).Detail != detail {
+		t.Error("logging modified the request or response")
 	}
 }
 
