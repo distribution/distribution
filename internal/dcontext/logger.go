@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/distribution/distribution/v3/internal/requestutil"
 	"github.com/sirupsen/logrus"
 )
 
@@ -131,6 +132,10 @@ func getLogrusLogger(ctx context.Context, keys ...any) *logrus.Entry {
 	for _, key := range keys {
 		v := ctx.Value(key)
 		if v != nil {
+			// Leave static fields configured outside a request untouched.
+			if s, ok := v.(string); ok && len(s) > requestutil.MaxLogFieldBytes && ctx.Value("http.request") != nil {
+				v = requestutil.TruncateLogField(s)
+			}
 			fields[fmt.Sprint(key)] = v
 		}
 	}

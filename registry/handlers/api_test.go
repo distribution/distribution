@@ -26,6 +26,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/configuration"
+	"github.com/distribution/distribution/v3/internal/dcontext"
 	"github.com/distribution/distribution/v3/manifest/manifestlist"
 	"github.com/distribution/distribution/v3/manifest/ocischema"
 	"github.com/distribution/distribution/v3/manifest/schema2"
@@ -42,6 +43,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/specs-go"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/sirupsen/logrus"
 	hookstest "github.com/sirupsen/logrus/hooks/test"
 )
 
@@ -1696,6 +1698,49 @@ type manifestArgs struct {
 	mediaType string
 	manifest  distribution.Manifest
 	dgst      digest.Digest
+}
+
+func TestPutManifestLogLimits(t *testing.T) {
+	env := newTestEnv(t, false)
+	defer env.Shutdown()
+
+	logged := func(n int) int {
+		logger, hook := hookstest.NewNullLogger()
+		logger.SetLevel(logrus.DebugLevel)
+		ctx := dcontext.WithLogger(t.Context(), logrus.NewEntry(logger))
+		manifest := v1.Manifest{
+			Versioned: specs.Versioned{SchemaVersion: 2},
+			MediaType: v1.MediaTypeImageManifest,
+			Config:    v1.Descriptor{MediaType: v1.MediaTypeImageConfig, Digest: digest.FromString("config")},
+		}
+		for i := range n {
+			manifest.Layers = append(manifest.Layers, v1.Descriptor{
+				MediaType: v1.MediaTypeImageManifest,
+				Digest:    digest.FromString(fmt.Sprint(i)),
+			})
+		}
+		body, err := json.Marshal(manifest)
+		checkErr(t, err, "marshalling manifest")
+		req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/v2/test/manifests/latest", bytes.NewReader(body))
+		req.Header.Set("Content-Type", manifest.MediaType)
+		rec := httptest.NewRecorder()
+		env.app.ServeHTTP(rec, req)
+
+		resp := rec.Result()
+		defer resp.Body.Close()
+		checkResponse(t, "putting manifest", resp, http.StatusBadRequest)
+		errs, _, _ := checkBodyHasErrorCodes(t, "putting manifest", resp, errcode.ErrorCodeManifestBlobUnknown)
+		if len(errs) != n+1 { // layers and config
+			t.Fatalf("got %d errors, want %d", len(errs), n+1)
+		}
+		return len(hook.AllEntries())
+	}
+
+	// Once the error limit is reached, more missing references should only
+	// grow the response, even with storage debug logging enabled.
+	if a, b := logged(20), logged(40); a < 20 || a != b {
+		t.Errorf("20 and 40 missing layers produced %d and %d log entries", a, b)
+	}
 }
 
 func TestPutManifestInvalidReferenceDigest(t *testing.T) {

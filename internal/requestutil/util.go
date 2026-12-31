@@ -4,14 +4,30 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
 )
 
+// MaxLogFieldBytes bounds request data repeated in log entries, before escaping.
+const MaxLogFieldBytes = 256
+
+// TruncateLogField shortens a log field without splitting a UTF-8 character.
+func TruncateLogField(s string) string {
+	if len(s) <= MaxLogFieldBytes {
+		return s
+	}
+	end := MaxLogFieldBytes - len("...")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "..."
+}
+
 func parseIP(ipStr string) net.IP {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
-		log.Warnf("invalid remote IP address: %q", ipStr)
+		log.Warnf("invalid remote IP address: %q", TruncateLogField(ipStr))
 	}
 	return ip
 }

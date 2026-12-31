@@ -10,6 +10,7 @@ import (
 
 	"github.com/distribution/distribution/v3/internal/requestutil"
 	"github.com/distribution/distribution/v3/internal/uuid"
+	"github.com/sirupsen/logrus"
 )
 
 // Common errors used with this package.
@@ -88,7 +89,7 @@ func GetRequestLogger(ctx context.Context) Logger {
 // Because the values are read at call time, pushing a logger returned from
 // this function on the context will lead to missing or invalid data. Only
 // call this at the end of a request, after the response has been written.
-func GetResponseLogger(ctx context.Context) Logger {
+func GetResponseLogger(ctx context.Context) *logrus.Entry {
 	l := getLogrusLogger(ctx,
 		"http.response.written",
 		"http.response.status",

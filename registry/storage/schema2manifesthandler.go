@@ -118,15 +118,9 @@ func (ms *schema2ManifestHandler) verifyManifest(ctx context.Context, mnfst sche
 					}
 				}
 			case schema2.MediaTypeManifest:
-				var exists bool
-				exists, err = manifestService.Exists(gCtx, descriptor.Digest)
-				if err != nil || !exists {
-					err = distribution.ErrBlobUnknown
-				}
-
-				if err != nil {
-					dcontext.GetLogger(ms.ctx).WithError(err).Debugf("failed to ensure exists of %v in manifest service", descriptor.Digest)
-				}
+				// Keep the best-effort lookup to populate the shared descriptor
+				// cache. The blob stat below determines the verification result.
+				_, _ = manifestService.Exists(gCtx, descriptor.Digest)
 				fallthrough
 			default:
 				_, err = blobsService.Stat(gCtx, descriptor.Digest)
