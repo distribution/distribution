@@ -179,3 +179,21 @@ func TestCompareEnvVarsSameIndex(t *testing.T) {
 	require.Negative(t, compareEnvVars(env[i], env[j]))
 	require.Positive(t, compareEnvVars(env[j], env[i]))
 }
+
+func TestParseEnvNegativeSliceIndex(t *testing.T) {
+		t.Setenv("REGISTRY_NOTIFICATIONS_-1_NAME", "example")
+
+		p := NewParser("registry", []VersionedParseInfo{
+			{
+				Version: "0.1",
+				ParseAs: reflect.TypeFor[localConfiguration](),
+				ConversionFunc: func(c any) (any, error) {
+					return c, nil
+				},
+			},
+		})
+
+		config := localConfiguration{}
+		err := p.Parse([]byte(testConfig), &config)
+		require.ErrorContains(t, err, "undefined index: -1")
+}
