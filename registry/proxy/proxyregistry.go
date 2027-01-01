@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,6 +31,7 @@ type proxyingRegistry struct {
 	downloads         sync.Map               // repository and digest -> *blobDownload
 	embedded          distribution.Namespace // provides local registry functionality
 	scheduler         *scheduler.Cache
+	cache             *blobCache
 	cacheWriteTimeout time.Duration
 	rangePassthrough  bool
 	remoteURL         url.URL
@@ -53,8 +55,11 @@ func WithCache(store storage.Cache) Option {
 }
 
 // NewRegistryPullThroughCache creates a pull-through cache. If middleware
-// wraps the registry, supply its underlying storage with WithCache for expiry.
+// wraps the registry, supply its underlying storage with WithCache for eviction.
 func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy, opts ...Option) (distribution.Namespace, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
 	origins, err := challenge.TrustedRealmOrigins(config.RemoteURL, config.TrustedRealms)
 	if err != nil {
 		return nil, err
@@ -78,12 +83,15 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 			opt(&o)
 		}
 	}
+	limit := config.EvictionPolicy.LRU.MaxSize
 	ttl := repositoryTTL
-	if config.TTL != nil {
+	if limit > 0 {
+		ttl = 0
+	} else if config.TTL != nil {
 		ttl = *config.TTL
 	}
-	if ttl > 0 && o.cache == (storage.Cache{}) {
-		return nil, errors.New("proxy expiry requires local storage: use proxy.WithCache when wrapping the registry")
+	if (ttl > 0 || limit > 0) && o.cache == (storage.Cache{}) {
+		return nil, errors.New("proxy eviction requires local storage: use proxy.WithCache when wrapping the registry")
 	}
 	if ttl > 0 && !o.cache.DeleteEnabled() {
 		dcontext.GetLogger(ctx).Warn("proxy expiry disabled because storage deletion is disabled")
@@ -106,9 +114,27 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
+	if limit > 0 {
+		if err := o.cache.ValidateLRU(); err != nil {
+			return nil, err
+		}
+	} else if err := discardLRUIndex(ctx, driver); err != nil {
+		return nil, fmt.Errorf("invalidating proxy cache index: %w", err)
+	}
+
+	// A zero TTL clears saved deadlines and pending deletions before
+	// LRU can reuse a digest. Only one eviction worker runs at a time.
 	s, err := scheduler.NewCache(ctx, driver, o.cache, ttl)
 	if err != nil {
 		return nil, err
+	}
+
+	var cache *blobCache
+	if limit > 0 {
+		cache, err = newBlobCache(ctx, o.cache, driver, limit)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Set default cache write timeout if not specified
@@ -120,6 +146,7 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 	return &proxyingRegistry{
 		embedded:          registry,
 		scheduler:         s,
+		cache:             cache,
 		cacheWriteTimeout: cacheWriteTimeout,
 		rangePassthrough:  config.RangePassthrough,
 		remoteURL:         *remoteURL,
@@ -183,6 +210,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			localStatter:      pr.embedded.BlobStatter(),
 			remoteStore:       remoteRepo.Blobs(ctx),
 			scheduler:         pr.scheduler,
+			cache:             pr.cache,
 			cacheWriteTimeout: pr.cacheWriteTimeout,
 			rangePassthrough:  pr.rangePassthrough,
 			repositoryName:    name,
@@ -193,6 +221,7 @@ func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named
 			localManifests:  localManifests, // Options?
 			remoteManifests: remoteManifests,
 			scheduler:       pr.scheduler,
+			cache:           pr.cache,
 			authChallenger:  pr.authChallenger,
 		},
 		name: name,
@@ -220,6 +249,10 @@ type Closer interface {
 func (pr *proxyingRegistry) Close() error {
 	if pr.upstream != nil {
 		pr.upstream.CloseIdleConnections()
+	}
+	if pr.cache != nil {
+		pr.cache.stop()
+		return <-pr.cache.done
 	}
 	return pr.scheduler.Stop()
 }

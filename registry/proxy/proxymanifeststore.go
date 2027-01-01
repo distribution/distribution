@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"slices"
 
 	"github.com/opencontainers/go-digest"
 
@@ -16,6 +17,7 @@ type proxyManifestStore struct {
 	remoteManifests distribution.ManifestService
 	repositoryName  reference.Named
 	scheduler       *scheduler.Cache
+	cache           *blobCache
 	authChallenger  authChallenger
 }
 
@@ -28,6 +30,12 @@ func (pms proxyManifestStore) acquire(ctx context.Context, dgst digest.Digest) (
 }
 
 func (pms proxyManifestStore) Exists(ctx context.Context, dgst digest.Digest) (bool, error) {
+	if pms.cache != nil {
+		if err := pms.cache.acquire(ctx, dgst); err != nil {
+			return false, err
+		}
+		defer pms.cache.finish(dgst, false)
+	}
 	handle, err := pms.acquire(ctx, dgst)
 	if err != nil {
 		return false, err
@@ -46,11 +54,26 @@ func (pms proxyManifestStore) Exists(ctx context.Context, dgst digest.Digest) (b
 }
 
 func (pms proxyManifestStore) Get(ctx context.Context, dgst digest.Digest, options ...distribution.ManifestServiceOption) (distribution.Manifest, error) {
+	var success bool
+	if pms.cache != nil {
+		if err := pms.cache.acquire(ctx, dgst); err != nil {
+			return nil, err
+		}
+		defer func() { pms.cache.finish(dgst, success) }()
+	}
 	manifest, err := pms.getLocal(ctx, dgst, options...)
 	fromRemote := err != nil
 	if fromRemote {
 		if err := pms.authChallenger.tryEstablishChallenges(ctx); err != nil {
 			return nil, err
+		}
+		// The tag may have moved since resolution. Fetch the digest we
+		// protected so the client verifies the bytes before publication.
+		if pms.cache != nil && len(options) > 0 {
+			options = slices.DeleteFunc(slices.Clone(options), func(o distribution.ManifestServiceOption) bool {
+				_, tag := o.(distribution.WithTagOption)
+				return tag
+			})
 		}
 		manifest, err = pms.remoteManifests.Get(ctx, dgst, options...)
 		if err != nil {
@@ -82,12 +105,18 @@ func (pms proxyManifestStore) Get(ctx context.Context, dgst digest.Digest, optio
 		}
 		defer handle.Release()
 		err = handle.Publish(ctx, func() (digest.Digest, error) {
-			return pms.localManifests.Put(ctx, manifest, distribution.WithManifestDigestAlgorithm(dgst.Algorithm()))
+			stored, err := pms.localManifests.Put(ctx, manifest, distribution.WithManifestDigestAlgorithm(dgst.Algorithm()))
+			if pms.cache != nil {
+				link := storage.BlobLink{Repository: pms.repositoryName.Name(), Manifest: true}
+				pms.cache.record(ctx, dgst, link, int64(len(payload)), err)
+			}
+			return stored, err
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
+	success = true
 	return manifest, nil
 }
 

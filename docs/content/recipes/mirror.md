@@ -63,6 +63,12 @@ fetches and caches the latest content.
 To ensure best performance and guarantee correctness the Registry cache should
 be configured to use the `filesystem` driver for storage.
 
+With storage deletion enabled, the mirror expires content after a fixed
+time by default. You can instead set a size limit to keep frequently
+used content in the cache.
+
+#### Time-based expiry
+
 When you enable `storage.delete.enabled`, the mirror checks for expired
 layers and manifest revisions every five seconds. Each repository gets
 its own timer, starting when the mirror caches the content. The default
@@ -117,6 +123,46 @@ To keep data available for the entire transfer, set
 `storage.redirect.disable: true` to stream through the mirror. Filesystem
 storage already streams through the mirror.
 
+#### Size-based eviction
+
+A successful pull moves the content to the back of the eviction queue.
+The mirror removes the least recently used content first when it exceeds
+the size limit. Content can stay cached indefinitely while there is room.
+
+To use [least recently used eviction](../about/configuration.md#proxy),
+enable `storage.delete.enabled`, omit `proxy.ttl` and set a target in bytes.
+This example sets a 10 GiB target.
+
+```yaml
+proxy:
+  remoteurl: https://registry-1.docker.io
+  evictionpolicy:
+    lru:
+      maxsize: 10737418240
+```
+
+Allow extra disk space while pulls and evictions finish.
+Set a positive `http.draintimeout` and allow the mirror to shut down
+cleanly so it can save its index and skip the scan on the next startup.
+
+> **Plan for a full storage scan on first use and after a crash.**
+> The mirror cannot serve pulls until the scan finishes. On object storage
+> this can take hours and generate substantial request charges. Check the
+> [startup cost for your driver](../about/configuration.md#startup-cost-of-size-based-eviction)
+> and allow enough time for startup probes.
+
+> **Before enabling LRU eviction on an existing mirror**, check upstream
+> availability. At startup the mirror removes legacy layer and manifest
+> revision links that use a different digest algorithm from the SHA-256
+> data they reference. Pulling through a removed link requires a fresh download.
+> Let outstanding storage redirects expire before switching to LRU.
+> The mirror may evict content as soon as it starts.
+
+Switching to LRU clears saved TTL deadlines. When you switch back to
+time-based expiry, the mirror gives existing links a new lifetime on
+their first pull if the data is still present. The periodic check for
+untracked data can remove older files before then.
+
 ## Run a Registry as a pull-through cache
 
 The easiest way to run a registry as a pull through cache is to run the official
@@ -125,9 +171,10 @@ At least, you need to specify `proxy.remoteurl` within `/etc/distribution/config
 as described in the following subsection.
 
 Use **one writer per storage directory or bucket prefix** when automatic
-expiry is enabled. Each mirror knows only about its own writes. It could
-delete data another writer still needs. Give each mirror its own storage
-prefix and descriptor cache, and keep writable registries separate.
+expiry or size-based eviction is enabled. Each mirror knows only about
+its own writes. It could delete data another writer still needs. Give
+each mirror its own storage prefix and descriptor cache, and keep
+writable registries separate.
 
 If multiple mirrors share storage, set `proxy.ttl: 0` on every instance.
 Concurrent pulls on different mirrors can still make multiple upstream

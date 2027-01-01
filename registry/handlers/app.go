@@ -195,14 +195,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	}
 
 	// configure deletion
-	if d, ok := config.Storage["delete"]; ok {
-		e, ok := d["enabled"]
-		if ok {
-			if deleteEnabled, ok := e.(bool); ok && deleteEnabled {
-				app.deleteEnabled = deleteEnabled
-				options = append(options, storage.EnableDelete)
-			}
-		}
+	if enabled, _ := config.Storage["delete"]["enabled"].(bool); enabled {
+		app.deleteEnabled = true
+		options = append(options, storage.EnableDelete)
 	}
 
 	// configure tag lookup concurrency limit
@@ -292,7 +287,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 
-	// configure storage caches
+	// Size-based mirrors read directly from storage. Only Redis can retain
+	// descriptors from a previous run that need invalidation.
+	sizeBased := app.isCache && config.Proxy.EvictionPolicy.LRU.MaxSize > 0
 	if cc, ok := config.Storage["cache"]; ok {
 		v, ok := cc["blobdescriptor"]
 		if !ok {
@@ -314,10 +311,19 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 				dcontext.GetLogger(app).Info("redis blob descriptor cache disabled in read-only mode")
 				break
 			}
+			// Size-based mirrors bypass cache reads and writes but still
+			// need to invalidate descriptors when they evict content.
 			cacheProvider := rediscache.NewRedisBlobDescriptorCacheProvider(app.redis)
 			options = append(options, storage.BlobDescriptorCacheProvider(cacheProvider))
-			dcontext.GetLogger(app).Infof("using redis blob descriptor cache")
+			if sizeBased {
+				dcontext.GetLogger(app).Info("using redis only for blob descriptor invalidation")
+			} else {
+				dcontext.GetLogger(app).Info("using redis blob descriptor cache")
+			}
 		case "inmemory":
+			if sizeBased {
+				break
+			}
 			blobDescriptorSize := memorycache.DefaultSize
 			configuredSize, ok := cc["blobdescriptorsize"]
 			if ok {
@@ -338,6 +344,9 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 		}
 	}
 
+	if sizeBased {
+		options = append(options, storage.EnableDirectAccess)
+	}
 	app.registry, err = storage.NewRegistry(app.Context, app.driver, options...)
 	if err != nil {
 		panic("could not create registry: " + err.Error())
