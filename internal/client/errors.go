@@ -42,9 +42,13 @@ func parseHTTPErrorResponse(resp *http.Response) error {
 	var errors errcode.Errors
 	// The status code decides which error is returned, so an oversized body
 	// is truncated rather than rejected.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize+1))
 	if err != nil {
 		return err
+	}
+	truncated := len(body) > maxErrorBodySize
+	if truncated {
+		body = body[:maxErrorBodySize]
 	}
 
 	statusCode := resp.StatusCode
@@ -67,6 +71,11 @@ func parseHTTPErrorResponse(resp *http.Response) error {
 
 	if contentType != "application/json" && contentType != "application/vnd.api+json" {
 		return makeError(statusCode, string(body))
+	}
+
+	// Truncated JSON does not parse, and a parse error would hide the status.
+	if truncated {
+		return makeError(statusCode, "")
 	}
 
 	// For backward compatibility, handle irregularly formatted

@@ -114,9 +114,8 @@ func (r *registry) Repositories(ctx context.Context, entries []string, last stri
 	if err != nil {
 		return 0, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(b))
 
-	if err := decoder.Decode(&ctlg); err != nil {
+	if err := json.Unmarshal(b, &ctlg); err != nil {
 		return 0, err
 	}
 

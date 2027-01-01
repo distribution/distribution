@@ -185,3 +185,33 @@ func TestHandleHTTPResponseErrorTruncatesBody(t *testing.T) {
 		t.Errorf("Expected a message of %d bytes, got %d", maxErrorBodySize, len(e.Message))
 	}
 }
+
+func TestHandleHTTPResponseErrorOversizedJSON(t *testing.T) {
+	const prefix, suffix = `{"errors":[{"code":"TOOMANYREQUESTS","message":"`, `"}]}`
+
+	for _, tc := range []struct {
+		statusCode int
+		code       errcode.ErrorCode
+	}{
+		{http.StatusUnauthorized, errcode.ErrorCodeUnauthorized},
+		{http.StatusForbidden, errcode.ErrorCodeDenied},
+		{http.StatusTooManyRequests, errcode.ErrorCodeTooManyRequests},
+	} {
+		t.Run(http.StatusText(tc.statusCode), func(t *testing.T) {
+			body := prefix + strings.Repeat("a", maxErrorBodySize+1-len(prefix)-len(suffix)) + suffix
+			err := HandleHTTPResponseError(&http.Response{
+				StatusCode: tc.statusCode,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       nopCloser{strings.NewReader(body)},
+			})
+
+			var e errcode.Error
+			if !errors.As(err, &e) {
+				t.Fatalf("Expected an errcode.Error, got: %T", err)
+			}
+			if e.Code != tc.code {
+				t.Errorf("Expected code %v, got %v", tc.code, e.Code)
+			}
+		})
+	}
+}

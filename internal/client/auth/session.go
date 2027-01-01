@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -416,7 +415,7 @@ func decodeTokenResponse(r io.Reader, v any) error {
 	if len(body) > maxTokenResponseSize {
 		return fmt.Errorf("response exceeds %d bytes", maxTokenResponseSize)
 	}
-	return json.NewDecoder(bytes.NewReader(body)).Decode(v)
+	return json.Unmarshal(body, v)
 }
 
 type getTokenResponse struct {
