@@ -110,9 +110,12 @@ func (r *registry) Repositories(ctx context.Context, entries []string, last stri
 	var ctlg struct {
 		Repositories []string `json:"repositories"`
 	}
-	decoder := json.NewDecoder(resp.Body)
+	b, err := readAllLimited(resp.Body, maxListBodySize)
+	if err != nil {
+		return 0, err
+	}
 
-	if err := decoder.Decode(&ctlg); err != nil {
+	if err := json.Unmarshal(b, &ctlg); err != nil {
 		return 0, err
 	}
 
@@ -222,7 +225,7 @@ func (t *tags) All(ctx context.Context) ([]string, error) {
 			return allTags, err
 		}
 
-		b, err := io.ReadAll(resp.Body)
+		b, err := readAllLimited(resp.Body, maxListBodySize)
 		if err != nil {
 			return allTags, err
 		}
@@ -260,7 +263,7 @@ func descriptorFromResponse(response *http.Response) (v1.Descriptor, error) {
 
 	digestHeader := headers.Get("Docker-Content-Digest")
 	if digestHeader == "" {
-		data, err := io.ReadAll(response.Body)
+		data, err := readAllLimited(response.Body, maxManifestBodySize)
 		if err != nil {
 			return v1.Descriptor{}, err
 		}
@@ -388,7 +391,7 @@ func (t *tags) List(ctx context.Context, limit int, last string) ([]string, erro
 		return tags, err
 	}
 
-	b, err := io.ReadAll(resp.Body)
+	b, err := readAllLimited(resp.Body, maxListBodySize)
 	if err != nil {
 		return tags, err
 	}
@@ -593,7 +596,7 @@ func (ms *manifests) Get(ctx context.Context, dgst digest.Digest, options ...dis
 		}
 	}
 	mt := resp.Header.Get("Content-Type")
-	body, err := io.ReadAll(resp.Body)
+	body, err := readAllLimited(resp.Body, maxManifestBodySize)
 	if err != nil {
 		return nil, err
 	}
@@ -768,7 +771,7 @@ func (bs *blobs) Get(ctx context.Context, dgst digest.Digest) ([]byte, error) {
 	}
 	defer reader.Close()
 
-	body, err := io.ReadAll(reader)
+	body, err := readAllLimited(reader, maxBlobGetSize)
 	if err != nil {
 		return nil, err
 	}

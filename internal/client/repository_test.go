@@ -2024,3 +2024,119 @@ func TestSanitizeLocation(t *testing.T) {
 		}
 	}
 }
+
+func TestResponseBodyLimits(t *testing.T) {
+	ctx := dcontext.Background()
+	repo, _ := reference.WithName("test.example.com/repo/limits")
+	_, _, manifest := newRandomOCIManifest(t, 1)
+	tagsRoute := "/v2/" + repo.Name() + "/tags/list"
+	tagsList := []byte(`{"tags":["tag1"]}`)
+
+	// pad left-pads a JSON document with whitespace to exactly size bytes.
+	pad := func(doc []byte, size int) []byte {
+		return append(bytes.Repeat([]byte(" "), size-len(doc)), doc...)
+	}
+	newRepo := func(t *testing.T, m testutil.RequestResponseMap) distribution.Repository {
+		e, c := testServer(m)
+		t.Cleanup(c)
+		r, err := NewRepository(repo, e, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	tests := []struct {
+		name  string
+		limit int
+		// fetch serves a response body of size bytes and reads it back
+		// through the client.
+		fetch func(t *testing.T, size int) error
+	}{
+		{
+			name:  "manifest get",
+			limit: maxManifestBodySize,
+			fetch: func(t *testing.T, size int) error {
+				var m testutil.RequestResponseMap
+				addTestManifest(repo, "latest", v1.MediaTypeImageManifest, pad(manifest, size), &m)
+				ms, err := newRepo(t, m).Manifests(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = ms.Get(ctx, "", distribution.WithTag("latest"))
+				return err
+			},
+		},
+		{
+			name:  "tag get without digest header",
+			limit: maxManifestBodySize,
+			fetch: func(t *testing.T, size int) error {
+				var m testutil.RequestResponseMap
+				addTestManifestWithoutDigestHeader(repo, "latest", v1.MediaTypeImageManifest, pad(manifest, size), &m)
+				_, err := newRepo(t, m).Tags(ctx).Get(ctx, "latest")
+				return err
+			},
+		},
+		{
+			name:  "tags all",
+			limit: maxListBodySize,
+			fetch: func(t *testing.T, size int) error {
+				var m testutil.RequestResponseMap
+				addTestCatalog(tagsRoute, pad(tagsList, size), "", &m)
+				_, err := newRepo(t, m).Tags(ctx).All(ctx)
+				return err
+			},
+		},
+		{
+			name:  "tags list",
+			limit: maxListBodySize,
+			fetch: func(t *testing.T, size int) error {
+				var m testutil.RequestResponseMap
+				addTestCatalog(tagsRoute+"?n=1", pad(tagsList, size), "", &m)
+				_, err := newRepo(t, m).Tags(ctx).List(ctx, 1, "")
+				return err
+			},
+		},
+		{
+			name:  "catalog",
+			limit: maxListBodySize,
+			fetch: func(t *testing.T, size int) error {
+				var m testutil.RequestResponseMap
+				addTestCatalog("/v2/_catalog?n=1", pad([]byte(`{"repositories":["foo"]}`), size), "", &m)
+				e, c := testServer(m)
+				t.Cleanup(c)
+				r, err := NewRegistry(e, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = r.Repositories(ctx, make([]string, 1), "")
+				return err
+			},
+		},
+		{
+			name:  "blob get",
+			limit: maxBlobGetSize,
+			fetch: func(t *testing.T, size int) error {
+				blob := make([]byte, size)
+				dgst := digest.FromBytes(blob)
+				var m testutil.RequestResponseMap
+				addTestFetch(repo.Name(), dgst, blob, &m)
+				_, err := newRepo(t, m).Blobs(ctx).Get(ctx, dgst)
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The list calls return io.EOF when there are no more entries.
+			if err := tc.fetch(t, tc.limit); err != nil && err != io.EOF {
+				t.Fatalf("unexpected error for a body at the limit: %v", err)
+			}
+			err := tc.fetch(t, tc.limit+1)
+			if err == nil || !strings.Contains(err.Error(), "exceeds") {
+				t.Fatalf("expected a size limit error for a body over the limit, got: %v", err)
+			}
+		})
+	}
+}

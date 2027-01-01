@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,6 +29,9 @@ var (
 )
 
 const defaultClientID = "registry-client"
+
+// maxTokenResponseSize bounds the response read from a token endpoint.
+const maxTokenResponseSize = 1024 * 1024
 
 // AuthenticationHandler is an interface for authorizing a request from
 // params from a "WWW-Authenticate" header for a single scheme.
@@ -374,10 +378,8 @@ func (th *tokenHandler) fetchTokenWithOAuth(ctx context.Context, realm *url.URL,
 		return "", time.Time{}, err
 	}
 
-	decoder := json.NewDecoder(resp.Body)
-
 	var tr postTokenResponse
-	if err = decoder.Decode(&tr); err != nil {
+	if err = decodeTokenResponse(resp.Body, &tr); err != nil {
 		return "", time.Time{}, fmt.Errorf("unable to decode token response: %s", err)
 	}
 
@@ -401,6 +403,19 @@ func (th *tokenHandler) fetchTokenWithOAuth(ctx context.Context, realm *url.URL,
 	}
 
 	return tr.AccessToken, tr.IssuedAt.Add(time.Duration(tr.ExpiresIn) * time.Second), nil
+}
+
+// decodeTokenResponse decodes a token response of at most
+// maxTokenResponseSize bytes into v.
+func decodeTokenResponse(r io.Reader, v any) error {
+	body, err := io.ReadAll(io.LimitReader(r, maxTokenResponseSize+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxTokenResponseSize {
+		return fmt.Errorf("response exceeds %d bytes", maxTokenResponseSize)
+	}
+	return json.Unmarshal(body, v)
 }
 
 type getTokenResponse struct {
@@ -456,10 +471,8 @@ func (th *tokenHandler) fetchTokenWithBasicAuth(ctx context.Context, realm *url.
 		return "", time.Time{}, err
 	}
 
-	decoder := json.NewDecoder(resp.Body)
-
 	var tr getTokenResponse
-	if err = decoder.Decode(&tr); err != nil {
+	if err = decodeTokenResponse(resp.Body, &tr); err != nil {
 		return "", time.Time{}, fmt.Errorf("unable to decode token response: %s", err)
 	}
 
