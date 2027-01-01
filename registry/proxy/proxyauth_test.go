@@ -364,7 +364,7 @@ func TestProxyTrustedRealmPull(t *testing.T) {
 				cfg.TLS = proxyTestTLS(t, upstream, tc.clientCert)
 			}
 			if tc.listed {
-				cfg.TrustedRealms = []string{issuer.URL}
+				cfg.Trust.Realms = []string{issuer.URL}
 			}
 			if tc.helper != "" {
 				cfg.Exec = &configuration.ExecConfig{Command: tc.helper}

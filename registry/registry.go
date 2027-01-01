@@ -143,10 +143,11 @@ func NewRegistry(ctx context.Context, config *configuration.Configuration) (*Reg
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	if _, err := challenge.TrustedRealmOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRealms); err != nil {
+	realmsField, realms := config.Proxy.TrustedRealmsConfig()
+	if _, err := challenge.TrustedOrigins(realmsField, config.Proxy.RemoteURL, realms); err != nil {
 		return nil, err
 	}
-	if _, err := challenge.TrustedRedirectOrigins(config.Proxy.RemoteURL, config.Proxy.TrustedRedirects); err != nil {
+	if _, err := challenge.TrustedOrigins("proxy.trust.redirects", config.Proxy.RemoteURL, config.Proxy.Trust.Redirects); err != nil {
 		return nil, err
 	}
 
