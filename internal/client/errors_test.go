@@ -2,10 +2,13 @@ package client
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/distribution/distribution/v3/registry/api/errcode"
 )
 
 type nopCloser struct {
@@ -163,5 +166,22 @@ func TestHandleHTTPResponseErrorNonJson(t *testing.T) {
 
 	if !strings.Contains(err.Error(), msg) {
 		t.Errorf("Expected %q, got: %q", msg, err.Error())
+	}
+}
+
+func TestHandleHTTPResponseErrorTruncatesBody(t *testing.T) {
+	response := &http.Response{
+		Status:     "404 Not Found",
+		StatusCode: 404,
+		Body:       nopCloser{strings.NewReader(strings.Repeat("a", maxErrorBodySize+1))},
+	}
+	err := HandleHTTPResponseError(response)
+
+	var e errcode.Error
+	if !errors.As(err, &e) {
+		t.Fatalf("Expected an errcode.Error, got: %T", err)
+	}
+	if len(e.Message) != maxErrorBodySize {
+		t.Errorf("Expected a message of %d bytes, got %d", maxErrorBodySize, len(e.Message))
 	}
 }

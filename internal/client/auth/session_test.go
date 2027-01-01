@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -872,5 +873,40 @@ func TestEndpointAuthorizeBasic(t *testing.T) {
 
 	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("Unexpected status code: %d, expected %d", resp.StatusCode, http.StatusAccepted)
+	}
+}
+
+func TestTokenResponseSizeLimit(t *testing.T) {
+	// A refresh token selects the OAuth POST flow instead of the GET flow.
+	for name, creds := range map[string]CredentialStore{
+		"get":   nil,
+		"oauth": &testCredentialStore{refreshTokens: map[string]string{"localhost.localdomain": "refreshtoken"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// authorize fetches a token whose response is exactly size bytes.
+			authorize := func(size int) error {
+				const prefix, suffix = `{"access_token":"`, `"}`
+				body := prefix + strings.Repeat("a", size-len(prefix)-len(suffix)) + suffix
+				s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Write([]byte(body))
+				}))
+				defer s.Close()
+
+				handler := NewTokenHandler(nil, creds, "some/registry", "pull")
+				req, _ := http.NewRequest(http.MethodGet, s.URL+"/v2/hello", nil)
+				return handler.AuthorizeRequest(req, map[string]string{
+					"realm":   s.URL + "/token",
+					"service": "localhost.localdomain",
+				})
+			}
+
+			if err := authorize(maxTokenResponseSize); err != nil {
+				t.Fatalf("unexpected error for a response at the limit: %v", err)
+			}
+			err := authorize(maxTokenResponseSize + 1)
+			if err == nil || !strings.Contains(err.Error(), "exceeds") {
+				t.Fatalf("expected a size limit error for a response over the limit, got: %v", err)
+			}
+		})
 	}
 }
