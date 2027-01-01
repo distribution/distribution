@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -418,6 +419,105 @@ func TestWriterCancelToleratesMissingUpload(t *testing.T) {
 				t.Fatalf("Cancel() = %v, want nil for an upload that is already gone", err)
 			}
 		})
+	}
+}
+
+// The parts of an incomplete multipart upload are not listable objects, so
+// deleting the upload directory cannot reclaim them.
+func TestAbortMultipartUploads(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		code    string
+		wantErr bool
+	}{
+		{name: "already aborted or completed", status: http.StatusNotFound, code: s3.ErrCodeNoSuchUpload},
+		{name: "backend failure", status: http.StatusForbidden, code: "AccessDenied", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var aborts atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/xml")
+				if r.Method == http.MethodGet {
+					if prefix := r.URL.Query().Get("prefix"); prefix != "root/uploads" {
+						t.Errorf("listed prefix %q, want the driver path mapped to a key", prefix)
+					}
+					fmt.Fprint(w, `<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>`+
+						`<Upload><Key>root/uploads/first/data</Key><UploadId>upload-1</UploadId></Upload>`+
+						`<Upload><Key>root/uploads/second/data</Key><UploadId>upload-2</UploadId></Upload>`+
+						`</ListMultipartUploadsResult>`)
+					return
+				}
+				aborts.Add(1)
+				w.WriteHeader(tc.status)
+				fmt.Fprintf(w, "<Error><Code>%s</Code><Message>abort refused</Message></Error>", tc.code)
+			}))
+			t.Cleanup(server.Close)
+
+			sess := session.Must(session.NewSession(&aws.Config{
+				Credentials:      credentials.NewStaticCredentials("access-key", "secret-key", ""),
+				DisableSSL:       aws.Bool(true),
+				Endpoint:         aws.String(server.URL),
+				Region:           aws.String("us-east-1"),
+				S3ForcePathStyle: aws.Bool(true),
+			}))
+			d := &driver{S3: s3.New(sess), Bucket: "bucket", RootDirectory: "/root"}
+
+			err := d.AbortMultipartUploads(t.Context(), "/uploads")
+			if tc.wantErr && err == nil {
+				t.Fatal("a failed abort was reported as success")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("an upload that is already gone was reported as a failure: %v", err)
+			}
+			if got := aborts.Load(); got != 2 {
+				t.Fatalf("aborted %d uploads, want both regardless of the first outcome", got)
+			}
+		})
+	}
+}
+
+func TestAbortMultipartUploadsFollowsPagination(t *testing.T) {
+	var aborts atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		if r.Method == http.MethodDelete {
+			aborts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		query := r.URL.Query()
+		if query.Get("key-marker") == "" {
+			fmt.Fprint(w, `<ListMultipartUploadsResult><IsTruncated>true</IsTruncated>`+
+				`<NextKeyMarker>root/uploads/first/data</NextKeyMarker><NextUploadIdMarker>upload-1</NextUploadIdMarker>`+
+				`<Upload><Key>root/uploads/first/data</Key><UploadId>upload-1</UploadId></Upload>`+
+				`</ListMultipartUploadsResult>`)
+			return
+		}
+		if query.Get("key-marker") != "root/uploads/first/data" || query.Get("upload-id-marker") != "upload-1" {
+			t.Errorf("continuation markers = %q, %q, want the markers of the previous page",
+				query.Get("key-marker"), query.Get("upload-id-marker"))
+		}
+		fmt.Fprint(w, `<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>`+
+			`<Upload><Key>root/uploads/second/data</Key><UploadId>upload-2</UploadId></Upload>`+
+			`</ListMultipartUploadsResult>`)
+	}))
+	t.Cleanup(server.Close)
+
+	sess := session.Must(session.NewSession(&aws.Config{
+		Credentials:      credentials.NewStaticCredentials("access-key", "secret-key", ""),
+		DisableSSL:       aws.Bool(true),
+		Endpoint:         aws.String(server.URL),
+		Region:           aws.String("us-east-1"),
+		S3ForcePathStyle: aws.Bool(true),
+	}))
+	d := &driver{S3: s3.New(sess), Bucket: "bucket", RootDirectory: "/root"}
+
+	if err := d.AbortMultipartUploads(t.Context(), "/uploads"); err != nil {
+		t.Fatalf("AbortMultipartUploads() = %v", err)
+	}
+	if got := aborts.Load(); got != 2 {
+		t.Fatalf("aborted %d uploads, want one per page", got)
 	}
 }
 

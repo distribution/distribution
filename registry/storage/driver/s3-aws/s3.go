@@ -737,6 +737,49 @@ func (d *driver) Writer(ctx context.Context, path string, appendMode bool) (stor
 	return nil, storagedriver.PathNotFoundError{Path: path}
 }
 
+// AbortMultipartUploads aborts every incomplete multipart upload under prefix.
+// Writer resumes only the first upload it finds for a key, so a session that was
+// written by several requests can hold more than one; parts of an incomplete
+// upload are not listable objects, so Delete leaves all of them behind.
+func (d *driver) AbortMultipartUploads(ctx context.Context, prefix string) error {
+	listInput := &s3.ListMultipartUploadsInput{
+		Bucket: aws.String(d.Bucket),
+		Prefix: aws.String(d.s3Path(prefix)),
+	}
+	var errs []error
+	for {
+		resp, err := d.S3.ListMultipartUploadsWithContext(ctx, listInput)
+		if err != nil {
+			return parseError(prefix, err)
+		}
+		for _, multi := range resp.Uploads {
+			if err := d.abortUpload(ctx, *multi.Key, *multi.UploadId); err != nil {
+				// Keep going: one unreachable upload must not strand the rest.
+				errs = append(errs, err)
+			}
+		}
+		if resp.IsTruncated == nil || !*resp.IsTruncated {
+			return errors.Join(errs...)
+		}
+		listInput.KeyMarker = resp.NextKeyMarker
+		listInput.UploadIdMarker = resp.NextUploadIdMarker
+	}
+}
+
+// abortUpload discards a single multipart upload. An upload that is already
+// gone is the state the abort was after, not a failure.
+func (d *driver) abortUpload(ctx context.Context, key, uploadID string) error {
+	_, err := d.S3.AbortMultipartUploadWithContext(ctx, &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(d.Bucket),
+		Key:      aws.String(key),
+		UploadId: aws.String(uploadID),
+	})
+	if s3Err, ok := err.(awserr.Error); ok && s3Err.Code() == s3.ErrCodeNoSuchUpload {
+		return nil
+	}
+	return err
+}
+
 func (d *driver) statHead(ctx context.Context, path string) (*storagedriver.FileInfoFields, error) {
 	resp, err := d.S3.HeadObjectWithContext(ctx, &s3.HeadObjectInput{
 		Bucket: aws.String(d.Bucket),
@@ -1385,11 +1428,7 @@ func (w *writer) Write(p []byte) (int, error) {
 			},
 		})
 		if err != nil {
-			if _, aErr := w.driver.S3.AbortMultipartUploadWithContext(w.ctx, &s3.AbortMultipartUploadInput{
-				Bucket:   aws.String(w.driver.Bucket),
-				Key:      aws.String(w.key),
-				UploadId: aws.String(w.uploadID),
-			}); aErr != nil {
+			if aErr := w.driver.abortUpload(w.ctx, w.key, w.uploadID); aErr != nil {
 				return 0, errors.Join(err, aErr)
 			}
 			return 0, err
@@ -1550,16 +1589,7 @@ func (w *writer) Cancel(ctx context.Context) error {
 	}
 
 	w.cancelled = true
-	_, err := w.driver.S3.AbortMultipartUploadWithContext(ctx, &s3.AbortMultipartUploadInput{
-		Bucket:   aws.String(w.driver.Bucket),
-		Key:      aws.String(w.key),
-		UploadId: aws.String(w.uploadID),
-	})
-	// Commit aborts a failed completion itself, so the upload may already be gone.
-	if s3Err, ok := err.(awserr.Error); ok && s3Err.Code() == s3.ErrCodeNoSuchUpload {
-		return nil
-	}
-	return err
+	return w.driver.abortUpload(ctx, w.key, w.uploadID)
 }
 
 // Commit flushes any remaining data in the buffer and completes the multipart
@@ -1620,11 +1650,7 @@ func (w *writer) Commit(ctx context.Context) error {
 		// plenty for this one call.
 		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(w.ctx), time.Minute)
 		defer cancel()
-		if _, aErr := w.driver.S3.AbortMultipartUploadWithContext(abortCtx, &s3.AbortMultipartUploadInput{
-			Bucket:   aws.String(w.driver.Bucket),
-			Key:      aws.String(w.key),
-			UploadId: aws.String(w.uploadID),
-		}); aErr != nil {
+		if aErr := w.driver.abortUpload(abortCtx, w.key, w.uploadID); aErr != nil {
 			return errors.Join(err, aErr)
 		}
 		return err

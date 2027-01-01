@@ -27,6 +27,11 @@ type redirectStorageMiddleware struct {
 
 var _ storagedriver.StorageDriver = &redirectStorageMiddleware{}
 
+// Unwrap keeps the wrapped driver's optional interfaces reachable.
+func (r *redirectStorageMiddleware) Unwrap() storagedriver.StorageDriver {
+	return r.StorageDriver
+}
+
 func newRedirectStorageMiddleware(ctx context.Context, sd storagedriver.StorageDriver, options map[string]any) (storagedriver.StorageDriver, error) {
 	o, ok := options["baseurl"]
 	if !ok {

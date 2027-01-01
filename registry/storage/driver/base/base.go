@@ -79,6 +79,13 @@ type Base struct {
 	storagedriver.StorageDriver
 }
 
+// Unwrap returns the wrapped driver. Embedding the StorageDriver interface only
+// promotes its methods, so optional interfaces the wrapped driver implements,
+// such as storagedriver.MultipartAborter, are otherwise unreachable.
+func (base *Base) Unwrap() storagedriver.StorageDriver {
+	return base.StorageDriver
+}
+
 // Format errors received from the storage driver
 func (base *Base) setDriverName(e error) error {
 	switch actual := e.(type) {

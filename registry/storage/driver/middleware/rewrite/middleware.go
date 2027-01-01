@@ -28,6 +28,11 @@ type rewriteStorageMiddleware struct {
 
 var _ storagedriver.StorageDriver = &rewriteStorageMiddleware{}
 
+// Unwrap keeps the wrapped driver's optional interfaces reachable.
+func (r *rewriteStorageMiddleware) Unwrap() storagedriver.StorageDriver {
+	return r.StorageDriver
+}
+
 func getStringOption(key string, options map[string]any) (string, error) {
 	o, ok := options[key]
 	if !ok {
