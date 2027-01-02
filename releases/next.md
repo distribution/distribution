@@ -1,5 +1,19 @@
 # Pending release notes
 
+## OpenTelemetry security fixes
+
+This release updates the OpenTelemetry exporters to fix three issues.
+
+- Malformed OTLP exporter headers could expose credentials in logs.
+  Rotate any credentials that may have appeared in those logs.
+  [CVE-2026-162195](https://github.com/advisories/GHSA-g3pw-h497-xqr9)
+- An exporter could wait longer than its configured retry limit and
+  block further exports.
+  [CVE-2026-162186](https://github.com/advisories/GHSA-fjhj-hvgg-j937)
+- Invalid text in one trace span could cause the exporter to drop
+  other spans in the same batch.
+  [CVE-2026-162188](https://github.com/advisories/GHSA-49pp-h3pg-v763)
+
 ## Size-based eviction for pull-through caches
 
 Mirrors can now evict the least recently used content. To enable LRU
