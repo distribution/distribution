@@ -3,15 +3,21 @@ package azure
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math/rand"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	storagedriver "github.com/distribution/distribution/v3/registry/storage/driver"
 	"github.com/distribution/distribution/v3/registry/storage/driver/testsuites"
 )
@@ -360,4 +366,123 @@ func TestParamParsing(t *testing.T) {
 			t.Fatalf("Expected: %v != %v", *actual, expected)
 		}
 	}
+}
+
+// copyResponse describes the copy headers on a start or poll response.
+type copyResponse struct {
+	status, id string
+}
+
+func runMove(t *testing.T, ctx context.Context, retries int, start copyResponse, pendingPolls int, last copyResponse, want string) error {
+	t.Helper()
+	var calls []string
+	opts := &container.ClientOptions{}
+	opts.PerCallPolicies = []policy.Policy{PolicyFunc(func(req *policy.Request) (*http.Response, error) {
+		r := req.Raw()
+		resp := &http.Response{Request: r, Header: make(http.Header), Body: http.NoBody, StatusCode: http.StatusAccepted}
+		var result copyResponse
+		switch {
+		case r.Method == http.MethodPut && r.URL.Query().Get("comp") == "":
+			calls = append(calls, "start")
+			result = start
+		case r.Method == http.MethodHead:
+			calls = append(calls, "poll")
+			resp.StatusCode = http.StatusOK
+			result = last
+			if pendingPolls > 0 {
+				result = start
+				pendingPolls--
+			}
+		case r.Method == http.MethodPut && r.URL.Query().Get("comp") == "copy":
+			calls = append(calls, "abort:"+r.URL.Query().Get("copyid"))
+			resp.StatusCode = http.StatusNoContent
+		case r.Method == http.MethodDelete:
+			calls = append(calls, "delete:"+r.URL.Path)
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		resp.Header.Set("x-ms-copy-status", result.status)
+		resp.Header.Set("x-ms-copy-id", result.id)
+		return resp, nil
+	})}
+	client, err := container.NewClientWithNoCredential("https://account.blob.core.windows.net/test", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := driver{client: client, maxRetries: retries, retryDelay: time.Second}
+	err = d.Move(ctx, "/src", "/dst")
+	if got := strings.Join(calls, " "); got != want {
+		t.Errorf("Move requests = %q, want %q (error: %v)", got, want, err)
+	}
+	return err
+}
+
+func TestMoveCopyStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, retries := range []int{-1, 1, 2, 5} {
+			limit := max(0, retries)
+			for _, status := range []string{"success", "failed", "aborted", "pending"} {
+				// Zero pending responses means the start itself is terminal.
+				for pending := 0; pending <= 6; pending++ {
+					if pending == 0 && status == "pending" {
+						continue
+					}
+					last := copyResponse{status, "id"}
+					start := last
+					if pending > 0 {
+						start = copyResponse{"pending", "id"}
+					}
+					polls := min(pending, limit)
+					if status == "pending" {
+						polls = limit
+					}
+					want := "start" + strings.Repeat(" poll", polls)
+					success := pending <= limit && status == "success"
+					if success {
+						want += " delete:/test/src"
+					} else if pending > limit || status == "pending" {
+						want += " abort:id"
+					}
+					err := runMove(t, t.Context(), retries, start, max(0, pending-1), last, want)
+					if (err == nil) != success {
+						t.Errorf("Move with retries=%d, pending=%d, status=%s: error = %v, want success=%t", retries, pending, status, err, success)
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestMoveInvalidCopyResponse(t *testing.T) {
+	pending := copyResponse{"pending", "id"}
+	for _, tc := range []struct {
+		start, last copyResponse
+		want        string
+	}{
+		{copyResponse{"unknown", "id"}, copyResponse{}, "start"},
+		{copyResponse{"", "id"}, copyResponse{}, "start"},
+		{copyResponse{"pending", ""}, copyResponse{}, "start"},
+		{pending, copyResponse{"", "id"}, "start poll"},
+		{pending, copyResponse{"unknown", "id"}, "start poll"},
+		{pending, copyResponse{"pending", ""}, "start poll"},
+		{pending, copyResponse{"success", "other"}, "start poll"},
+		{pending, copyResponse{"pending", "other"}, "start poll"},
+	} {
+		if err := runMove(t, t.Context(), 1, tc.start, 0, tc.last, tc.want); err == nil {
+			t.Fatalf("Move succeeded with start=%v poll=%v", tc.start, tc.last)
+		}
+	}
+}
+
+func TestMoveCancelBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		pending := copyResponse{"pending", "id"}
+		err := runMove(t, ctx, 2, pending, 0, pending, "start poll")
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Millisecond {
+			t.Errorf("Move returned %v after %s, want deadline exceeded after 1ms", err, time.Since(start))
+		}
+	})
 }
