@@ -19,12 +19,14 @@ var _ distribution.TagService = proxyTagService{}
 
 // Get attempts to get the most recent digest for the tag by checking the remote
 // tag service first and then caching it locally.  If the remote is unavailable
-// the local association is returned
+// the local association is returned.  If there is none, the remote error is
+// returned, so that the client can tell a failure from an unknown tag.
 func (pt proxyTagService) Get(ctx context.Context, tag string) (v1.Descriptor, error) {
-	err := pt.authChallenger.tryEstablishChallenges(ctx)
-	if err == nil {
-		desc, err := pt.remoteTags.Get(ctx, tag)
-		if err == nil {
+	remoteErr := pt.authChallenger.tryEstablishChallenges(ctx)
+	if remoteErr == nil {
+		var desc v1.Descriptor
+		desc, remoteErr = pt.remoteTags.Get(ctx, tag)
+		if remoteErr == nil {
 			err := pt.localTags.Tag(ctx, tag, desc)
 			if err != nil {
 				return v1.Descriptor{}, err
@@ -35,6 +37,9 @@ func (pt proxyTagService) Get(ctx context.Context, tag string) (v1.Descriptor, e
 
 	desc, err := pt.localTags.Get(ctx, tag)
 	if err != nil {
+		if _, ok := err.(distribution.ErrTagUnknown); ok {
+			return v1.Descriptor{}, remoteErr
+		}
 		return v1.Descriptor{}, err
 	}
 	return desc, nil

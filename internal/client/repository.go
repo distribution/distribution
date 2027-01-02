@@ -19,6 +19,7 @@ import (
 
 	"github.com/distribution/distribution/v3"
 	"github.com/distribution/distribution/v3/internal/client/transport"
+	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v2 "github.com/distribution/distribution/v3/registry/api/v2"
 	"github.com/distribution/distribution/v3/registry/storage/cache"
 	"github.com/distribution/distribution/v3/registry/storage/cache/memory"
@@ -339,6 +340,10 @@ func (t *tags) Get(ctx context.Context, tag string) (v1.Descriptor, error) {
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return descriptorFromResponse(resp)
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			// The body is not always a registry error, e.g. behind a load balancer.
+			return v1.Descriptor{}, errcode.ErrorCodeManifestUnknown.WithDetail(distribution.ErrTagUnknown{Tag: tag})
 		}
 		return v1.Descriptor{}, HandleHTTPResponseError(resp)
 	}

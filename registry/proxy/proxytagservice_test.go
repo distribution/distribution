@@ -2,12 +2,14 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sort"
 	"sync"
 	"testing"
 
 	"github.com/distribution/distribution/v3"
+	"github.com/distribution/distribution/v3/registry/api/errcode"
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -222,4 +224,60 @@ func TestGet(t *testing.T) {
 	if proxyTags.authChallenger.(*mockChallenger).count != 6 {
 		t.Fatalf("Expected 6 auth challenge calls, got %#v", proxyTags.authChallenger)
 	}
+}
+
+type failingTagStore struct {
+	distribution.TagService
+	err error
+}
+
+func (f failingTagStore) Get(context.Context, string) (v1.Descriptor, error) {
+	return v1.Descriptor{}, f.err
+}
+
+type failingChallenger struct {
+	authChallenger
+	err error
+}
+
+func (f failingChallenger) tryEstablishChallenges(context.Context) error {
+	return f.err
+}
+
+func TestGetUpstreamError(t *testing.T) {
+	rateLimited := errcode.Errors{errcode.ErrorCodeTooManyRequests.WithMessage("rate limited")}
+	cached := v1.Descriptor{Size: 42}
+
+	for _, tc := range []struct {
+		name      string
+		local     map[string]v1.Descriptor
+		remoteErr error
+		wantErr   error
+	}{
+		{name: "not cached", remoteErr: rateLimited, wantErr: rateLimited},
+		{name: "cached", local: map[string]v1.Descriptor{"latest": cached}, remoteErr: rateLimited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyTags := testProxyTagService(tc.local, nil)
+			proxyTags.remoteTags = failingTagStore{err: tc.remoteErr}
+
+			desc, err := proxyTags.Get(context.Background(), "latest")
+			if !reflect.DeepEqual(err, tc.wantErr) {
+				t.Fatalf("got error %#v, want %#v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && !reflect.DeepEqual(desc, cached) {
+				t.Fatalf("got descriptor %v, want the cached one", desc)
+			}
+		})
+	}
+
+	t.Run("challenge failed", func(t *testing.T) {
+		unreachable := errors.New("upstream unreachable")
+		proxyTags := testProxyTagService(nil, nil)
+		proxyTags.authChallenger = failingChallenger{err: unreachable}
+
+		if _, err := proxyTags.Get(context.Background(), "latest"); !errors.Is(err, unreachable) {
+			t.Fatalf("got error %v, want %v", err, unreachable)
+		}
+	})
 }

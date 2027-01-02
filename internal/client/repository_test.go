@@ -1670,6 +1670,23 @@ func TestObtainsErrorForMissingTag(t *testing.T) {
 	}
 }
 
+func TestTagNotFoundWithoutErrorBody(t *testing.T) {
+	s := httptest.NewServer(http.NotFoundHandler())
+	defer s.Close()
+
+	repo, _ := reference.WithName("test.example.com/repo")
+	r, err := NewRepository(repo, s.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := dcontext.Background()
+	_, err = r.Tags(ctx).Get(ctx, "1.0.0")
+	if e, ok := err.(errcode.Error); !ok || e.Code != errcode.ErrorCodeManifestUnknown {
+		t.Fatalf("got error %#v, want %v", err, errcode.ErrorCodeManifestUnknown)
+	}
+}
+
 func TestObtainsManifestForTagWithoutHeaders(t *testing.T) {
 	repo, _ := reference.WithName("test.example.com/repo")
 
