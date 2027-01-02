@@ -185,7 +185,7 @@ func (p *Parser) overwriteFields(v reflect.Value, fullpath string, path []string
 			return fmt.Errorf("non-numeric index: %s", path[0])
 		}
 
-		if idx > v.Len() {
+		if idx < 0 || idx > v.Len() {
 			return fmt.Errorf("undefined index: %s", path[0])
 		}
 

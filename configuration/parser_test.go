@@ -159,6 +159,11 @@ func TestParseEnvMoreThanTenElements(t *testing.T) {
 	err := p.Parse([]byte(testConfig), &config)
 	require.NoError(t, err)
 	require.Equal(t, expected, config.Notifications)
+
+	t.Setenv("REGISTRY_NOTIFICATIONS_-1_NAME", "example")
+	config = localConfiguration{}
+	err = p.Parse([]byte(testConfig), &config)
+	require.ErrorContains(t, err, "undefined index: -1")
 }
 
 // TestCompareEnvVarsSameIndex validates that names which resolve to the same
