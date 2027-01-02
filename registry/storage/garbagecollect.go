@@ -109,17 +109,25 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			manifests = append(manifests, dgst)
 			return nil
 		})
-		var manifestSet map[digest.Digest]struct{}
 		if err != nil {
-			if _, ok := err.(driver.PathNotFoundError); !ok {
+			missing, ok := err.(driver.PathNotFoundError)
+			if !ok {
 				return err
 			}
-			// A partial enumeration cannot rule out a referenced manifest.
-		} else {
-			manifestSet = make(map[digest.Digest]struct{}, len(manifests))
-			for _, dgst := range manifests {
-				manifestSet[dgst] = struct{}{}
+			root, pathErr := pathFor(manifestRevisionsPathSpec{name: repoName})
+			if pathErr != nil {
+				return pathErr
 			}
+			// Only a repository without any manifests can be skipped safely. If a
+			// revision vanished while listing, the remaining ones were never seen,
+			// and sweeping would delete blobs they still reference.
+			if missing.Path != root {
+				return fmt.Errorf("failed to list all manifests of repository %s: %v", repoName, err)
+			}
+		}
+		manifestSet := make(map[digest.Digest]struct{}, len(manifests))
+		for _, dgst := range manifests {
+			manifestSet[dgst] = struct{}{}
 		}
 
 		var seenInRepo map[digest.Digest]struct{}
@@ -194,18 +202,7 @@ func MarkAndSweep(ctx context.Context, storageDriver driver.StorageDriver, regis
 			return markReachable(dgst)
 		}
 		for _, dgst := range manifests {
-			if err = markManifest(dgst); err != nil {
-				break
-			}
-		}
-
-		if err != nil {
-			// In certain situations such as unfinished uploads, deleting all
-			// tags in S3 or removing the _manifests folder manually, this
-			// error may be of type PathNotFound.
-			//
-			// In these cases we can continue marking other manifests safely.
-			if _, ok := err.(driver.PathNotFoundError); !ok {
+			if err := markManifest(dgst); err != nil {
 				return err
 			}
 		}
@@ -362,9 +359,8 @@ func markManifestReferences(dgst digest.Digest, manifestService distribution.Man
 		}
 
 		_, isManifest := manifestSet[descriptor.Digest]
-		if !isManifest && (manifestSet == nil || !strings.HasPrefix(string(descriptor.Digest), string(digest.Canonical)+":")) {
+		if !isManifest && !strings.HasPrefix(string(descriptor.Digest), string(digest.Canonical)+":") {
 			// Enumeration yields canonical digests, but references can use aliases.
-			// Also fall back if enumeration was interrupted.
 			isManifest, _ = manifestService.Exists(ctx, descriptor.Digest)
 		}
 		if isManifest {

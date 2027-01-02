@@ -621,6 +621,16 @@ func TestGCWithMissingManifests(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Simulate a repository without any manifest revisions
+	uploadRandomSchema2Image(t, makeRepository(t, registry, "norevisions"))
+	revPath, err = pathFor(manifestRevisionsPathSpec{"norevisions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Delete(ctx, revPath); err != nil {
+		t.Fatal(err)
+	}
+
 	err = MarkAndSweep(dcontext.Background(), d, registry, GCOpts{
 		DryRun:         false,
 		RemoveUntagged: false,
@@ -1203,17 +1213,11 @@ func TestGCPartialManifestEnumeration(t *testing.T) {
 					}
 					d.deletes.Store(0)
 					err = MarkAndSweep(ctx, d, registry, GCOpts{RemoveUntagged: removeUntagged, Quiet: true})
-					if missing {
-						if err != nil {
-							t.Fatal(err)
-						}
-					} else {
-						if err == nil || !strings.Contains(err.Error(), "enumeration interrupted") {
-							t.Fatalf("expected enumeration error, got %v", err)
-						}
-						if d.deletes.Load() != 0 {
-							t.Fatal("sweep started after enumeration failure")
-						}
+					if err == nil || !strings.Contains(err.Error(), d.enumerationError.Error()) {
+						t.Fatalf("expected enumeration error, got %v", err)
+					}
+					if d.deletes.Load() != 0 {
+						t.Fatal("sweep started after enumeration failure")
 					}
 					if after := allBlobs(t, registry); !reflect.DeepEqual(before, after) {
 						t.Fatalf("referenced blobs changed: before %v, after %v", before, after)
