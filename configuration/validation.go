@@ -2,11 +2,16 @@ package configuration
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
+	"strconv"
 )
 
 // Validate checks the configuration without modifying it or applying defaults.
 func (c *Configuration) Validate() error {
+	if err := c.Catalog.validate(); err != nil {
+		return err
+	}
 	if err := c.Tags.validate(); err != nil {
 		return err
 	}
@@ -29,6 +34,13 @@ func (c *Configuration) Validate() error {
 	return c.Auth.Validate()
 }
 
+func (c Catalog) validate() error {
+	if c.MaxEntries < 0 {
+		return errors.New("maxentries limit must be a non-negative integer value")
+	}
+	return nil
+}
+
 // Validate checks the mirror eviction and TLS settings.
 func (p Proxy) Validate() error {
 	limit := p.EvictionPolicy.LRU.MaxSize
@@ -41,7 +53,6 @@ func (p Proxy) Validate() error {
 	if limit > 0 && p.RemoteURL == "" {
 		return errors.New("proxy.evictionpolicy.lru.maxsize requires proxy.remoteurl")
 	}
-
 	hasCert, hasKey := p.TLS.Certificate != "", p.TLS.Key != ""
 	if hasCert != hasKey {
 		return errors.New("proxy.tls.certificate and proxy.tls.key must be provided together")
@@ -68,19 +79,37 @@ func (h Health) validate() error {
 		if c.Interval < 0 {
 			return errors.New("health file checker interval must be a non-negative duration")
 		}
+		if c.Threshold < 0 {
+			return errors.New("health file checker threshold must be a non-negative integer value")
+		}
 	}
 	for _, c := range h.HTTPCheckers {
 		if c.Interval < 0 {
 			return errors.New("health http checker interval must be a non-negative duration")
+		}
+		if c.Timeout < 0 {
+			return errors.New("health http checker timeout must be a non-negative duration")
+		}
+		if c.Threshold < 0 {
+			return errors.New("health http checker threshold must be a non-negative integer value")
 		}
 	}
 	for _, c := range h.TCPCheckers {
 		if c.Interval < 0 {
 			return errors.New("health tcp checker interval must be a non-negative duration")
 		}
+		if c.Timeout < 0 {
+			return errors.New("health tcp checker timeout must be a non-negative duration")
+		}
+		if c.Threshold < 0 {
+			return errors.New("health tcp checker threshold must be a non-negative integer value")
+		}
 	}
 	if h.StorageDriver.Interval < 0 {
 		return errors.New("health storagedriver checker interval must be a non-negative duration")
+	}
+	if h.StorageDriver.Threshold < 0 {
+		return errors.New("health storagedriver checker threshold must be a non-negative integer value")
 	}
 	return nil
 }
@@ -93,6 +122,25 @@ func (h HTTP) validate() error {
 }
 
 func (storage Storage) validate() error {
+	if cc, ok := storage["cache"]; ok {
+		v, ok := cc["blobdescriptor"]
+		if !ok {
+			// Backwards compatible: "layerinfo" == "blobdescriptor"
+			v = cc["layerinfo"]
+		}
+		if v == "inmemory" {
+			if configuredSize, ok := cc["blobdescriptorsize"]; ok {
+				// Since Parameters is not strongly typed, render to a string and convert back
+				size, err := strconv.Atoi(fmt.Sprint(configuredSize))
+				if err != nil {
+					return fmt.Errorf("invalid blobdescriptorsize value %v: %w", configuredSize, err)
+				}
+				if size < 0 {
+					return errors.New("blobdescriptorsize must be a non-negative integer value")
+				}
+			}
+		}
+	}
 	drivers := storage.driverTypes()
 	if err := checkStorageDrivers(drivers); err != nil {
 		return err

@@ -663,6 +663,17 @@ func (suite *ConfigSuite) TestParseMaxTags() {
 	suite.Require().Equal(defaultMaxTags, cfg.Tags.MaxTags)
 }
 
+func (suite *ConfigSuite) TestParseCatalogMaxEntries() {
+	const config = "version: 0.1\nstorage: inmemory\ncatalog: {maxentries: -1}\n"
+	_, err := Parse(strings.NewReader(config))
+	suite.Require().EqualError(err, "maxentries limit must be a non-negative integer value")
+
+	suite.T().Setenv("REGISTRY_CATALOG_MAXENTRIES", "0")
+	cfg, err := Parse(strings.NewReader(config))
+	suite.Require().NoError(err)
+	suite.Require().Equal(defaultMaxEntries, cfg.Catalog.MaxEntries)
+}
+
 func TestParseNegativeHealthCheckInterval(t *testing.T) {
 	for name, health := range map[string]string{
 		"file":          "health:\n  file:\n    - interval: -5s\n      file: /tmp/x\n",
@@ -714,6 +725,52 @@ proxy:
 	}
 	if cfg.Proxy.TLS.InsecureSkipVerify {
 		t.Fatal("environment override did not disable insecureskipverify")
+	}
+}
+
+func TestParseNegativeHealthCheckThresholdAndTimeout(t *testing.T) {
+	for name, health := range map[string]string{
+		"file threshold":          "health:\n  file:\n    - threshold: -1\n      file: /tmp/x\n",
+		"http threshold":          "health:\n  http:\n    - threshold: -1\n      uri: http://example.com\n",
+		"tcp threshold":           "health:\n  tcp:\n    - threshold: -1\n      addr: localhost:80\n",
+		"storagedriver threshold": "health:\n  storagedriver:\n    enabled: true\n    threshold: -1\n",
+		"http timeout":            "health:\n  http:\n    - timeout: -5s\n      uri: http://example.com\n",
+		"tcp timeout":             "health:\n  tcp:\n    - timeout: -5s\n      addr: localhost:80\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			y := "version: 0.1\nstorage:\n  inmemory: {}\n" + health
+			if _, err := Parse(strings.NewReader(y)); err == nil {
+				t.Fatal("expected error for negative health check threshold/timeout")
+			}
+		})
+	}
+}
+
+func TestParseNegativeBlobDescriptorSize(t *testing.T) {
+	for name, cache := range map[string]string{
+		"blobdescriptor": "blobdescriptor: inmemory",
+		"layerinfo":      "layerinfo: inmemory",
+	} {
+		t.Run(name, func(t *testing.T) {
+			y := "version: 0.1\nstorage:\n  inmemory: {}\n  cache:\n    " + cache + "\n    blobdescriptorsize: -1\n"
+			if _, err := Parse(strings.NewReader(y)); err == nil || !strings.Contains(err.Error(), "blobdescriptorsize must be a non-negative integer value") {
+				t.Fatalf("expected blobdescriptorsize validation error, got %v", err)
+			}
+		})
+	}
+
+	// The size only applies to the in-memory cache; other providers ignore
+	// it, and zero keeps its existing meaning (unlimited).
+	for name, cache := range map[string]string{
+		"redis ignores size": "blobdescriptor: redis\n    blobdescriptorsize: -1",
+		"zero is unlimited":  "blobdescriptor: inmemory\n    blobdescriptorsize: 0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			y := "version: 0.1\nstorage:\n  inmemory: {}\n  cache:\n    " + cache + "\n"
+			if _, err := Parse(strings.NewReader(y)); err != nil {
+				t.Fatalf("expected no error, got %v", err)
+			}
+		})
 	}
 }
 
