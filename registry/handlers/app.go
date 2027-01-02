@@ -145,13 +145,13 @@ func NewApp(ctx context.Context, config *configuration.Configuration) *App {
 	purgeConfig := uploadPurgeDefaultConfig()
 	if mc, ok := config.Storage["maintenance"]; ok {
 		if v, ok := mc["uploadpurging"]; ok {
-			purgeConfig, ok = v.(map[any]any)
+			purgeConfig, ok = toAnyMap(v)
 			if !ok {
 				panic("uploadpurging config key must contain additional keys")
 			}
 		}
 		if v, ok := mc["readonly"]; ok {
-			readOnly, ok := v.(map[any]any)
+			readOnly, ok := toAnyMap(v)
 			if !ok {
 				panic("readonly config key must contain additional keys")
 			}
@@ -1011,6 +1011,23 @@ func applyStorageMiddleware(ctx context.Context, driver storagedriver.StorageDri
 		driver = smw
 	}
 	return driver, nil
+}
+
+// toAnyMap converts a YAML or environment configuration map to the
+// map[any]any shape used by the maintenance configuration.
+func toAnyMap(v any) (map[any]any, bool) {
+	switch m := v.(type) {
+	case map[any]any:
+		return m, true
+	case map[string]any:
+		out := make(map[any]any, len(m))
+		for k, val := range m {
+			out[k] = val
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 // uploadPurgeDefaultConfig provides a default configuration for upload
